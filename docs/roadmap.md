@@ -13,6 +13,8 @@ pass before moving on.
 - Luigi IR: types, builder, verifier, text format, reference interpreter
 - Lifter for the integer subset
 - **Exit:** per-instruction vectors for the integer subset pass in the IR interpreter.
+- **Status: done.** 3,104 vectors from 314 templates (`tests/a64/`), generated with `qemu-aarch64`, pass in the
+  interpreter; the decoder agrees with `llvm-mc` on 10⁶ random integer-class words.
 
 ## M2: x86-64 backend (hosted mode)
 - Hand-written encoder, instruction selection (v3), linear-scan register allocation
@@ -21,6 +23,10 @@ pass before moving on.
 - Core passes: register forwarding, dead flags, const fold, DCE, address modes
 - **Exit:** CoreMark (bare-metal build) runs correctly in hosted mode, and JIT output equals interpreter output on all
   vectors.
+- **Status: done.** `cargo xtask coremark` reports "Correct operation validated" (about 14,300 iterations/s on
+  the Ryzen 7 8845HS dev host, clang 23 `-O2`, hosted mode, against roughly 50 for the IR interpreter). All vectors
+  pass through the JIT with and without optimization and with 1–3 registers, and random multi-instruction
+  sequences match the interpreter.
 
 ## M3: KVM execution environment
 - `luigi-vmm` creates an x86 VM, loads `luigi-stub`, sets up long mode, GS/PCID/SMEP, XCR0

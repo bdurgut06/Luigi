@@ -1,1 +1,12 @@
-//! x86-64 backend: instruction selection, register allocation, hand-written encoder, v3/v4 tiers.
+//! x86-64 backend: hand-written encoder, instruction selection, register allocation and code emission.
+
+#![forbid(unsafe_code)]
+
+pub mod abi;
+pub mod asm;
+mod codegen;
+
+pub use codegen::{ALLOCATABLE, CodegenError, Compiled, Config, compile};
+
+#[cfg(test)]
+mod asm_tests;

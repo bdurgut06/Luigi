@@ -1,0 +1,430 @@
+//! Regions (the translation unit) and the builder that creates them.
+
+use crate::inst::{Block, Inst, InstData, Value};
+use crate::types::{BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp, mask};
+
+/// One translation unit: basic blocks of SSA instructions with a single entry (block 0) and one or more exits.
+///
+/// Instructions live in one arena; a [`Value`] is the index of the instruction that defines it. Blocks list their
+/// instructions in order, and the last one is the block's terminator.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Region {
+    /// Guest address of the first instruction.
+    pub entry_pc: u64,
+    insts: Vec<InstData>,
+    blocks: Vec<Vec<Value>>,
+}
+
+impl Region {
+    pub fn new(entry_pc: u64) -> Region {
+        Region {
+            entry_pc,
+            insts: Vec::new(),
+            blocks: vec![Vec::new()],
+        }
+    }
+
+    pub fn num_insts(&self) -> usize {
+        self.insts.len()
+    }
+
+    pub fn num_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn blocks(&self) -> impl Iterator<Item = Block> + use<> {
+        (0..self.blocks.len() as u32).map(Block)
+    }
+
+    /// Instructions of `block`, in order.
+    pub fn block_insts(&self, block: Block) -> &[Value] {
+        &self.blocks[block.index()]
+    }
+
+    /// Mutable instruction list of `block`, for passes that remove or reorder instructions.
+    pub fn block_insts_mut(&mut self, block: Block) -> &mut Vec<Value> {
+        &mut self.blocks[block.index()]
+    }
+
+    pub fn inst(&self, v: Value) -> &Inst {
+        &self.insts[v.index()].inst
+    }
+
+    pub fn inst_mut(&mut self, v: Value) -> &mut Inst {
+        &mut self.insts[v.index()].inst
+    }
+
+    pub fn data(&self, v: Value) -> &InstData {
+        &self.insts[v.index()]
+    }
+
+    /// Result type of the instruction defining `v`.
+    ///
+    /// # Panics
+    /// If that instruction has no result.
+    pub fn ty(&self, v: Value) -> Type {
+        self.insts[v.index()]
+            .ty
+            .unwrap_or_else(|| panic!("{v:?} has no result"))
+    }
+
+    /// Appends an instruction to the arena without placing it in a block.
+    pub fn push_inst(&mut self, inst: Inst, ty: Option<Type>) -> Value {
+        let v = Value(self.insts.len() as u32);
+        self.insts.push(InstData { inst, ty });
+        v
+    }
+
+    pub fn add_block(&mut self) -> Block {
+        self.blocks.push(Vec::new());
+        Block(self.blocks.len() as u32 - 1)
+    }
+
+    /// The last instruction of `block`, if it is a terminator.
+    pub fn terminator(&self, block: Block) -> Option<&Inst> {
+        let last = *self.blocks[block.index()].last()?;
+        let inst = self.inst(last);
+        inst.is_terminator().then_some(inst)
+    }
+
+    /// Replaces every use of `from` with `to`.
+    pub fn replace_uses(&mut self, from: Value, to: Value) {
+        for data in &mut self.insts {
+            data.inst.for_each_arg_mut(|v| {
+                if *v == from {
+                    *v = to;
+                }
+            });
+        }
+    }
+
+    /// Number of uses of each value by instructions that are placed in a block.
+    pub fn use_counts(&self) -> Vec<u32> {
+        let mut counts = vec![0u32; self.insts.len()];
+        for block in &self.blocks {
+            for &v in block {
+                self.inst(v).for_each_arg(|a| counts[a.index()] += 1);
+            }
+        }
+        counts
+    }
+
+    /// If `v` is a constant, its value.
+    pub fn as_const(&self, v: Value) -> Option<u128> {
+        match self.inst(v) {
+            Inst::Const { value } => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Number of instructions placed in blocks.
+    pub fn len(&self) -> usize {
+        self.blocks.iter().map(Vec::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Successors of `block` (empty if it has no terminator yet).
+    pub fn successors(&self, block: Block) -> Vec<Block> {
+        self.terminator(block).map(Inst::successors).unwrap_or_default()
+    }
+
+    /// Blocks reachable from the entry, in reverse postorder: the entry first, and every block after all of its
+    /// predecessors (regions are acyclic).
+    pub fn reverse_postorder(&self) -> Vec<Block> {
+        let mut seen = vec![false; self.num_blocks()];
+        let mut post = Vec::with_capacity(self.num_blocks());
+        let mut stack = vec![(Block::ENTRY, 0usize)];
+        seen[0] = true;
+        while let Some(&mut (b, ref mut i)) = stack.last_mut() {
+            let succs = self.successors(b);
+            if let Some(&s) = succs.get(*i) {
+                *i += 1;
+                if !seen[s.index()] {
+                    seen[s.index()] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                post.push(b);
+                stack.pop();
+            }
+        }
+        post.reverse();
+        post
+    }
+
+    /// Predecessors of each block, counting only edges from reachable blocks.
+    pub fn predecessors(&self) -> Vec<Vec<Block>> {
+        let mut preds = vec![Vec::new(); self.num_blocks()];
+        for b in self.reverse_postorder() {
+            for s in self.successors(b) {
+                preds[s.index()].push(b);
+            }
+        }
+        preds
+    }
+}
+
+/// Appends instructions to a [`Region`]. Result types are inferred from the operands; [`crate::verify`] checks
+/// that the operands make sense.
+pub struct Builder {
+    region: Region,
+    current: Block,
+}
+
+impl Builder {
+    pub fn new(entry_pc: u64) -> Builder {
+        Builder {
+            region: Region::new(entry_pc),
+            current: Block::ENTRY,
+        }
+    }
+
+    pub fn finish(self) -> Region {
+        self.region
+    }
+
+    pub fn region(&self) -> &Region {
+        &self.region
+    }
+
+    pub fn current_block(&self) -> Block {
+        self.current
+    }
+
+    pub fn create_block(&mut self) -> Block {
+        self.region.add_block()
+    }
+
+    pub fn switch_to(&mut self, block: Block) {
+        self.current = block;
+    }
+
+    /// True once the current block ends in a terminator.
+    pub fn is_terminated(&self) -> bool {
+        self.region.terminator(self.current).is_some()
+    }
+
+    pub fn ty(&self, v: Value) -> Type {
+        self.region.ty(v)
+    }
+
+    /// Appends `inst` with result type `ty` to the current block.
+    pub fn push(&mut self, inst: Inst, ty: Option<Type>) -> Value {
+        let v = self.region.push_inst(inst, ty);
+        self.region.blocks[self.current.index()].push(v);
+        v
+    }
+
+    fn push_value(&mut self, inst: Inst, ty: Type) -> Value {
+        self.push(inst, Some(ty))
+    }
+
+    fn push_void(&mut self, inst: Inst) {
+        self.push(inst, None);
+    }
+
+    pub fn iconst(&mut self, ty: Type, value: u128) -> Value {
+        self.push_value(
+            Inst::Const {
+                value: value & ty.mask(),
+            },
+            ty,
+        )
+    }
+
+    pub fn i64(&mut self, value: u64) -> Value {
+        self.iconst(Type::I64, value as u128)
+    }
+
+    pub fn i32(&mut self, value: u32) -> Value {
+        self.iconst(Type::I32, value as u128)
+    }
+
+    pub fn bool(&mut self, value: bool) -> Value {
+        self.iconst(Type::I1, value as u128)
+    }
+
+    /// A flags constant from a 4-bit NZCV value.
+    pub fn flags_const(&mut self, nzcv: u8) -> Value {
+        self.iconst(Type::Flags, nzcv as u128)
+    }
+
+    pub fn get_reg(&mut self, reg: GuestReg) -> Value {
+        self.push_value(Inst::GetReg { reg }, Type::I64)
+    }
+
+    pub fn set_reg(&mut self, reg: GuestReg, value: Value) {
+        self.push_void(Inst::SetReg { reg, value });
+    }
+
+    pub fn get_flags(&mut self) -> Value {
+        self.push_value(Inst::GetFlags, Type::Flags)
+    }
+
+    pub fn set_flags(&mut self, flags: Value) {
+        self.push_void(Inst::SetFlags { flags });
+    }
+
+    pub fn unary(&mut self, op: UnaryOp, arg: Value) -> Value {
+        let ty = self.ty(arg);
+        self.push_value(Inst::Unary { op, arg }, ty)
+    }
+
+    pub fn binary(&mut self, op: BinaryOp, lhs: Value, rhs: Value) -> Value {
+        let ty = self.ty(lhs);
+        self.push_value(Inst::Binary { op, lhs, rhs }, ty)
+    }
+
+    pub fn add(&mut self, lhs: Value, rhs: Value) -> Value {
+        self.binary(BinaryOp::Add, lhs, rhs)
+    }
+
+    pub fn sub(&mut self, lhs: Value, rhs: Value) -> Value {
+        self.binary(BinaryOp::Sub, lhs, rhs)
+    }
+
+    pub fn and(&mut self, lhs: Value, rhs: Value) -> Value {
+        self.binary(BinaryOp::And, lhs, rhs)
+    }
+
+    pub fn or(&mut self, lhs: Value, rhs: Value) -> Value {
+        self.binary(BinaryOp::Or, lhs, rhs)
+    }
+
+    pub fn xor(&mut self, lhs: Value, rhs: Value) -> Value {
+        self.binary(BinaryOp::Xor, lhs, rhs)
+    }
+
+    pub fn shl(&mut self, lhs: Value, rhs: Value) -> Value {
+        self.binary(BinaryOp::Shl, lhs, rhs)
+    }
+
+    pub fn icmp(&mut self, cc: IntCC, lhs: Value, rhs: Value) -> Value {
+        self.push_value(Inst::Icmp { cc, lhs, rhs }, Type::I1)
+    }
+
+    /// Extends or truncates `arg` to `ty`; returns `arg` itself if it already has that type.
+    pub fn ext(&mut self, op: ExtOp, arg: Value, ty: Type) -> Value {
+        if self.ty(arg) == ty {
+            return arg;
+        }
+        self.push_value(Inst::Ext { op, arg }, ty)
+    }
+
+    pub fn zext(&mut self, arg: Value, ty: Type) -> Value {
+        self.ext(ExtOp::Zext, arg, ty)
+    }
+
+    pub fn sext(&mut self, arg: Value, ty: Type) -> Value {
+        self.ext(ExtOp::Sext, arg, ty)
+    }
+
+    pub fn trunc(&mut self, arg: Value, ty: Type) -> Value {
+        self.ext(ExtOp::Trunc, arg, ty)
+    }
+
+    pub fn extract(&mut self, arg: Value, lsb: u8, width: u8, signed: bool) -> Value {
+        let ty = self.ty(arg);
+        self.push_value(
+            Inst::Extract {
+                arg,
+                lsb,
+                width,
+                signed,
+            },
+            ty,
+        )
+    }
+
+    pub fn deposit(&mut self, dst: Value, src: Value, lsb: u8, width: u8) -> Value {
+        let ty = self.ty(dst);
+        self.push_value(Inst::Deposit { dst, src, lsb, width }, ty)
+    }
+
+    pub fn select(&mut self, cond: Value, then: Value, els: Value) -> Value {
+        let ty = self.ty(then);
+        self.push_value(Inst::Select { cond, then, els }, ty)
+    }
+
+    pub fn adc(&mut self, lhs: Value, rhs: Value, carry: Value) -> Value {
+        let ty = self.ty(lhs);
+        self.push_value(Inst::Adc { lhs, rhs, carry }, ty)
+    }
+
+    pub fn sbc(&mut self, lhs: Value, rhs: Value, carry: Value) -> Value {
+        let ty = self.ty(lhs);
+        self.push_value(Inst::Sbc { lhs, rhs, carry }, ty)
+    }
+
+    pub fn add_flags(&mut self, lhs: Value, rhs: Value) -> Value {
+        self.push_value(Inst::AddFlags { lhs, rhs }, Type::Flags)
+    }
+
+    pub fn sub_flags(&mut self, lhs: Value, rhs: Value) -> Value {
+        self.push_value(Inst::SubFlags { lhs, rhs }, Type::Flags)
+    }
+
+    pub fn adc_flags(&mut self, lhs: Value, rhs: Value, carry: Value) -> Value {
+        self.push_value(Inst::AdcFlags { lhs, rhs, carry }, Type::Flags)
+    }
+
+    pub fn sbc_flags(&mut self, lhs: Value, rhs: Value, carry: Value) -> Value {
+        self.push_value(Inst::SbcFlags { lhs, rhs, carry }, Type::Flags)
+    }
+
+    pub fn logic_flags(&mut self, arg: Value) -> Value {
+        self.push_value(Inst::LogicFlags { arg }, Type::Flags)
+    }
+
+    pub fn cond(&mut self, flags: Value, cc: Cond) -> Value {
+        self.push_value(Inst::Cond { flags, cc }, Type::I1)
+    }
+
+    pub fn flags_pack(&mut self, flags: Value) -> Value {
+        self.push_value(Inst::FlagsPack { flags }, Type::I64)
+    }
+
+    pub fn flags_unpack(&mut self, arg: Value) -> Value {
+        self.push_value(Inst::FlagsUnpack { arg }, Type::Flags)
+    }
+
+    pub fn load(&mut self, ty: Type, addr: Value, ord: Ordering) -> Value {
+        self.push_value(Inst::Load { addr, ord }, ty)
+    }
+
+    pub fn store(&mut self, addr: Value, value: Value, ord: Ordering) {
+        self.push_void(Inst::Store { addr, value, ord });
+    }
+
+    pub fn fence(&mut self, kind: FenceKind) {
+        self.push_void(Inst::Fence { kind });
+    }
+
+    pub fn br(&mut self, target: Block) {
+        self.push_void(Inst::Br { target });
+    }
+
+    pub fn cond_br(&mut self, cond: Value, then: Block, els: Block) {
+        self.push_void(Inst::CondBr { cond, then, els });
+    }
+
+    pub fn exit_direct(&mut self, pc: u64) {
+        self.push_void(Inst::ExitDirect { pc });
+    }
+
+    pub fn exit_indirect(&mut self, target: Value) {
+        self.push_void(Inst::ExitIndirect { target });
+    }
+
+    pub fn exit_exception(&mut self, kind: ExceptionKind, pc: u64, imm: u32) {
+        self.push_void(Inst::ExitException { kind, pc, imm });
+    }
+
+    /// `mask(bits)` as a constant of type `ty`.
+    pub fn mask_const(&mut self, ty: Type, bits: u32) -> Value {
+        self.iconst(ty, mask(bits))
+    }
+}
