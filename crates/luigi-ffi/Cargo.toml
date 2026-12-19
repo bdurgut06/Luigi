@@ -1,0 +1,15 @@
+[package]
+name = "luigi-ffi"
+description = "Stable C ABI used by QEMU's accel/luigi (libluigi.so / libluigi.a)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "luigi"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "luigi-jit"
+description = "Translation pipeline, code cache, lookup tables, chaining, invalidation and fault metadata."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+luigi-a64.workspace = true
+luigi-ir.workspace = true
+luigi-opt.workspace = true
+luigi-x86.workspace = true
+
+[dev-dependencies]
+luigi-testvec.workspace = true

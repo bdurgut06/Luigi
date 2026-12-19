@@ -1,6 +1,6 @@
 # Development
 
-## 1. Repository layout (planned)
+## 1. Repository layout
 
 ```
 Luigi/
@@ -17,28 +17,54 @@ Luigi/
 │   ├── luigi-stub/         # in-VM stub, no JIT           (x86_64-unknown-none)
 │   ├── luigi-vmm/          # host KVM side                (std, Linux only)
 │   ├── luigi-ffi/          # C ABI for QEMU               (std)
-│   └── luigi-harness/      # standalone test runner       (std)
-├── qemu/                   # accel/luigi patch series + pinned QEMU version file
+│   ├── luigi-harness/      # standalone test runner       (std)
+│   └── luigi-testvec/      # test-vector format and shared test fixtures (host, tests only)
+├── qemu/                   # (planned) accel/luigi patch series + pinned QEMU version file
 ├── tests/
-│   ├── a64/                # per-instruction test vectors
-│   ├── baremetal/          # small arm64 test programs (asm/C)
-│   └── linux/              # boot test configs (buildroot)
+│   ├── a64/                # per-instruction test vectors: templates, generated vectors, qemu-aarch64 runner
+│   ├── baremetal/          # small arm64 test programs (asm/C): CoreMark port, crt0, linker script
+│   └── linux/              # (planned) boot test configs (buildroot)
 ├── docs/
 └── xtask/                  # cargo xtask build/test/bench orchestration
 ```
 
-## 2. Building (planned)
+## 2. Building
 
 ```sh
-rustup show                       # installs the toolchain from rust-toolchain.toml
-cargo xtask build                 # builds stub image, host crates and luigi.h
-cargo xtask qemu                  # fetches pinned QEMU, applies patches, builds qemu-system-aarch64
+rustup toolchain install          # installs the toolchain from rust-toolchain.toml
+cargo xtask build [--release]     # builds host crates, stub image and luigi.h
 cargo test                        # unit tests (host only, no KVM needed)
+cargo xtask ci                    # everything CI runs: fmt, clippy, tests, build
+cargo xtask gen-vectors           # regenerate tests/a64/vectors.txt (llvm-mc, clang, qemu-aarch64)
+cargo xtask fuzz-decoder [N]      # compare the decoder with llvm-mc on N random words
+cargo xtask coremark [--iterations N] [-- HARNESS-OPTIONS]
+                                  # fetch pinned CoreMark into target/, build it with clang, run it hosted
+```
+
+`luigi-harness run [--interp] [--no-opt] [--no-chain] [--max-insns N] [--regs N] [--stats] IMAGE.elf` runs a
+bare-metal arm64 ELF in hosted mode. Images talk to it with `HVC #0` (`tests/baremetal/common/luigi_hosted.h`:
+exit, putchar, monotonic time).
+
+Test vectors: each line of `tests/a64/templates.txt` is an instruction plus operand constraints. `gen-vectors`
+assembles them, runs each instruction with seeded random inputs under `qemu-aarch64` (a freestanding runner that
+executes one instruction between `BRK` traps and reports registers, flags and memory), and writes the results to
+`tests/a64/vectors.txt`, which is checked in. Vectors are regenerated only when templates change.
+
+Planned, not implemented yet:
+
+```sh
+cargo xtask qemu                  # fetches pinned QEMU, applies patches, builds qemu-system-aarch64
 cargo xtask test --kvm            # tests that need /dev/kvm
 ```
 
-The stub is built for `x86_64-unknown-none` and embedded into `luigi-vmm` with `include_bytes!`, so there is a
-single artifact to ship.
+`cargo xtask build` writes the stub image to `target/luigi/<profile>/luigi-stub.elf` and the C header to
+`target/luigi/include/luigi.h`; `libluigi.so` / `libluigi.a` are in Cargo's usual `target/<profile>/`.
+
+`luigi-stub` is built for `x86_64-unknown-none` and is left out of the workspace's default members, so plain
+`cargo build` / `cargo test` never build it for the host. `luigi-vmm`'s build script builds it for its own target
+(a nested `cargo build` with a separate target directory, since stable Cargo has no artifact dependencies) and
+embeds it with `include_bytes!` as `luigi_vmm::STUB_IMAGE`, so there is a single artifact to ship. The ELF copy in
+`target/luigi/` is for debugging the stub; `xtask ci` lints the stub for its own target.
 
 Key dependencies (kept minimal):
 
@@ -67,6 +93,9 @@ Correctness is the hardest part of an emulator, so testing is layered:
 
 ## 4. Debugging aids
 
+- Available now: `LUIGI_DUMP=region.ir [LUIGI_REGS=n] cargo test -p luigi-x86 --test dump -- --nocapture` prints
+  the x86 code generated for an IR text file. The JIT differential test shrinks a failing instruction sequence
+  and prints its IR. `luigi-harness --interp/--no-opt/--no-chain/--regs` isolate a stage.
 - `LUIGI_LOG=trace` with per-subsystem filters (`jit`, `mmu`, `exit`, `exc`).
 - `LUIGI_DUMP=ir,opt,asm`: dump guest code, IR before and after passes, and generated x86 for each block.
 - In-VM **trace ring buffer** flushed to the host on exit or crash (the stub has no direct I/O).
@@ -76,7 +105,7 @@ Correctness is the hardest part of an emulator, so testing is layered:
 
 ## 5. Coding rules
 
-- `#![forbid(unsafe_code)]` in `luigi-a64`, `luigi-ir`, `luigi-opt`. `unsafe` blocks elsewhere carry a
+- `#![forbid(unsafe_code)]` in `luigi-a64`, `luigi-ir`, `luigi-opt`, `luigi-x86`. `unsafe` blocks elsewhere carry a
   `// SAFETY:` comment, and new `unsafe` needs review.
 - No panics across FFI. Fallible APIs return `Result`, and guest-triggerable conditions never panic the host. A bad
   guest gets an arm64 exception, never a host crash.

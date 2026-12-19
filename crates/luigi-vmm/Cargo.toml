@@ -1,0 +1,11 @@
+[package]
+name = "luigi-vmm"
+description = "Host KVM side: VM setup, memslots, vCPU threads, exit handling and stub loading."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

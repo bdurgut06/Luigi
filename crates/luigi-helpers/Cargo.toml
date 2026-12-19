@@ -1,0 +1,11 @@
+[package]
+name = "luigi-helpers"
+description = "Helper routines called from translated code (rare FP/crypto ops, etc.)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -99,6 +99,28 @@ keep servicing requests posted to it, otherwise two vCPUs flushing at the same t
 running guest code (WFI, exits to the host) count as acked and flush before they re-enter the guest. The stress
 tests for this land in M7.
 
+### ADR-012: Hand-written A64 decode tree
+**Status:** Accepted (M1)
+**Decision:** `luigi-a64` decodes with hand-written `match` trees that follow the Arm ARM's encoding-index
+hierarchy (op0 → class → group), not with a decoder generated from an `encodings.toml` table.
+**Alternatives:** the table-driven generator originally planned in [translator §1](translator.md#1-decoder-luigi-a64).
+**Why:** the operand extraction (bit masks, shifted immediates, unallocated combinations) is most of the work and
+does not fit a mask/value table well, so a table would still need hand-written field code per class. The tree is
+plain Rust, has no build step, and the `llvm-mc` fuzzer (`cargo xtask fuzz-decoder`) checks it against an
+independent decoder.
+**Revisit if:** FP/AdvSIMD (M5) makes the tree unwieldy; a generator could then cover just those classes.
+
+### ADR-013: Single-result IR with acyclic regions
+**Status:** Accepted (M1)
+**Decision:** every IR instruction has at most one result. Flag computations are separate instructions next to
+the arithmetic (`v = add a, b` and `f = add_flags a, b`), so dead flags disappear through DCE and the backend can
+emit one x86 instruction for both. Regions have no phis and no back edges: guest loops close through block
+chaining.
+**Alternatives:** multi-result ops (`add_flags → (result, nzcv)`), phis and loops inside regions.
+**Why:** single results keep the builder, verifier, interpreter, text format and passes simple, and acyclic
+regions make liveness a single linear pass and let the register allocator give each value one location for its
+whole life. Superblocks (M8) stay acyclic; loops inside a region would need phis, and are revisited with them.
+
 ---
 
 ## Proposed (needs a prototype before acceptance)

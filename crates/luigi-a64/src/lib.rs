@@ -1,0 +1,11 @@
+//! A64 instruction decoder and lifter (arm64 to Luigi IR).
+
+#![forbid(unsafe_code)]
+
+mod decode;
+mod insn;
+mod lift;
+
+pub use decode::{decode, decode_bit_masks};
+pub use insn::*;
+pub use lift::{PAGE_SIZE, lift_block};

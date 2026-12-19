@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+# luigi-stub is built only for x86_64-unknown-none (by `cargo xtask build`),
+# so plain `cargo build` / `cargo test` at the root leave it out.
+default-members = [
+    "crates/luigi-a64",
+    "crates/luigi-ir",
+    "crates/luigi-opt",
+    "crates/luigi-x86",
+    "crates/luigi-jit",
+    "crates/luigi-mmu",
+    "crates/luigi-helpers",
+    "crates/luigi-vmm",
+    "crates/luigi-ffi",
+    "crates/luigi-harness",
+    "crates/luigi-testvec",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "GPL-2.0-only"
+repository = "https://github.com/bdurgut06/Luigi"
+publish = false
+
+[workspace.dependencies]
+# Internal crates are added here as they start depending on each other.
+luigi-a64 = { path = "crates/luigi-a64" }
+luigi-helpers = { path = "crates/luigi-helpers" }
+luigi-ir = { path = "crates/luigi-ir" }
+luigi-jit = { path = "crates/luigi-jit" }
+luigi-mmu = { path = "crates/luigi-mmu" }
+luigi-opt = { path = "crates/luigi-opt" }
+luigi-testvec = { path = "crates/luigi-testvec" }
+luigi-x86 = { path = "crates/luigi-x86" }
+libc = "0.2.191"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+# Every `unsafe` block carries a `// SAFETY:` comment (docs/development.md §5).
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+# No unwinding across the C ABI (docs/qemu-integration.md §2).
+panic = "abort"
