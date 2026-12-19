@@ -1,0 +1,71 @@
+//! The contract between generated code and the runtime that runs it (`luigi-jit` in hosted mode, `luigi-stub`
+//! inside the VM later).
+//!
+//! - `r15` points to the vCPU **context block** (layout below) for the whole time translated code runs.
+//! - `rsp` points to a frame of [`FRAME_SLOTS`] 8-byte spill slots (`[rsp + 8 * n]`), set up by the entry
+//!   trampoline. Translated code never pushes, pops or calls.
+//! - Guest memory is addressed through `GS`: `gs:[guest address]`. In hosted mode the address is also truncated
+//!   to 32 bits with the `0x67` address-size prefix, so it always lands in a 4 GiB reservation.
+//! - Translated code leaves by storing an exit reason (and details) in the context block and jumping to the
+//!   address in `ctx.epilogue`.
+//! - `rax`, `rcx`, `rdx` and `r11` are scratch registers; the rest of the allocatable registers are only live
+//!   inside a region. Callee-saved registers are saved by the trampoline, not by translated code.
+
+/// Offsets into the context block.
+pub mod ctx {
+    /// `X0`–`X30` and `SP` (index 31), 8 bytes each.
+    pub const REGS: i32 = 0;
+    pub const PC: i32 = 256;
+    /// NZCV as four bytes, each 0 or 1.
+    pub const FLAG_N: i32 = 264;
+    pub const FLAG_Z: i32 = 265;
+    pub const FLAG_C: i32 = 266;
+    pub const FLAG_V: i32 = 267;
+    /// Non-zero when the runtime wants translated code to stop at the next block entry.
+    pub const PENDING: i32 = 268;
+    /// One of [`super::exit`].
+    pub const EXIT_REASON: i32 = 272;
+    /// Immediate of an exception exit.
+    pub const EXIT_IMM: i32 = 276;
+    /// For [`super::exit::CHAIN`]: host address of the `rel32` field of the `jmp` to patch.
+    pub const CHAIN_SITE: i32 = 280;
+    /// Address of the indirect-branch lookup table ([`super::LOOKUP_ENTRIES`] entries of [`super::LookupEntry`]).
+    pub const LOOKUP: i32 = 288;
+    /// Address translated code jumps to when it exits.
+    pub const EPILOGUE: i32 = 296;
+    pub const SIZE: usize = 304;
+
+    pub const fn reg(index: usize) -> i32 {
+        REGS + 8 * index as i32
+    }
+}
+
+/// Exit reasons (`ctx.exit_reason`).
+pub mod exit {
+    /// An unchained direct exit: `ctx.pc` is the target, `ctx.chain_site` the jump to patch.
+    pub const CHAIN: u32 = 1;
+    /// An indirect branch missed the lookup table: `ctx.pc` is the target.
+    pub const INDIRECT: u32 = 2;
+    /// `exit_exception`: bits 15:8 hold the [`luigi_ir::ExceptionKind`] index, `ctx.pc` the instruction,
+    /// `ctx.exit_imm` its immediate.
+    pub const EXCEPTION: u32 = 3;
+    /// `ctx.pending` was set at a block entry: `ctx.pc` is that block.
+    pub const PENDING: u32 = 4;
+}
+
+/// Spill slots in the frame.
+pub const FRAME_SLOTS: usize = 256;
+
+/// Number of lookup-table entries (a power of two). Index: `(pc >> 2) & (LOOKUP_ENTRIES - 1)`.
+pub const LOOKUP_ENTRIES: usize = 4096;
+
+/// One lookup-table entry: a guest PC and the host address of its translation. Empty entries hold
+/// [`EMPTY_PC`], which no guest PC can equal (it is not 4-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LookupEntry {
+    pub pc: u64,
+    pub host: u64,
+}
+
+pub const EMPTY_PC: u64 = u64::MAX;

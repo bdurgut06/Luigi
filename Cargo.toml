@@ -14,6 +14,7 @@ default-members = [
     "crates/luigi-vmm",
     "crates/luigi-ffi",
     "crates/luigi-harness",
+    "crates/luigi-testvec",
     "xtask",
 ]
 
@@ -26,8 +27,15 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates are added here as they start depending on each other.
+luigi-a64 = { path = "crates/luigi-a64" }
 luigi-helpers = { path = "crates/luigi-helpers" }
+luigi-ir = { path = "crates/luigi-ir" }
+luigi-jit = { path = "crates/luigi-jit" }
 luigi-mmu = { path = "crates/luigi-mmu" }
+luigi-opt = { path = "crates/luigi-opt" }
+luigi-testvec = { path = "crates/luigi-testvec" }
+luigi-x86 = { path = "crates/luigi-x86" }
+libc = "0.2.191"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

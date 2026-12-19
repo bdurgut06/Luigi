@@ -7,5 +7,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+luigi-ir.workspace = true
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "intel"] }
+luigi-ir = { path = "../luigi-ir" }

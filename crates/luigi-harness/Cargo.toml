@@ -9,3 +9,9 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+luigi-a64.workspace = true
+luigi-ir.workspace = true
+luigi-jit.workspace = true
+luigi-x86.workspace = true

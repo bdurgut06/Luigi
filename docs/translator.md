@@ -18,11 +18,13 @@ as much as code quality does.
 
 ## 1. Decoder (`luigi-a64`)
 
-- Table-driven decoder generated at build time from a hand-maintained encoding table (`encodings.toml`:
-  mask, value, mnemonic, fields). Output is a compact `Insn` enum with decoded operands.
+- Hand-written decode tree following the Arm ARM encoding index (ADR-012). Output is a compact `Insn` enum with
+  decoded operands.
 - Covers A64 base, FP/AdvSIMD, LSE, crypto, and system instructions (`MRS`/`MSR`, `SYS`, barriers, `HINT`).
+  **Status (M1):** the base integer, branch, load/store and system-hint classes. Allocated encodings that are not
+  supported yet decode to `Insn::Unsupported`, and the lifter turns them into an UNDEF exit.
 - Unallocated encodings decode to `Insn::Undefined` → UNDEF exception.
-- Verified by fuzzing against a reference disassembler (LLVM `llvm-mc` / `objdump`) in CI.
+- Verified by fuzzing against `llvm-mc --disassemble` (`cargo xtask fuzz-decoder`).
 
 ## 2. The Luigi IR (`luigi-ir`)
 
@@ -30,9 +32,11 @@ as much as code quality does.
 
 - **SSA form**, one IR *region* per translation unit (a basic block at first, later a superblock/trace).
 - A region is a list of **basic blocks** with explicit terminators. Internal control flow (from `CSEL`-like
-  expansions or helper fast and slow paths) is allowed. The region has one entry and one or more **exits**.
-- Values are typed: `i1, i8, i16, i32, i64, i128, f32, f64, v128` (plus `v256`/`v512` only in backend-lowered
-  form).
+  expansions or helper fast and slow paths) is allowed, but it is **acyclic** and there are no phis: guest loops
+  close through block chaining (ADR-013). The region has one entry and one or more **exits**.
+- Every instruction has **at most one result**; the instruction's index is its value (`v12`).
+- Values are typed: `i1, i8, i16, i32, i64, i128, f32, f64, v128`, and `flags` (a 4-bit NZCV) (plus `v256`/`v512`
+  only in backend-lowered form).
 - The IR knows **nothing about x86**. It describes arm64 semantics in a target-neutral way, but its operation set is
   chosen so that common arm64 idioms lower to good x86 code.
 
@@ -40,10 +44,10 @@ as much as code quality does.
 
 | Category | Ops |
 |---|---|
-| Guest state | `get_reg r`, `set_reg r, v`, `get_vreg`, `set_vreg`, `get_flag {n,z,c,v}`, `set_flags`, `get_sysreg`, `set_sysreg` |
+| Guest state | `get_reg r`, `set_reg r, v`, `get_vreg`, `set_vreg`, `get_flags`, `set_flags f`, `get_sysreg`, `set_sysreg` |
 | Integer | `add, sub, mul, umulh, smulh, udiv, sdiv, and, or, xor, andn, not, shl, lshr, ashr, ror, clz, ctz, popcnt, bswap, rbit` |
 | Bitfield | `extract v, lsb, width, signed`, `deposit dst, src, lsb, width`, `zext`, `sext`, `trunc` |
-| Flags | `add_flags a, b, carry_in` → (result, nzcv), `sub_flags`, `logic_flags`, `cond nzcv, cc` → `i1` |
+| Flags | `add_flags a, b`, `sub_flags a, b`, `adc_flags a, b, c`, `sbc_flags a, b, c`, `logic_flags v` → `flags`; `adc`/`sbc a, b, c`; `cond f, cc` → `i1`; `flags_pack`/`flags_unpack` (for `MRS`/`MSR NZCV`) |
 | Select | `select c, a, b` |
 | Memory | `load.{size}.{ord} addr`, `store.{size}.{ord} addr, v`, `load_excl`, `store_excl`, `atomic_rmw op`, `cmpxchg`, `fence kind` |
 | FP / SIMD | `fadd, fsub, fmul, fdiv, fma, fsqrt, fmin, fmax, fcvt, fcmp`, lane-wise `vadd.N, vmul.N, vshuf, vtbl, vext …` |
@@ -55,8 +59,9 @@ and an **EL hint**, so the backend can pick the right instruction and fault-reco
 
 ### 2.3 Flags as values
 
-NZCV is **not** a register in the IR. Flag-producing ops return an explicit `nzcv` value, and consumers (`cond`,
-`adc`, `csel`) take it as an operand. Benefits:
+NZCV is **not** a register in the IR. Flag-producing ops return an explicit `flags` value, separate from the
+arithmetic result (`v = sub a, b` plus `f = sub_flags a, b`), and consumers (`cond`, `set_flags`) take it as an
+operand. Benefits:
 
 - Dead flag computations disappear through ordinary DCE (most arm64 `ADDS`/`SUBS`/`CMP` results are consumed once,
   immediately).
@@ -66,6 +71,13 @@ NZCV is **not** a register in the IR. Flag-producing ops return an explicit `nzc
 
 Mapping note: arm64 `C` after subtraction means *no borrow*, which is the inverse of x86 `CF`. The backend tracks
 carry polarity on fused flags and inverts condition codes as needed, so no extra instructions are emitted.
+
+**Status (M2):** the backend moves each `set_flags f` and `cond f` directly behind the producer of `f` (unless a
+`get_flags`, another `set_flags` or a possibly faulting access is in the way). A producer whose consumers all sit
+there leaves its result only in EFLAGS: `set_flags` becomes four `setcc` stores, and a `cond` used by a branch or
+`select` becomes the `jcc`/`cmovcc` itself. The context block stores NZCV as four bytes (`n, z, c, v`), so
+reading one flag is a byte compare. Conditions with no single x86 equivalent after an addition (`HI`/`LS`) fall
+back to building the nibble.
 
 ### 2.4 Tooling
 
@@ -89,7 +101,8 @@ Ordered roughly by expected payoff:
    register survives to the exit.
 2. **Dead flag elimination** (falls out of DCE with flags-as-values).
 3. **Constant folding & propagation**, including flags of constant operations.
-4. **Address-mode folding:** `add(base, shl(idx, k))` + offset → x86 `[base + idx*2^k + disp]`.
+4. **Address-mode folding:** `add(base, shl(idx, k))` + offset → x86 `[base + idx*2^k + disp]`. Done during
+   instruction selection in `luigi-x86`, since only the backend knows what an x86 operand can hold.
 5. **Dead code elimination.**
 6. **Peephole simplification:** canonicalize `sub x, 0`, `and x, -1`, `extract`/`deposit` chains, `select` of
    constants → `setcc`/`sbb` patterns.
@@ -98,14 +111,24 @@ Ordered roughly by expected payoff:
 
 Passes must be **linear or near-linear** in region size. Superlinear passes need an explicit size cap.
 
+**Status (M2):** passes 1, 2, 3 (with identity simplifications such as `x - x`, `trunc(zext x)` and constant
+`cond_br`) and 5 run in `luigi_opt::optimize`; 4 is in the backend. Forwarding keeps every `set_reg` that comes
+before a possibly faulting access, so guest state stays precise at faults.
+
 ## 5. Register allocation
 
 - arm64 has 31 GPRs + SP, but x86-64 has 16 GPRs, so guest registers cannot be pinned 1:1.
 - **Fixed reservations:** `r15` holds the vCPU context pointer. In EL0 code, `r14` holds the user-view address mask
   `0x00FF_FFFF_FFFF_FFFF`, and EL1 code can allocate it normally. `rsp` stays the stub's stack and is never a
   guest register. Guest-to-x86 address relocation lives in `GS.base`, so it costs no register.
-- **Linear-scan allocator** over the SSA region, with live ranges built in one backward pass. Guest registers are
-  loaded from the context block on first use and written back at exits only if modified.
+- **Linear-scan allocator** over the SSA region in reverse postorder. Regions are acyclic, so each value's
+  interval runs from its definition to its last use, and it keeps one location (register or spill slot) for that
+  whole interval. When registers run out, the interval that ends last is spilled. Guest registers are loaded from
+  the context block on first use and written back at exits only if modified (the forwarding pass).
+- **Status (M2):** allocatable registers are `rbx, rsi, rdi, r8, r9, r10, r12, r13, r14, rbp`; `rax, rcx, rdx,
+  r11` are scratch for instruction sequences (division, shifts by `cl`, spilled operands), `r15` is the context
+  pointer and `rsp` points at a frame of 256 spill slots. The test suites also run with 1–3 registers to exercise
+  spilling. The `r14` user-mask reservation arrives with EL0 support (M4).
 - Vector registers: on v3 hosts 16 `ymm`/`xmm` registers are allocatable. On **v4 hosts all 32 arm64 `V`
   registers fit in `xmm0–xmm31`**, so the allocator can pin hot V registers across chained blocks.
 - BMI2 (`shlx/shrx/sarx/rorx`, `andn`) gives flag-free, 3-operand forms that reduce copies and avoid clobbering
@@ -121,6 +144,12 @@ Passes must be **linear or near-linear** in region size. Superlinear passes need
 - **Code cache:** a memfd-backed memslot. The host maps it **RW and non-executable**, and the VM maps it
   **read-only + executable**, so W^X holds and generated code never runs in the host process. Blocks carry exit
   stubs that the stub can patch for chaining through a supervisor-only RW alias.
+- **Status (M2, hosted mode):** for tests and `luigi-harness`, `luigi-jit` maps the same kind of memfd twice in
+  its own process (RW alias + RX view) and runs translations there on a flat 4 GiB guest memory reached through
+  `GS` with 32-bit addressing. A direct exit is a `jmp rel32` with a 4-byte-aligned `rel32`, first aimed at a stub
+  that reports the chain site, then patched with one atomic store. An indirect exit probes a 4096-entry
+  `{guest pc, host address}` table inline before returning to the dispatcher. Each region starts with a one-byte
+  pending-work check. The ABI between generated code and the runtime is in `luigi_x86::abi`.
 - **Guest memory accesses are lowered per view** (see [memory §3](memory-and-mmu.md#3-solution-two-address-space-views--a-reserved-window)):
 
   | Context | Lowering |

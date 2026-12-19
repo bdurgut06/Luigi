@@ -6,12 +6,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod coremark;
+mod fuzz_decoder;
+mod vectors;
+
 const USAGE: &str = "\
 usage: cargo xtask <command> [options]
 
 commands:
   build [--release]   build the host crates, the stub image and luigi.h
   ci                  run every CI check: fmt, clippy, tests, build
+  gen-vectors         regenerate tests/a64/vectors.txt (needs llvm-mc, clang, qemu-aarch64)
+  fuzz-decoder [N]    compare the A64 decoder with llvm-mc on N random words (default 200000)
+  coremark [--iterations N] [-- HARNESS-OPTIONS]
+                      fetch, build and run CoreMark hosted in luigi-harness (needs git, clang, ld.lld);
+                      N = 0 (default) runs for at least 10 s, as a valid result needs
 ";
 
 /// Target the in-VM stub is built for.
@@ -32,6 +41,22 @@ fn main() -> ExitCode {
     let result = match command {
         "build" => parse_build(rest).and_then(build),
         "ci" => no_options(rest).and_then(|()| ci()),
+        "gen-vectors" => no_options(rest).and_then(|()| {
+            let root = workspace_root();
+            vectors::gen_vectors(&root, &target_dir(&root))
+        }),
+        "fuzz-decoder" => match rest {
+            [] => fuzz_decoder::fuzz_decoder(200_000),
+            [n] => n
+                .parse()
+                .map_err(|_| format!("bad count `{n}`"))
+                .and_then(fuzz_decoder::fuzz_decoder),
+            _ => Err("usage: cargo xtask fuzz-decoder [count]".into()),
+        },
+        "coremark" => coremark::parse(rest).and_then(|args| {
+            let root = workspace_root();
+            coremark::coremark(&root, &target_dir(&root), args)
+        }),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
             Ok(())
@@ -172,6 +197,18 @@ fn cargo<'a>(dir: &Path, args: impl IntoIterator<Item = &'a str>, extra: &[&str]
     let mut cmd = Command::new(&cargo);
     cmd.current_dir(dir).args(args).args(extra);
     let shown = display_command(&cmd);
+    eprintln!("$ {shown}");
+    let status = cmd.status().map_err(|err| format!("cannot run `{shown}`: {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("`{shown}` failed: {status}"))
+    }
+}
+
+/// Runs any command, failing if it does not exit successfully.
+fn run_tool(cmd: &mut Command) -> Result {
+    let shown = display_command(cmd);
     eprintln!("$ {shown}");
     let status = cmd.status().map_err(|err| format!("cannot run `{shown}`: {err}"))?;
     if status.success() {
