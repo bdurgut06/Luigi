@@ -1,0 +1,158 @@
+# Architecture
+
+## 1. Overview
+
+Luigi has three layers:
+
+1. **QEMU (unchanged, plus a small accelerator shim):** owns the machine (`-M virt`), devices, the GICv3
+   distributor/redistributors, firmware loading, the monitor, migration and the libvirt interface.
+2. **Luigi host side (Rust, runs in the QEMU process):**
+   - `luigi-vmm` creates an x86-64 KVM VM, registers guest RAM, runs one KVM vCPU per arm64 vCPU and services exits.
+   - **The JIT runs here, on the host** (`luigi-jit`: decode → IR → optimize → x86-64). It writes translations into
+     a code-cache memory region shared with the VM.
+3. **Luigi stub (`luigi-stub`, small `no_std` Rust, runs inside the KVM VM at x86 ring 0):** *no translator.* It
+   handles exception and interrupt entry, arm64 EL transitions, shadow page-table filling, slow-path memory
+   accesses and the code-cache lookup. On a lookup miss it exits to the host to request a translation.
+
+Translated guest code runs inside the VM at native speed. The JIT and all generated-code management stay on the
+host (ADR-007).
+
+```
+┌──────────────────────────── host: qemu-system-aarch64 process ────────────────────────────┐
+│  QEMU core: machine "virt", GICv3, virtio, PL011, PCIe, fw_cfg, monitor, migration        │
+│        ▲ MMIO / sysreg callbacks          │ IRQ lines, reset, state sync                  │
+│  accel/luigi (C shim) ──── C ABI (libluigi, cbindgen header) ────┐                        │
+│                                                                  ▼                        │
+│  luigi-vmm: KVM VM fd · memslots · vCPU threads · exit loop                               │
+│  luigi-jit: decoder → IR → passes → x86-64 backend ──writes──► code cache (shared memslot) │
+│        │ KVM_RUN ▲ exits: TRANSLATE · MMIO · SYSREG · WFI · PSCI · INVALIDATE             │
+└────────┼─────────┼─────────────────────────────────────────────────────────────────────────┘
+         ▼         │
+┌──────────────────────────── x86-64 KVM guest (one per arm64 VM) ───────────────────────────┐
+│  luigi-stub (ring 0): IDT · EL switch trampolines · #PF shadow fill · #GP slow path        │
+│                       lookup table (PC → translation) · soft-TLB fill · TLBI handling       │
+│  code cache (read-only + executable to the VM):                                            │
+│     translated arm64 EL1 code (ring 0, kernel view)   translated EL0 code (ring 3, user view)│
+└────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+## 2. Why KVM-hosted?
+
+Following published work on hardware-accelerated DBT (for example the *Captive* system), running translated code
+inside a VM gives Luigi:
+
+- **Hardware address translation:** arm64 virtual addresses are mapped with real x86 page tables inside the VM.
+  Kernel-mode guest loads become one x86 `mov`, and user-mode loads add two ALU µops (see
+  [memory](memory-and-mmu.md#3-solution-two-address-space-views--a-reserved-window)). A software TLB lookup is
+  where software emulators such as TCG lose most of their time.
+- **Cheap fault handling:** a first touch of a page raises an x86 `#PF` inside the VM and is handled by the stub
+  without leaving the VM.
+- **Hardware isolation:** generated code never executes in the host process. It runs only inside the KVM
+  sandbox, and the host keeps the only writable mapping of the code cache.
+
+The costs are complexity (two execution environments, a custom ring-0 stub) and exit latency for translations and
+device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
+
+## 3. Components (Rust workspace)
+
+| Crate | Environment | Responsibility |
+|---|---|---|
+| `luigi-a64` | host | A64 instruction decoder and lifter (arm64 → Luigi IR) |
+| `luigi-ir` | host | Hand-written IR: types, builder, verifier, printer, reference interpreter |
+| `luigi-opt` | host | IR optimization passes |
+| `luigi-x86` | host | x86-64 backend: instruction selection, register allocation, hand-written encoder, v3/v4 tiers |
+| `luigi-jit` | host | Translation pipeline, code-cache allocation, lookup tables, chaining, invalidation, fault metadata |
+| `luigi-mmu` | `no_std`, host + stub | arm64 stage-1 page-table walker and permission computation (shared, so host and stub agree exactly) |
+| `luigi-helpers` | `no_std`, host + stub | Pure helper routines called from translated code (rare FP/crypto ops, etc.) |
+| `luigi-stub` | `x86_64-unknown-none` | In-VM stub: exceptions, EL transitions, shadow fill, slow-path accesses, lookup, exits |
+| `luigi-vmm` | host (Linux) | KVM setup, memslots, vCPU threads, exit handling, stub loading |
+| `luigi-ffi` | host | Stable C ABI used by QEMU (`libluigi.so` / `.a`) and the generated header |
+| `luigi-harness` | host | Standalone runner for bare-metal arm64 test images without QEMU (minimal UART/timer) |
+| `xtask` | host | Build orchestration (stub image, header generation, test suites) |
+
+## 4. Execution model
+
+### 4.1 vCPU lifecycle
+
+1. QEMU creates an arm64 vCPU, and the shim calls `luigi_vcpu_create()`.
+2. `luigi-vmm` creates a KVM vCPU and sets its x86 state directly (long mode, CR3, GDT/IDT, `CR4.FSGSBASE`,
+   `PCIDE`, `SMEP`, `OSXSAVE` + XCR0 for AVX/AVX-512, CPUID passthrough of host features). It enters the stub
+   with a per-vCPU context block.
+3. The QEMU vCPU thread loops on `luigi_vcpu_run()` → `KVM_RUN`. One host thread drives one guest vCPU (true
+   parallelism, like QEMU MTTCG).
+
+### 4.2 Translation on demand
+
+```
+ guest PC ─► stub lookup (PC, view, ASID, EL) ──hit──► translated block ──chain──► next block
+                     │ miss                                    │ indirect branch: inline lookup
+                     ▼                                         ▼
+     VMCALL TRANSLATE ─► KVM exit ─► host JIT (on this vCPU's host thread)
+                                    ├─ walk guest page tables (luigi-mmu), check execute permission
+                                    ├─ reuse translation of same PA, or decode → IR → opt → x86-64
+                                    └─ publish into code cache + lookup table ─► KVM_RUN resumes
+```
+
+- The **first translation** of a block happens on the requesting vCPU's host thread, which has the lowest
+  latency. To amortize exits, the JIT also translates the block's static successors in the same request.
+- A **background JIT worker pool** (later, M8) retranslates hot blocks into optimized superblocks and publishes
+  them atomically. vCPUs keep running the old version meanwhile.
+- **Blocks** end at branches, exception-generating instructions, system register writes that change translation
+  state, and guest page boundaries.
+- **Chaining:** direct branches to translated blocks are patched to jump directly. The stub patches chain slots
+  through a supervisor-only RW alias, so no exit is needed. Indirect branches (`BR`, `RET`) use an inline hash
+  lookup plus a return-address prediction stack.
+- **Interrupt checks:** a single flag test at block entry. QEMU (via the host) sets the flag in the shared
+  context block. A pending IRQ makes the stub perform arm64 exception entry to `VBAR_EL1`. The same flag also
+  signals other pending work, such as TLB shootdown requests from other vCPUs, so they add no cost to the test.
+
+### 4.3 Guest CPU state
+
+The arm64 architectural state (X0–X30, SP_EL0/SP_EL1, PC, NZCV, V0–V31, FPCR/FPSR, PSTATE, system registers) lives
+in a per-vCPU **context block** in the window, which both the stub and the host can access. Translated code keeps
+hot guest registers in x86 registers within a block and writes them back at exits.
+
+### 4.4 Exits to the host
+
+| Exit | Handled by |
+|---|---|
+| `TRANSLATE` (lookup miss) | Host JIT |
+| `INVALIDATE` (write to a code page, `IC IVAU`/`IALLU`) | Host JIT invalidates translations by PA |
+| MMIO access to a non-RAM physical address | QEMU memory dispatch (`address_space_rw`) |
+| GIC CPU interface sysregs (`ICC_*`) | QEMU GICv3 CPU interface (fast paths: Q6, decided later) |
+| `WFI` / `WFE` | Host thread sleeps until an interrupt or event |
+| `HVC`/`SMC` PSCI calls | Luigi PSCI → QEMU (CPU on/off, reset, poweroff) |
+| Unimplemented sysreg/instruction | Logged; UNDEF injected (abort in debug builds) |
+| Trace-buffer flush, stub panic | Host logger |
+
+Everything else stays inside the VM: page faults and shadow fills, slow-path accesses, TLB maintenance, exceptions
+and `SVC`/`ERET`, timer reads (`CNTVCT` from the TSC), and chain patching.
+
+## 5. Threading & concurrency
+
+- One host thread per guest vCPU, driven by QEMU's vCPU thread. The JIT runs on these threads, plus optional
+  background workers.
+- **The code cache is per VM and shared** by all vCPUs. The host allocates and writes code; publication is an
+  atomic pointer store into lookup tables. Freed code is reclaimed by epoch, so no vCPU runs code that has been
+  freed. Patching live code (chain slots) uses aligned atomic writes, following the x86 cross-modifying-code
+  rules.
+- **Cross-vCPU events** (IPIs, TLB shootdown for `TLBI … IS`, code invalidation) set a flag in the target context
+  block. If the target is running guest code it sees the flag at its next block entry. If it is blocked in the
+  host (WFI), its thread is woken.
+- **TLB shootdown does not stall the issuer.** Targets flush at their next checkpoint and ack. The issuer waits
+  for the acks only at its next `DSB`, which is where arm64 requires a broadcast TLBI to be complete, so a burst of
+  TLBIs costs one wait (ADR-011, [memory §6.1](memory-and-mmu.md#61-broadcast-tlbi-is-shootdown)).
+- The arm64 memory model is *weaker* than x86 TSO, so most guest ordering is preserved for free (see
+  [translator §7](translator.md#7-memory-ordering-and-atomics)).
+
+## 6. Supported guest architecture (target)
+
+- **ISA:** ARMv8.0-A A64 + LSE atomics (v8.1), CRC32, AES/SHA1/SHA2/PMULL, FP16 conversions. Later: other v8.x
+  features that distributions detect at runtime (`LDAPR`, DotProd, …).
+- **Exception levels:** EL0 and EL1. The guest boots at EL1 (`-M virt,virtualization=off,secure=off`).
+- **MMU:** 48-bit VA (no FEAT_LVA), 4 KiB granule first, then 16/64 KiB; 8-bit ASIDs; `CSV3 = 1`.
+- **Guest RAM:** up to ~120 GiB (window physmap limit; see [memory §3.1](memory-and-mmu.md#31-the-window-identical-in-both-views)).
+- **Generic timer:** virtual and physical, `CNTVCT_EL0` derived from the host TSC.
+- **GIC:** GICv3 (provided by QEMU).
+- **vCPUs:** initial target 8, design limit 64.
+- **Fast guest profile:** Linux ≥ 5.11. Other guests are correct but may hit slow paths.
