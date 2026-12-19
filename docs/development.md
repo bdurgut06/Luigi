@@ -1,6 +1,6 @@
 # Development
 
-## 1. Repository layout (planned)
+## 1. Repository layout
 
 ```
 Luigi/
@@ -18,8 +18,8 @@ Luigi/
 │   ├── luigi-vmm/          # host KVM side                (std, Linux only)
 │   ├── luigi-ffi/          # C ABI for QEMU               (std)
 │   └── luigi-harness/      # standalone test runner       (std)
-├── qemu/                   # accel/luigi patch series + pinned QEMU version file
-├── tests/
+├── qemu/                   # (planned) accel/luigi patch series + pinned QEMU version file
+├── tests/                  # (planned)
 │   ├── a64/                # per-instruction test vectors
 │   ├── baremetal/          # small arm64 test programs (asm/C)
 │   └── linux/              # boot test configs (buildroot)
@@ -27,18 +27,30 @@ Luigi/
 └── xtask/                  # cargo xtask build/test/bench orchestration
 ```
 
-## 2. Building (planned)
+## 2. Building
 
 ```sh
-rustup show                       # installs the toolchain from rust-toolchain.toml
-cargo xtask build                 # builds stub image, host crates and luigi.h
-cargo xtask qemu                  # fetches pinned QEMU, applies patches, builds qemu-system-aarch64
+rustup toolchain install          # installs the toolchain from rust-toolchain.toml
+cargo xtask build [--release]     # builds host crates, stub image and luigi.h
 cargo test                        # unit tests (host only, no KVM needed)
+cargo xtask ci                    # everything CI runs: fmt, clippy, tests, build
+```
+
+Planned, not implemented yet:
+
+```sh
+cargo xtask qemu                  # fetches pinned QEMU, applies patches, builds qemu-system-aarch64
 cargo xtask test --kvm            # tests that need /dev/kvm
 ```
 
-The stub is built for `x86_64-unknown-none` and embedded into `luigi-vmm` with `include_bytes!`, so there is a
-single artifact to ship.
+`cargo xtask build` writes the stub image to `target/luigi/<profile>/luigi-stub.elf` and the C header to
+`target/luigi/include/luigi.h`; `libluigi.so` / `libluigi.a` are in Cargo's usual `target/<profile>/`.
+
+`luigi-stub` is built for `x86_64-unknown-none` and is left out of the workspace's default members, so plain
+`cargo build` / `cargo test` never build it for the host. `luigi-vmm`'s build script builds it for its own target
+(a nested `cargo build` with a separate target directory, since stable Cargo has no artifact dependencies) and
+embeds it with `include_bytes!` as `luigi_vmm::STUB_IMAGE`, so there is a single artifact to ship. The ELF copy in
+`target/luigi/` is for debugging the stub; `xtask ci` lints the stub for its own target.
 
 Key dependencies (kept minimal):
 

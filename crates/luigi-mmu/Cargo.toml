@@ -1,0 +1,11 @@
+[package]
+name = "luigi-mmu"
+description = "arm64 stage-1 page-table walker and permission computation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

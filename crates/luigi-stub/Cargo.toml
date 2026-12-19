@@ -1,0 +1,21 @@
+[package]
+name = "luigi-stub"
+description = "In-VM stub: exceptions, EL transitions, shadow fill, slow-path accesses, lookup and exits."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Built only for x86_64-unknown-none, by `cargo xtask build`.
+[[bin]]
+name = "luigi-stub"
+test = false
+bench = false
+
+[dependencies]
+luigi-helpers.workspace = true
+luigi-mmu.workspace = true
+
+[lints]
+workspace = true
