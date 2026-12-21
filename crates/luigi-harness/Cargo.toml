@@ -14,4 +14,6 @@ workspace = true
 luigi-a64.workspace = true
 luigi-ir.workspace = true
 luigi-jit.workspace = true
+luigi-mmu.workspace = true
+luigi-vmm = { path = "../luigi-vmm" }
 luigi-x86.workspace = true

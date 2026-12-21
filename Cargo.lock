@@ -145,6 +145,8 @@ dependencies = [
  "luigi-a64",
  "luigi-ir",
  "luigi-jit",
+ "luigi-mmu",
+ "luigi-vmm",
  "luigi-x86",
 ]
 
@@ -199,6 +201,16 @@ dependencies = [
 [[package]]
 name = "luigi-vmm"
 version = "0.0.0"
+dependencies = [
+ "libc",
+ "luigi-a64",
+ "luigi-ir",
+ "luigi-jit",
+ "luigi-mmu",
+ "luigi-opt",
+ "luigi-testvec",
+ "luigi-x86",
+]
 
 [[package]]
 name = "luigi-x86"
