@@ -1,0 +1,148 @@
+//! M3 exit criterion: M2 per-instruction vectors, loop+chaining, trace ring, and panic reporting execute
+//! correctly inside a KVM virtual machine via `luigi-stub` and the host JIT.
+
+use luigi_testvec::{CODE_BASE, DATA_BASE, DATA_SIZE, SLOT, shipped_vectors};
+use luigi_vmm::{Machine, MachineConfig, NoDevices, StopReason, VmmError};
+
+const RAM_BASE: u64 = 0x4000_0000;
+const RAM_SIZE: usize = 300 << 20; // covers CODE_BASE (0x4000_0000) through DATA_BASE + DATA_SIZE (0x5000_2000)
+
+fn m3_machine(max_insns: usize, optimize: bool, max_regs: usize) -> Machine {
+    Machine::new(MachineConfig {
+        ram_base: RAM_BASE,
+        ram_size: RAM_SIZE,
+        max_insns,
+        optimize,
+        max_regs,
+        trap_brk_to_host: true,
+        trap_hvc_to_host: true,
+        ..MachineConfig::default()
+    })
+    .expect("failed to create KVM machine")
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn m3_vectors_in_kvm_optimized() {
+    run_vectors_in_kvm(true, luigi_x86::ALLOCATABLE.len());
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn m3_vectors_in_kvm_unoptimized() {
+    run_vectors_in_kvm(false, luigi_x86::ALLOCATABLE.len());
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn m3_vectors_in_kvm_one_register() {
+    run_vectors_in_kvm(true, 1);
+}
+
+fn run_vectors_in_kvm(optimize: bool, max_regs: usize) {
+    let vectors = shipped_vectors();
+    let mut vm = m3_machine(1, optimize, max_regs);
+    let mut data_out = vec![0u8; DATA_SIZE as usize];
+    let mut failures = Vec::new();
+
+    for (idx, v) in vectors.iter().enumerate() {
+        let mem = v.memory();
+        vm.write_ram(CODE_BASE, &mem.code);
+        vm.write_ram(DATA_BASE, &mem.data);
+        vm.flush_jit();
+
+        let state = v.input().guest_state();
+        vm.context_mut().load(&state);
+        assert_eq!(vm.context().pc, SLOT);
+
+        match vm.run(&mut NoDevices) {
+            Ok(StopReason::Brk { imm: 0, .. }) => {}
+            other => {
+                failures.push(format!("[{idx}] {}: unexpected exit {other:?}", v.asm));
+                if failures.len() >= 10 {
+                    break;
+                }
+                continue;
+            }
+        }
+        vm.read_ram(DATA_BASE, &mut data_out);
+        if let Err(e) = v.check(&vm.context().to_state(), &data_out) {
+            failures.push(format!("[{idx}] {e}"));
+            if failures.len() >= 20 {
+                break;
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "{} of {} vectors failed in KVM:\n{}",
+        failures.len(),
+        vectors.len(),
+        failures.join("\n")
+    );
+}
+
+/// Same loop + indirect call + direct call program as M2's differential test.
+const LOOP: [u32; 11] = [
+    0xd2800000, // mov x0, #0
+    0xd2800c81, // mov x1, #100
+    0x8b010000, // loop: add x0, x0, x1
+    0xf1000421, // subs x1, x1, #1
+    0x54ffffc1, // b.ne loop
+    0x10000082, // adr x2, func
+    0xd63f0040, // blr x2
+    0x94000002, // bl func
+    0xd4200000, // brk #0
+    0x91000400, // func: add x0, x0, #1
+    0xd65f03c0, // ret
+];
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn m3_loop_with_calls_and_trace_in_kvm() {
+    let mut vm = m3_machine(64, true, luigi_x86::ALLOCATABLE.len());
+    let code: Vec<u8> = LOOP.iter().flat_map(|w| w.to_le_bytes()).collect();
+    vm.write_ram(CODE_BASE, &code);
+    vm.context_mut().pc = CODE_BASE;
+
+    let stop = vm.run(&mut NoDevices).expect("VM run failed");
+    assert_eq!(
+        stop,
+        StopReason::Brk {
+            imm: 0,
+            pc: CODE_BASE + 0x20
+        }
+    );
+    let ctx = vm.context();
+    assert_eq!(ctx.regs[0], 5050 + 2);
+    assert_eq!(ctx.regs[1], 0);
+    assert_eq!(ctx.regs[30], CODE_BASE + 0x20);
+    assert_eq!(ctx.nzcv(), 0b0110, "Z and C from last subs");
+
+    let trace = vm.drain_trace();
+    assert!(!trace.is_empty(), "expected translation events in trace ring");
+    assert!(vm.jit_stats().translations >= 3);
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn m3_panic_reporting_in_kvm() {
+    // Load from an unmapped address inside the Luigi window: stub `#PF` handler detects
+    // `in_window(cr2)` and panics cleanly through `ExitCmd::Panic`.
+    let mut vm = m3_machine(64, true, luigi_x86::ALLOCATABLE.len());
+    let code: Vec<u8> = [0xf9400020u32, 0xd4200000u32] // ldr x0, [x1]; brk #0
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    vm.write_ram(CODE_BASE, &code);
+    vm.context_mut().pc = CODE_BASE;
+    vm.context_mut().regs[1] = 0xFFFF_8000_5000_0000;
+    let err = vm.run(&mut NoDevices).expect_err("expected stub panic");
+    match err {
+        VmmError::StubPanic(msg) => {
+            assert!(msg.contains("Luigi window"), "unexpected panic message: {msg}");
+        }
+        other => panic!("expected StubPanic, got {other:?}"),
+    }
+}

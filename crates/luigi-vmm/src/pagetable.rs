@@ -1,0 +1,222 @@
+//! Builds the initial 4-level x86-64 page tables covering the 128 GiB Luigi window before KVM entry.
+
+use luigi_mmu::views::{
+    CODE_EL0_SIZE, CODE_EL0_VA_BASE, CODE_EL1_SIZE, CODE_EL1_VA_BASE, CODE_GPA_BASE, CODE_RW_SIZE, CODE_RW_VA_BASE,
+    CTRL_CTX_SIZE, CTRL_EL0_STACK_SIZE, CTRL_GPA_BASE, CTRL_LOOKUP_SIZE, CTRL_OFF_CTX, CTRL_OFF_EL0_LOOKUP,
+    CTRL_OFF_EL0_STACK, CTRL_OFF_PT_POOL, CTRL_PT_POOL_SIZE, CTRL_SIZE, CTRL_VA_BASE, EL0_LOOKUP_RW_VA,
+    PHYSMAP_VA_BASE, RAM_GPA_BASE, STUB_GPA_BASE, STUB_SIZE, STUB_VA_BASE,
+};
+
+use crate::elf::{Elf, PF_W, PF_X};
+
+const PTE_P: u64 = 1 << 0;
+const PTE_RW: u64 = 1 << 1;
+const PTE_US: u64 = 1 << 2;
+const PTE_PS: u64 = 1 << 7;
+const PTE_NX: u64 = 1 << 63;
+const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+struct Pool<'a> {
+    ctrl: &'a mut [u8],
+    pool_gpa: u64,
+    used: u32,
+    cap: u32,
+}
+
+impl Pool<'_> {
+    fn alloc_page(&mut self) -> u64 {
+        assert!(self.used < self.cap, "initial PT pool exhausted");
+        let idx = self.used;
+        self.used += 1;
+        let off = CTRL_OFF_PT_POOL + (idx as usize) * 4096;
+        self.ctrl[off..off + 4096].fill(0);
+        self.pool_gpa + (idx as u64) * 4096
+    }
+
+    fn read_entry(&self, table_gpa: u64, idx: usize) -> u64 {
+        let off = CTRL_OFF_PT_POOL + (table_gpa - self.pool_gpa) as usize + idx * 8;
+        u64::from_le_bytes(self.ctrl[off..off + 8].try_into().unwrap())
+    }
+
+    fn write_entry(&mut self, table_gpa: u64, idx: usize, val: u64) {
+        let off = CTRL_OFF_PT_POOL + (table_gpa - self.pool_gpa) as usize + idx * 8;
+        self.ctrl[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn ensure_table(&mut self, parent_gpa: u64, idx: usize, user: bool) -> u64 {
+        let entry = self.read_entry(parent_gpa, idx);
+        if (entry & PTE_P) != 0 && (entry & PTE_PS) == 0 {
+            if user && (entry & PTE_US) == 0 {
+                self.write_entry(parent_gpa, idx, entry | PTE_US);
+            }
+            return entry & PTE_ADDR_MASK;
+        }
+        let child = self.alloc_page();
+        let flags = PTE_P | PTE_RW | if user { PTE_US } else { 0 };
+        self.write_entry(parent_gpa, idx, child | flags);
+        child
+    }
+
+    fn map_4k(&mut self, pml4: u64, va: u64, gpa: u64, writable: bool, user: bool, exec: bool) {
+        let i4 = ((va >> 39) & 0x1FF) as usize;
+        let i3 = ((va >> 30) & 0x1FF) as usize;
+        let i2 = ((va >> 21) & 0x1FF) as usize;
+        let i1 = ((va >> 12) & 0x1FF) as usize;
+        let pdpt = self.ensure_table(pml4, i4, user);
+        let pd = self.ensure_table(pdpt, i3, user);
+        let pt = self.ensure_table(pd, i2, user);
+        let flags =
+            PTE_P | if writable { PTE_RW } else { 0 } | if user { PTE_US } else { 0 } | if exec { 0 } else { PTE_NX };
+        self.write_entry(pt, i1, (gpa & !0xFFF) | flags);
+    }
+
+    fn map_2m(&mut self, pml4: u64, va: u64, gpa: u64, writable: bool, user: bool, exec: bool) {
+        let i4 = ((va >> 39) & 0x1FF) as usize;
+        let i3 = ((va >> 30) & 0x1FF) as usize;
+        let i2 = ((va >> 21) & 0x1FF) as usize;
+        let pdpt = self.ensure_table(pml4, i4, user);
+        let pd = self.ensure_table(pdpt, i3, user);
+        let flags = PTE_P
+            | PTE_PS
+            | if writable { PTE_RW } else { 0 }
+            | if user { PTE_US } else { 0 }
+            | if exec { 0 } else { PTE_NX };
+        self.write_entry(pd, i2, (gpa & !0x1F_FFFF) | flags);
+    }
+}
+
+pub struct InitialTables {
+    pub flat_pml4_pa: u64,
+    pub window_pdpt_pa: u64,
+    pub pt_pool_used: u32,
+}
+
+/// Builds the initial page tables inside `ctrl[CTRL_OFF_PT_POOL..]`.
+///
+/// All ring-3 accessible leaves (`CODE_EL0_VA_BASE`, `VcpuContext`, `El0SpillStack`, `El0Lookup`) get `U=1`;
+/// every privileged page (stub, `VcpuPrivState`, stacks, fault table, PT pool, `CODE_EL1`, `CODE_RW`, physmap)
+/// stays `U=0`.
+pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) -> InitialTables {
+    let pool_gpa = CTRL_GPA_BASE + CTRL_OFF_PT_POOL as u64;
+    let cap = (CTRL_PT_POOL_SIZE / 4096) as u32;
+    let mut pool = Pool {
+        ctrl,
+        pool_gpa,
+        used: 0,
+        cap,
+    };
+
+    let flat_pml4_pa = pool.alloc_page();
+    let window_pdpt_pa = pool.alloc_page();
+    // PML4[256] covers the entire 128 GiB window; leaf pages restrict `U/S` and `NX`.
+    pool.write_entry(flat_pml4_pa, 256, window_pdpt_pa | PTE_P | PTE_RW | PTE_US);
+
+    // Compute per-page flags for the stub ELF so shared boundary pages preserve all required permissions.
+    let stub_pages = STUB_SIZE / 4096;
+    let mut page_flags = vec![0u32; stub_pages];
+    for seg in &stub_elf.segments {
+        if seg.memsz == 0 {
+            continue;
+        }
+        let start = (seg.vaddr - STUB_VA_BASE) as usize;
+        let end = start + seg.memsz as usize;
+        let first = start / 4096;
+        let last = end.div_ceil(4096).min(stub_pages);
+        for slot in &mut page_flags[first..last] {
+            *slot |= seg.flags | 0x8000_0000; // present marker
+        }
+    }
+    for (p, &f) in page_flags.iter().enumerate() {
+        let off = (p * 4096) as u64;
+        if (f & 0x8000_0000) != 0 {
+            let w = (f & PF_W) != 0;
+            let x = (f & PF_X) != 0;
+            pool.map_4k(flat_pml4_pa, STUB_VA_BASE + off, STUB_GPA_BASE + off, w, false, x);
+        }
+    }
+
+    // Map CTRL_VA_BASE (64 MiB), giving `U=1` only to `VcpuContext`, `El0SpillStack`, and `El0Lookup`.
+    let el0_ctx_range = CTRL_OFF_CTX..CTRL_OFF_CTX + CTRL_CTX_SIZE;
+    let el0_stk_range = CTRL_OFF_EL0_STACK..CTRL_OFF_EL0_STACK + CTRL_EL0_STACK_SIZE;
+    let el0_lkp_range = CTRL_OFF_EL0_LOOKUP..CTRL_OFF_EL0_LOOKUP + CTRL_LOOKUP_SIZE;
+
+    for off in (0..CTRL_SIZE).step_by(4096) {
+        let va = CTRL_VA_BASE + off as u64;
+        let gpa = CTRL_GPA_BASE + off as u64;
+        let (writable, user) = if el0_ctx_range.contains(&off) || el0_stk_range.contains(&off) {
+            (true, true)
+        } else if el0_lkp_range.contains(&off) {
+            (false, true)
+        } else {
+            (true, false)
+        };
+        pool.map_4k(flat_pml4_pa, va, gpa, writable, user, false);
+    }
+
+    // Code cache:
+    // - CODE_EL1_VA_BASE: U=0, RO, X (32 MiB)
+    // - CODE_EL0_VA_BASE: U=1, RO, X (32 MiB)
+    // - CODE_RW_VA_BASE:  U=0, RW, NX (64 MiB alias)
+    for off in (0..CODE_EL1_SIZE).step_by(2 << 20) {
+        pool.map_2m(
+            flat_pml4_pa,
+            CODE_EL1_VA_BASE + off as u64,
+            CODE_GPA_BASE + off as u64,
+            false,
+            false,
+            true,
+        );
+    }
+    for off in (0..CODE_EL0_SIZE).step_by(2 << 20) {
+        pool.map_2m(
+            flat_pml4_pa,
+            CODE_EL0_VA_BASE + off as u64,
+            CODE_GPA_BASE + CODE_EL1_SIZE as u64 + off as u64,
+            false,
+            true,
+            true,
+        );
+    }
+    for off in (0..CODE_RW_SIZE).step_by(2 << 20) {
+        pool.map_2m(
+            flat_pml4_pa,
+            CODE_RW_VA_BASE + off as u64,
+            CODE_GPA_BASE + off as u64,
+            true,
+            false,
+            false,
+        );
+    }
+
+    // Supervisor-only RW alias of EL0_LOOKUP_VA so ring-3 EL0 cannot tamper with lookup entries.
+    for off in (0..CTRL_LOOKUP_SIZE).step_by(4096) {
+        pool.map_4k(
+            flat_pml4_pa,
+            EL0_LOOKUP_RW_VA + off as u64,
+            CTRL_GPA_BASE + (CTRL_OFF_EL0_LOOKUP + off) as u64,
+            true,
+            false,
+            false,
+        );
+    }
+
+    // Physmap of guest physical RAM: U=0, RW, NX (linearly mapped at PHYSMAP_VA_BASE + arm_pa).
+    let mut off = 0u64;
+    while off < ram_size {
+        let pa = ram_base + off;
+        let gpa = RAM_GPA_BASE + off;
+        if (pa & 0x1F_FFFF) == 0 && (gpa & 0x1F_FFFF) == 0 && (ram_size - off) >= (2 << 20) {
+            pool.map_2m(flat_pml4_pa, PHYSMAP_VA_BASE + pa, gpa, true, false, false);
+            off += 2 << 20;
+        } else {
+            pool.map_4k(flat_pml4_pa, PHYSMAP_VA_BASE + pa, gpa, true, false, false);
+            off += 4096;
+        }
+    }
+
+    InitialTables {
+        flat_pml4_pa,
+        window_pdpt_pa,
+        pt_pool_used: pool.used,
+    }
+}

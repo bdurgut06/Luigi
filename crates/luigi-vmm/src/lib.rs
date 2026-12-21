@@ -1,10 +1,727 @@
-//! Host KVM side: VM setup, memslots, vCPU threads, exit handling and stub loading.
+//! Host KVM side: VM setup, memslots, stub loading, host JIT serving `TRANSLATE` exits, and vCPU exit loop.
+
+use std::fmt;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use luigi_jit::Context;
+use luigi_mmu::proto::{
+    ExitCmd, FEAT_FSGSBASE, FEAT_INVPCID, FEAT_PCID, FEAT_SMEP, LUIGI_EXIT_PORT, PSTATE_DAIF_MASK, PSTATE_EL1H,
+    RamRegion, TraceEvent, VcpuPrivState, sysreg,
+};
+use luigi_mmu::views::{
+    CODE_EL1_SIZE, CODE_GPA_BASE, CODE_RW_SIZE, CTRL_GPA_BASE, CTRL_OFF_CTX, CTRL_OFF_PRIV, CTRL_PT_POOL_SIZE,
+    CTRL_SIZE, CTX_VA, EL0_EPILOGUE_VA, EL0_LOOKUP_VA, EL0_STACK_TOP_VA, EL1_LOOKUP_VA, FAULT_TABLE_VA, PT_POOL_VA,
+    RAM_GPA_BASE, SOFT_TLB_VA, STUB_GPA_BASE, STUB_SIZE, STUB_STACK_TOP_VA,
+};
+
+mod elf;
+mod jit_service;
+mod kvm;
+mod pagetable;
+
+use jit_service::JitService;
+use kvm::{Kvm, KvmExit, KvmRegs, KvmSegment, KvmUserspaceMemoryRegion, KvmXcr, KvmXcrs, Vcpu, Vm};
 
 /// The in-VM stub (`luigi-stub`) as an ELF64 x86-64 image, built by this crate's build script.
-///
-/// Embedded so that Luigi ships as a single artifact. Loading it into the VM comes in roadmap M3. The bytes are
-/// only byte-aligned: copy them before reading multi-byte fields in place.
 pub static STUB_IMAGE: &[u8] = include_bytes!(env!("LUIGI_STUB_IMAGE"));
+
+/// Default `CNTFRQ_EL0` advertised to the guest (62.5 MHz, matching QEMU's `virt` machine).
+pub const DEFAULT_CNTFRQ_HZ: u64 = 62_500_000;
+
+/// Configuration for creating a [`Machine`].
+#[derive(Clone, Debug)]
+pub struct MachineConfig {
+    /// Guest physical address of RAM (e.g. `0x4000_0000` for QEMU `virt` / bare-metal kernels).
+    pub ram_base: u64,
+    /// Guest RAM size in bytes (must be a multiple of 4 KiB).
+    pub ram_size: usize,
+    /// Maximum guest instructions per translated region.
+    pub max_insns: usize,
+    /// Run IR optimization passes.
+    pub optimize: bool,
+    /// Maximum allocatable host GPRs (1..=10).
+    pub max_regs: usize,
+    /// Forward `BRK` instructions to the host instead of taking an arm64 exception.
+    pub trap_brk_to_host: bool,
+    /// Forward `HVC` instructions to the host instead of taking an arm64 exception.
+    pub trap_hvc_to_host: bool,
+    /// Initial `CNTFRQ_EL0` value.
+    pub cntfrq_hz: u64,
+}
+
+impl Default for MachineConfig {
+    fn default() -> MachineConfig {
+        MachineConfig {
+            ram_base: 0x4000_0000,
+            ram_size: 256 << 20,
+            max_insns: 64,
+            optimize: true,
+            max_regs: luigi_x86::ALLOCATABLE.len(),
+            trap_brk_to_host: false,
+            trap_hvc_to_host: true,
+            cntfrq_hz: DEFAULT_CNTFRQ_HZ,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum VmmError {
+    Io(io::Error),
+    Elf(String),
+    StubPanic(String),
+    UnexpectedExit(KvmExit),
+}
+
+impl fmt::Display for VmmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VmmError::Io(e) => write!(f, "KVM I/O error: {e}"),
+            VmmError::Elf(e) => write!(f, "stub ELF error: {e}"),
+            VmmError::StubPanic(msg) => write!(f, "luigi-stub panic: {msg}"),
+            VmmError::UnexpectedExit(exit) => write!(f, "unexpected KVM exit: {exit:?}"),
+        }
+    }
+}
+
+impl std::error::Error for VmmError {}
+
+impl From<io::Error> for VmmError {
+    fn from(e: io::Error) -> VmmError {
+        VmmError::Io(e)
+    }
+}
+
+/// Reason [`Machine::run`] stopped and returned control to the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    Stop,
+    Brk { imm: u16, pc: u64 },
+    Hlt { imm: u16, pc: u64 },
+}
+
+/// Host device callback interface invoked by [`Machine::run`].
+pub trait DeviceHandler {
+    fn mmio_read(&mut self, _pa: u64, _size: u8) -> u64 {
+        0
+    }
+    fn mmio_write(&mut self, _pa: u64, _size: u8, _val: u64) {}
+    fn sysreg_read(&mut self, _reg: u16) -> u64 {
+        0
+    }
+    fn sysreg_write(&mut self, _reg: u16, _val: u64) {}
+    /// Returns `true` to stop the VM cleanly.
+    fn hvc(&mut self, _imm: u16, _pc: u64, _ctx: &mut Context) -> bool {
+        false
+    }
+    /// Returns `true` to stop the VM cleanly.
+    fn smc(&mut self, _imm: u16, _pc: u64, _ctx: &mut Context) -> bool {
+        false
+    }
+    /// Returns `true` if an external IRQ line is currently asserted (bit 0).
+    fn poll_irq(&mut self, _timer_ppi_mask: u64) -> bool {
+        false
+    }
+    /// Bitmask of timer PPIs enabled by the interrupt controller (bit 0 = PPI 27, bit 1 = PPI 30).
+    fn timer_ppi_enabled_mask(&self) -> u64 {
+        0
+    }
+    /// Called on `WFI` with the earliest timer wait in ns (`u64::MAX` if no timer armed).
+    fn on_wfi(&mut self, wait_ns: u64) {
+        if wait_ns == 0 {
+            return;
+        }
+        let capped = wait_ns.min(5_000_000);
+        std::thread::sleep(Duration::from_nanos(capped));
+    }
+}
+
+/// Default no-op device handler (used for M3 vector/differential tests).
+pub struct NoDevices;
+impl DeviceHandler for NoDevices {}
+
+struct MmapBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: `MmapBuf` owns its mapping exclusively.
+unsafe impl Send for MmapBuf {}
+
+impl MmapBuf {
+    fn anon(len: usize) -> io::Result<MmapBuf> {
+        // SAFETY: fresh anonymous RW mapping.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(MmapBuf {
+            ptr: NonNull::new(p.cast()).expect("mmap does not return null"),
+            len,
+        })
+    }
+
+    fn memfd(name: &std::ffi::CStr, len: usize) -> io::Result<MmapBuf> {
+        // SAFETY: valid C string, plain flags.
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: freshly created fd owned here.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: plain ftruncate on owned memfd.
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Host maps code cache RW and NON-EXECUTABLE (W^X / ADR-007).
+        // SAFETY: fresh shared RW mapping of our owned memfd.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(MmapBuf {
+            ptr: NonNull::new(p.cast()).expect("mmap does not return null"),
+            len,
+        })
+    }
+
+    fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: mapping is exclusively owned for `self.len` bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    fn as_slice_mut(&mut self) -> &mut [u8] {
+        // SAFETY: mapping is exclusively owned for `self.len` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for MmapBuf {
+    fn drop(&mut self) {
+        // SAFETY: mapping was created with `self.len` bytes and is no longer referenced.
+        unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
+    }
+}
+
+pub struct JitStats {
+    pub translations: u64,
+    pub host_bytes: u64,
+    pub invalidations: u64,
+}
+
+/// A single-vCPU KVM-hosted Luigi virtual machine.
+pub struct Machine {
+    _kvm: Kvm,
+    _vm: Vm,
+    vcpu: Vcpu,
+    _stub_mem: MmapBuf,
+    ctrl_mem: MmapBuf,
+    code_mem: MmapBuf,
+    ram_mem: MmapBuf,
+    config: MachineConfig,
+    jit: JitService,
+    trace_log: Vec<TraceEvent>,
+}
+
+fn code_seg(selector: u16) -> KvmSegment {
+    KvmSegment {
+        base: 0,
+        limit: 0xFFFF_FFFF,
+        selector,
+        type_: 0x0B, // Execute/Read, Accessed
+        present: 1,
+        dpl: 0,
+        db: 0,
+        s: 1,
+        l: 1,
+        g: 1,
+        avl: 0,
+        unusable: 0,
+        padding: 0,
+    }
+}
+
+fn data_seg(selector: u16) -> KvmSegment {
+    KvmSegment {
+        base: 0,
+        limit: 0xFFFF_FFFF,
+        selector,
+        type_: 0x03, // Read/Write, Accessed
+        present: 1,
+        dpl: 0,
+        db: 1,
+        s: 1,
+        l: 0,
+        g: 1,
+        avl: 0,
+        unusable: 0,
+        padding: 0,
+    }
+}
+
+impl Machine {
+    pub fn new(config: MachineConfig) -> Result<Machine, VmmError> {
+        let kvm = Kvm::open()?;
+        let cpuid = kvm.get_supported_cpuid()?;
+
+        // Inspect host CPUID capabilities (critical: AMD host may have pcid = false!).
+        let mut features = 0u64;
+        let mut has_xsave = false;
+        let mut xcr0_mask = 0u64;
+        for entry in &cpuid.entries[..cpuid.nent as usize] {
+            if entry.function == 1 && entry.index == 0 {
+                if (entry.ecx & (1 << 17)) != 0 {
+                    features |= FEAT_PCID;
+                }
+                if (entry.ecx & (1 << 26)) != 0 {
+                    has_xsave = true;
+                }
+            } else if entry.function == 7 && entry.index == 0 {
+                if (entry.ebx & (1 << 0)) != 0 {
+                    features |= FEAT_FSGSBASE;
+                }
+                if (entry.ebx & (1 << 7)) != 0 {
+                    features |= FEAT_SMEP;
+                }
+                if (entry.ebx & (1 << 10)) != 0 {
+                    features |= FEAT_INVPCID;
+                }
+            } else if entry.function == 0xD && entry.index == 0 {
+                xcr0_mask = entry.eax as u64 | ((entry.edx as u64) << 32);
+            }
+        }
+
+        let vm = kvm.create_vm()?;
+
+        let mut stub_mem = MmapBuf::anon(STUB_SIZE)?;
+        let mut ctrl_mem = MmapBuf::anon(CTRL_SIZE)?;
+        let mut code_mem = MmapBuf::memfd(c"luigi-code-vm", CODE_RW_SIZE)?;
+        let ram_mem = MmapBuf::anon(config.ram_size)?;
+
+        // Load embedded `luigi-stub` ELF into stub_mem.
+        let stub_elf = elf::parse(STUB_IMAGE).map_err(VmmError::Elf)?;
+        for seg in &stub_elf.segments {
+            let off = (seg.vaddr - luigi_mmu::views::STUB_VA_BASE) as usize;
+            let end = off + seg.data.len();
+            if end > STUB_SIZE {
+                return Err(VmmError::Elf("stub segment exceeds STUB_SIZE".into()));
+            }
+            stub_mem.as_slice_mut()[off..end].copy_from_slice(seg.data);
+        }
+
+        // Write ring-3 EL0 epilogue (`syscall; ud2`) at offset 0 of CODE_EL0.
+        let el0_epilogue = &mut code_mem.as_slice_mut()[CODE_EL1_SIZE..CODE_EL1_SIZE + 4];
+        el0_epilogue.copy_from_slice(&[0x0F, 0x05, 0x0F, 0x0B]);
+
+        // Build initial 4-level x86-64 page tables covering the 128 GiB window.
+        let init_pt = pagetable::build(
+            ctrl_mem.as_slice_mut(),
+            &stub_elf,
+            config.ram_base,
+            config.ram_size as u64,
+        );
+
+        // Register KVM memslots.
+        let slots = [
+            KvmUserspaceMemoryRegion {
+                slot: 0,
+                flags: 0,
+                guest_phys_addr: STUB_GPA_BASE,
+                memory_size: STUB_SIZE as u64,
+                userspace_addr: stub_mem.as_ptr() as u64,
+            },
+            KvmUserspaceMemoryRegion {
+                slot: 1,
+                flags: 0,
+                guest_phys_addr: CTRL_GPA_BASE,
+                memory_size: CTRL_SIZE as u64,
+                userspace_addr: ctrl_mem.as_ptr() as u64,
+            },
+            KvmUserspaceMemoryRegion {
+                slot: 2,
+                flags: 0,
+                guest_phys_addr: CODE_GPA_BASE,
+                memory_size: CODE_RW_SIZE as u64,
+                userspace_addr: code_mem.as_ptr() as u64,
+            },
+            KvmUserspaceMemoryRegion {
+                slot: 3,
+                flags: 0,
+                guest_phys_addr: RAM_GPA_BASE,
+                memory_size: config.ram_size as u64,
+                userspace_addr: ram_mem.as_ptr() as u64,
+            },
+        ];
+        for slot in &slots {
+            // SAFETY: all four `MmapBuf` allocations live inside `Machine` alongside `_vm`.
+            unsafe { vm.set_user_memory_region(slot)? };
+        }
+
+        let vcpu = vm.create_vcpu(0)?;
+        vcpu.set_cpuid2(&cpuid)?;
+
+        let mut sregs = vcpu.get_sregs()?;
+        sregs.cs = code_seg(0x08);
+        sregs.ds = data_seg(0x10);
+        sregs.es = data_seg(0x10);
+        sregs.fs = data_seg(0x10);
+        sregs.gs = data_seg(0x10);
+        sregs.ss = data_seg(0x10);
+        sregs.tr = KvmSegment {
+            base: 0,
+            limit: 0x67,
+            selector: 0x30,
+            type_: 0x0B,
+            present: 1,
+            dpl: 0,
+            db: 0,
+            s: 0,
+            l: 0,
+            g: 0,
+            avl: 0,
+            unusable: 0,
+            padding: 0,
+        };
+        // CR0: PE | MP | ET | NE | WP | PG (WP enforces RO even in ring 0).
+        sregs.cr0 = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 16) | (1 << 31);
+        sregs.cr3 = init_pt.flat_pml4_pa;
+        // CR4: PAE | OSFXSR | OSXMMEXCPT (+ FSGSBASE, SMEP, OSXSAVE, PCIDE only when supported).
+        let mut cr4 = (1 << 5) | (1 << 9) | (1 << 10);
+        if (features & FEAT_FSGSBASE) != 0 {
+            cr4 |= 1 << 16;
+        }
+        if (features & FEAT_PCID) != 0 {
+            cr4 |= 1 << 17;
+        }
+        if has_xsave {
+            cr4 |= 1 << 18;
+        }
+        if (features & FEAT_SMEP) != 0 {
+            cr4 |= 1 << 20;
+        }
+        sregs.cr4 = cr4;
+        // EFER: SCE | LME | LMA | NXE.
+        sregs.efer = (1 << 0) | (1 << 8) | (1 << 10) | (1 << 11);
+        vcpu.set_sregs(&sregs)?;
+
+        // Configure XCR0 (x87 + SSE + AVX when supported).
+        if has_xsave && (xcr0_mask & 0x3) == 0x3 {
+            let mut xcrs = KvmXcrs {
+                nr_xcrs: 1,
+                ..KvmXcrs::default()
+            };
+            xcrs.xcrs[0] = KvmXcr {
+                xcr: 0,
+                reserved: 0,
+                value: xcr0_mask & 0x7,
+            };
+            let _ = vcpu.set_xcrs(&xcrs);
+        }
+
+        let regs = KvmRegs {
+            rip: stub_elf.entry,
+            rsp: STUB_STACK_TOP_VA,
+            rflags: 0x2,
+            ..KvmRegs::default()
+        };
+        vcpu.set_regs(&regs)?;
+
+        let tsc_freq_hz = vcpu.get_tsc_khz().map(|khz| khz * 1000).unwrap_or(2_400_000_000);
+        // SAFETY: `rdtsc` is always available on x86-64.
+        let tsc_boot = unsafe { core::arch::x86_64::_rdtsc() };
+
+        // Populate `VcpuPrivState` in `ctrl_mem`.
+        let mut machine = Machine {
+            _kvm: kvm,
+            _vm: vm,
+            vcpu,
+            _stub_mem: stub_mem,
+            ctrl_mem,
+            code_mem,
+            ram_mem,
+            jit: JitService::new(config.max_insns, config.optimize, config.max_regs),
+            config,
+            trace_log: Vec::new(),
+        };
+
+        let ram_base = machine.config.ram_base;
+        let ram_size = machine.config.ram_size as u64;
+        let trap_brk = machine.config.trap_brk_to_host as u8;
+        let trap_hvc = machine.config.trap_hvc_to_host as u8;
+        let cntfrq = machine.config.cntfrq_hz;
+        let ps = machine.priv_state_mut();
+        ps.ctx_va = CTX_VA;
+        ps.el0_stack_top = EL0_STACK_TOP_VA;
+        ps.el0_epilogue_va = EL0_EPILOGUE_VA;
+        ps.el1_lookup_va = EL1_LOOKUP_VA;
+        ps.el0_lookup_va = EL0_LOOKUP_VA;
+        ps.soft_tlb_va = SOFT_TLB_VA;
+        ps.fault_table_va = FAULT_TABLE_VA;
+        ps.num_ram_regions = 1;
+        ps.ram_regions[0] = RamRegion {
+            guest_pa: ram_base,
+            size: ram_size,
+            x86_gpa: RAM_GPA_BASE,
+        };
+        ps.pt_pool_va = PT_POOL_VA;
+        ps.pt_pool_pa = CTRL_GPA_BASE + luigi_mmu::views::CTRL_OFF_PT_POOL as u64;
+        ps.pt_pool_pages = (CTRL_PT_POOL_SIZE / 4096) as u32;
+        ps.pt_pool_used = init_pt.pt_pool_used;
+        ps.flat_pml4_pa = init_pt.flat_pml4_pa;
+        ps.window_pdpt_pa = init_pt.window_pdpt_pa;
+        ps.features = features;
+        ps.tsc_freq_hz = tsc_freq_hz;
+        ps.tsc_boot = tsc_boot;
+        ps.trap_brk_to_host = trap_brk;
+        ps.trap_hvc_to_host = trap_hvc;
+        ps.pstate = PSTATE_EL1H | PSTATE_DAIF_MASK;
+        ps.active_el = 1;
+        ps.active_mmu = 0;
+        ps.midr_el1 = sysreg::VAL_MIDR_EL1;
+        ps.mpidr_el1 = 0x8000_0000;
+        ps.cntfrq_el0 = cntfrq;
+
+        Ok(machine)
+    }
+
+    pub fn config(&self) -> &MachineConfig {
+        &self.config
+    }
+
+    pub fn jit_stats(&self) -> JitStats {
+        JitStats {
+            translations: self.jit.translations,
+            host_bytes: self.jit.host_bytes,
+            invalidations: self.jit.invalidations,
+        }
+    }
+
+    pub fn context(&self) -> &Context {
+        // SAFETY: `CTRL_OFF_CTX` is a page-aligned `Context` inside `ctrl_mem`.
+        unsafe { &*(self.ctrl_mem.as_ptr().add(CTRL_OFF_CTX).cast::<Context>()) }
+    }
+
+    pub fn context_mut(&mut self) -> &mut Context {
+        // SAFETY: `CTRL_OFF_CTX` is a page-aligned `Context` inside `ctrl_mem`.
+        unsafe { &mut *(self.ctrl_mem.as_ptr().add(CTRL_OFF_CTX).cast::<Context>()) }
+    }
+
+    pub fn priv_state(&self) -> &VcpuPrivState {
+        // SAFETY: `CTRL_OFF_PRIV` is a page-aligned `VcpuPrivState` inside `ctrl_mem`.
+        unsafe { &*(self.ctrl_mem.as_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) }
+    }
+
+    pub fn priv_state_mut(&mut self) -> &mut VcpuPrivState {
+        // SAFETY: `CTRL_OFF_PRIV` is a page-aligned `VcpuPrivState` inside `ctrl_mem`.
+        unsafe { &mut *(self.ctrl_mem.as_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) }
+    }
+
+    pub fn set_irq(&self, asserted: bool) {
+        self.set_irq_state(asserted, 0);
+    }
+
+    pub fn set_irq_state(&self, external_irq: bool, timer_en_mask: u64) {
+        let word = (external_irq as u32) | (((timer_en_mask & 3) as u32) << 8);
+        self.priv_state().irq_pending.store(word, Ordering::Release);
+    }
+
+    pub fn write_ram(&mut self, guest_pa: u64, bytes: &[u8]) {
+        let off = (guest_pa - self.config.ram_base) as usize;
+        self.ram_mem.as_slice_mut()[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+
+    pub fn read_ram(&self, guest_pa: u64, buf: &mut [u8]) {
+        let off = (guest_pa - self.config.ram_base) as usize;
+        buf.copy_from_slice(&self.ram_mem.as_slice()[off..off + buf.len()]);
+    }
+
+    /// Flushes all cached translations and lookup tables.
+    pub fn flush_jit(&mut self) {
+        let ctrl = self.ctrl_mem.as_slice_mut();
+        // SAFETY: disjoint offsets `CTRL_OFF_PRIV` vs lookup/fault tables inside `ctrl`.
+        let ps = unsafe { &mut *(ctrl.as_mut_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
+        self.jit.flush_all(ctrl, ps);
+    }
+
+    /// Drains trace events from the stub's ring buffer into the host log and returns them.
+    pub fn drain_trace(&mut self) -> Vec<TraceEvent> {
+        // SAFETY: `CTRL_OFF_PRIV` is owned by `self.ctrl_mem`, disjoint from `self.trace_log`.
+        let ps = unsafe { &mut *(self.ctrl_mem.as_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
+        while let Some(ev) = ps.trace.pop() {
+            self.trace_log.push(ev);
+        }
+        std::mem::take(&mut self.trace_log)
+    }
+
+    /// Runs the VM until it stops (`Stop`, `Brk`, `Hlt`), panics, or encounters an unexpected KVM exit.
+    pub fn run(&mut self, devices: &mut dyn DeviceHandler) -> Result<StopReason, VmmError> {
+        loop {
+            match self.vcpu.run()? {
+                KvmExit::IoOut {
+                    port: LUIGI_EXIT_PORT,
+                    data,
+                } => {
+                    let Some(cmd) = ExitCmd::from_u8(data) else {
+                        return Err(VmmError::StubPanic(format!("unknown ExitCmd {data}")));
+                    };
+                    match cmd {
+                        ExitCmd::Translate => {
+                            let ctrl = self.ctrl_mem.as_slice_mut();
+                            // SAFETY: `CTRL_OFF_PRIV` is disjoint from lookup and fault tables inside `ctrl`.
+                            let ps = unsafe { &mut *(ctrl.as_mut_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
+                            let pc = ps.exit_arg[0];
+                            let el = ps.exit_arg[1] as u8;
+                            let (status, val) = self.jit.translate(
+                                pc,
+                                el,
+                                self.code_mem.as_slice_mut(),
+                                ctrl,
+                                self.ram_mem.as_slice(),
+                                self.config.ram_base,
+                                ps,
+                            );
+                            ps.exit_res[0] = status;
+                            ps.exit_res[1] = val;
+                        }
+                        ExitCmd::Invalidate => {
+                            let ctrl = self.ctrl_mem.as_slice_mut();
+                            // SAFETY: `CTRL_OFF_PRIV` is disjoint from lookup and fault tables inside `ctrl`.
+                            let ps = unsafe { &mut *(ctrl.as_mut_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
+                            let is_all = ps.exit_arg[0] != 0;
+                            let val = ps.exit_arg[1];
+                            self.jit.invalidate(is_all, val, ctrl, ps);
+                        }
+                        ExitCmd::Mmio => {
+                            let (pa, size, is_write, val, timer_mask) = {
+                                let ps = self.priv_state();
+                                (
+                                    ps.exit_arg[0],
+                                    ps.exit_arg[1] as u8,
+                                    ps.exit_arg[2] != 0,
+                                    ps.exit_arg[3],
+                                    ps.exit_arg[4],
+                                )
+                            };
+                            let _ = devices.poll_irq(timer_mask);
+                            if is_write {
+                                devices.mmio_write(pa, size, val);
+                            } else {
+                                let res = devices.mmio_read(pa, size);
+                                self.priv_state_mut().exit_res[0] = res;
+                            }
+                            let irq = devices.poll_irq(timer_mask);
+                            self.set_irq_state(irq, devices.timer_ppi_enabled_mask());
+                        }
+                        ExitCmd::SysReg => {
+                            let (reg, is_write, val, timer_mask) = {
+                                let ps = self.priv_state();
+                                (
+                                    ps.exit_arg[0] as u16,
+                                    ps.exit_arg[1] != 0,
+                                    ps.exit_arg[2],
+                                    ps.exit_arg[4],
+                                )
+                            };
+                            let _ = devices.poll_irq(timer_mask);
+                            if is_write {
+                                devices.sysreg_write(reg, val);
+                            } else {
+                                let res = devices.sysreg_read(reg);
+                                self.priv_state_mut().exit_res[0] = res;
+                            }
+                            let irq = devices.poll_irq(timer_mask);
+                            self.set_irq_state(irq, devices.timer_ppi_enabled_mask());
+                        }
+                        ExitCmd::Hvc => {
+                            let (imm, pc, timer_mask) = {
+                                let ps = self.priv_state();
+                                (ps.exit_arg[0] as u16, ps.exit_arg[1], ps.exit_arg[2])
+                            };
+                            let ctx = self.context_mut();
+                            let stop = devices.hvc(imm, pc, ctx);
+                            let irq = devices.poll_irq(timer_mask);
+                            self.set_irq_state(irq, devices.timer_ppi_enabled_mask());
+                            self.priv_state_mut().exit_res[0] = stop as u64;
+                        }
+                        ExitCmd::Smc => {
+                            let (imm, pc) = {
+                                let ps = self.priv_state();
+                                (ps.exit_arg[0] as u16, ps.exit_arg[1])
+                            };
+                            let ctx = self.context_mut();
+                            let stop = devices.smc(imm, pc, ctx);
+                            self.priv_state_mut().exit_res[0] = stop as u64;
+                        }
+                        ExitCmd::Brk => {
+                            let ps = self.priv_state();
+                            return Ok(StopReason::Brk {
+                                imm: ps.exit_arg[0] as u16,
+                                pc: ps.exit_arg[1],
+                            });
+                        }
+                        ExitCmd::Hlt => {
+                            let ps = self.priv_state();
+                            return Ok(StopReason::Hlt {
+                                imm: ps.exit_arg[0] as u16,
+                                pc: ps.exit_arg[1],
+                            });
+                        }
+                        ExitCmd::Wfi => {
+                            let (wait_ns, timer_mask) = {
+                                let ps = self.priv_state();
+                                (ps.exit_arg[0], ps.exit_arg[2])
+                            };
+                            devices.on_wfi(wait_ns);
+                            let irq = devices.poll_irq(timer_mask);
+                            self.set_irq_state(irq, devices.timer_ppi_enabled_mask());
+                        }
+                        ExitCmd::TraceFlush => {
+                            // SAFETY: `CTRL_OFF_PRIV` is owned by `self.ctrl_mem`, disjoint from `self.trace_log`.
+                            let ps =
+                                unsafe { &mut *(self.ctrl_mem.as_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
+                            while let Some(ev) = ps.trace.pop() {
+                                self.trace_log.push(ev);
+                            }
+                        }
+                        ExitCmd::Panic => {
+                            let ps = self.priv_state();
+                            let len = (ps.panic_len as usize).min(ps.panic_buf.len());
+                            let msg = String::from_utf8_lossy(&ps.panic_buf[..len]).into_owned();
+                            return Err(VmmError::StubPanic(msg));
+                        }
+                        ExitCmd::Stop => return Ok(StopReason::Stop),
+                    }
+                }
+                other => return Err(VmmError::UnexpectedExit(other)),
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

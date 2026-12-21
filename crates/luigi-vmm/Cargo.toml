@@ -7,5 +7,17 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+libc.workspace = true
+luigi-a64.workspace = true
+luigi-ir.workspace = true
+luigi-jit.workspace = true
+luigi-mmu.workspace = true
+luigi-opt.workspace = true
+luigi-x86.workspace = true
+
+[dev-dependencies]
+luigi-testvec.workspace = true
+
 [lints]
 workspace = true
