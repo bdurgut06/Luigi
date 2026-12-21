@@ -221,10 +221,62 @@ pub struct SysReg(pub u16);
 
 impl SysReg {
     pub const NZCV: SysReg = SysReg::new(3, 3, 4, 2, 0);
+    pub const FPCR: SysReg = SysReg::new(3, 3, 4, 4, 0);
+    pub const FPSR: SysReg = SysReg::new(3, 3, 4, 4, 1);
 
     pub const fn new(op0: u16, op1: u16, crn: u16, crm: u16, op2: u16) -> SysReg {
         SysReg(op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2)
     }
+}
+
+/// Classification of decoded FP, AdvSIMD, and Crypto instructions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FpSimdKind {
+    // Scalar FP
+    Fp1Src,
+    Fp2Src,
+    Fp3Src,
+    FpCmp,
+    FpCcmp,
+    FpCsel,
+    FpImm,
+    FpCvtInt,
+    FpCvtFixed,
+    // AdvSIMD
+    SimdCopy,
+    SimdModImm,
+    SimdShiftImm,
+    SimdThreeSame,
+    SimdThreeDiff,
+    SimdTwoRegMisc,
+    SimdIndexed,
+    SimdAcrossLanes,
+    SimdPermute,
+    SimdExt,
+    SimdTbl,
+    SimdScalarPairwise,
+    SimdScalarThreeSame,
+    SimdScalarTwoRegMisc,
+    SimdScalarShiftImm,
+    SimdScalarIndexed,
+    // Crypto
+    Aes,
+    Sha1,
+    Sha256,
+}
+
+/// LSE atomic memory operation (`LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN`/`SWP`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AtomicMemOp {
+    Add,
+    Clr,
+    Eor,
+    Set,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
+    Swp,
 }
 
 /// A decoded A64 instruction.
@@ -425,6 +477,78 @@ pub enum Insn {
     LoadLiteral { kind: LiteralKind, rt: u8, offset: i64 },
     /// `LDAR`/`STLR` of `1 << size` bytes. `rn`: 31 = SP; `rt`: 31 = zero.
     LoadStoreOrdered { size: u8, load: bool, rt: u8, rn: u8 },
+    /// Load/store exclusive (`LDXR*`/`LDAXR*`/`STXR*`/`STLXR*`/`LDXP`/`LDAXP`/`STXP`/`STLXP`).
+    LoadStoreExclusive {
+        size: u8,
+        load: bool,
+        acquire: bool,
+        release: bool,
+        pair: bool,
+        rs: u8,
+        rt: u8,
+        rt2: u8,
+        rn: u8,
+    },
+    /// LSE `CAS*` (`1 << size` bytes).
+    Cas {
+        size: u8,
+        acquire: bool,
+        release: bool,
+        rs: u8,
+        rt: u8,
+        rn: u8,
+    },
+    /// LSE `CASP*` (pair of `W` if `!sf`, pair of `X` if `sf`).
+    CasPair {
+        sf: bool,
+        acquire: bool,
+        release: bool,
+        rs: u8,
+        rt: u8,
+        rn: u8,
+    },
+    /// LSE `LDADD*`/`LDCLR*`/`LDEOR*`/`LDSET*`/`LDSMAX*`/`LDSMIN*`/`LDUMAX*`/`LDUMIN*`/`SWP*`.
+    AtomicMem {
+        size: u8,
+        op: AtomicMemOp,
+        acquire: bool,
+        release: bool,
+        rs: u8,
+        rt: u8,
+        rn: u8,
+    },
+    /// `CRC32B/H/W/X` and `CRC32CB/CH/CW/CX`.
+    Crc32 {
+        size: u8,
+        castagnoli: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// FP/SIMD single-register load/store (`size`: 0=B, 1=H, 2=S, 3=D, 4=Q).
+    LoadStoreFp {
+        size: u8,
+        load: bool,
+        rt: u8,
+        rn: u8,
+        addr: AddrMode,
+    },
+    /// FP/SIMD pair load/store (`size`: 0=S, 1=D, 2=Q).
+    LoadStorePairFp {
+        size: u8,
+        load: bool,
+        rt: u8,
+        rt2: u8,
+        rn: u8,
+        mode: PairMode,
+        offset: i64,
+    },
+    /// FP/SIMD literal load (`size`: 0=S, 1=D, 2=Q).
+    LoadLiteralFp { size: u8, rt: u8, offset: i64 },
+    /// AdvSIMD structure load/store (`LD1..4`, `ST1..4`, `LD1R..4R`).
+    SimdLoadStoreStruct { word: u32 },
+    /// Decoded FP, AdvSIMD, or Crypto instruction.
+    FpSimd { kind: FpSimdKind, word: u32 },
     /// `UDF #imm`: permanently undefined.
     Udf { imm: u16 },
     /// An unallocated encoding, or one for a feature Luigi does not advertise: UNDEFINED.
@@ -451,9 +575,24 @@ impl Insn {
             | Insn::Udf { .. }
             | Insn::Undefined
             | Insn::Unsupported => true,
-            Insn::Mrs { reg, .. } | Insn::Msr { reg, .. } => *reg != SysReg::NZCV,
+            Insn::Mrs { reg, .. } | Insn::Msr { reg, .. } => {
+                !matches!(*reg, SysReg::NZCV | SysReg::FPCR | SysReg::FPSR)
+            }
             Insn::Hint { op } => matches!(op, 2 | 3),
             Insn::Barrier { op, .. } => *op == BarrierOp::Isb,
+            _ => false,
+        }
+    }
+
+    /// True if executing this instruction is governed by `CPACR_EL1.FPEN`.
+    pub fn is_fp_simd(&self) -> bool {
+        match self {
+            Insn::LoadStoreFp { .. }
+            | Insn::LoadStorePairFp { .. }
+            | Insn::LoadLiteralFp { .. }
+            | Insn::SimdLoadStoreStruct { .. }
+            | Insn::FpSimd { .. } => true,
+            Insn::Mrs { reg, .. } | Insn::Msr { reg, .. } => matches!(*reg, SysReg::FPCR | SysReg::FPSR),
             _ => false,
         }
     }

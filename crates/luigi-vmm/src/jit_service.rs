@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use luigi_mmu::proto::{
-    FAULT_IMM, FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, FaultEntry, MAX_FAULT_ENTRIES, TRANSLATE_ERROR,
-    TRANSLATE_INSN_ABORT, TRANSLATE_OK, VcpuPrivState,
+    FAULT_IMM, FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, FaultEntry,
+    MAX_FAULT_ENTRIES, TRANSLATE_ERROR, TRANSLATE_INSN_ABORT, TRANSLATE_OK, VcpuPrivState,
 };
 use luigi_mmu::views::{
     CODE_EL0_ALLOC_START, CODE_EL0_SIZE, CODE_EL0_VA_BASE, CODE_EL1_SIZE, CODE_EL1_VA_BASE, CTRL_OFF_EL0_LOOKUP,
@@ -14,7 +14,7 @@ use luigi_mmu::views::{
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, PhysReader, walk};
 use luigi_x86::{Config, MemMode};
 
-/// Translation cache key: `(pc, pa, el, mmu_on, tbi)`.
+/// Translation cache key: `(pc, pa, el, mmu_on, tbi, fp_en)`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct CacheKey {
     pc: u64,
@@ -22,6 +22,7 @@ struct CacheKey {
     el: u8,
     mmu_on: bool,
     tbi: bool,
+    fp_en: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -43,16 +44,29 @@ pub struct JitService {
     pub invalidations: u64,
 }
 
-struct SlicePhysReader<'a> {
-    ram: &'a [u8],
-    ram_base: u64,
+/// Trait for reading guest physical memory during page-table walks and instruction fetches.
+pub trait PhysMem: PhysReader {
+    fn read_u32(&self, pa: u64) -> Option<u32>;
 }
 
-impl PhysReader for SlicePhysReader<'_> {
+pub struct SlicePhysMem<'a> {
+    pub ram: &'a [u8],
+    pub ram_base: u64,
+}
+
+impl PhysReader for SlicePhysMem<'_> {
     fn read_u64(&self, pa: u64) -> Option<u64> {
         let off = pa.checked_sub(self.ram_base)? as usize;
         let slice = self.ram.get(off..off + 8)?;
         Some(u64::from_le_bytes(slice.try_into().unwrap()))
+    }
+}
+
+impl PhysMem for SlicePhysMem<'_> {
+    fn read_u32(&self, pa: u64) -> Option<u32> {
+        let off = pa.checked_sub(self.ram_base)? as usize;
+        let slice = self.ram.get(off..off + 4)?;
+        Some(u32::from_le_bytes(slice.try_into().unwrap()))
     }
 }
 
@@ -109,8 +123,7 @@ impl JitService {
         el: u8,
         code_rw: &mut [u8],
         ctrl: &mut [u8],
-        ram: &[u8],
-        ram_base: u64,
+        mem: &dyn PhysMem,
         priv_state: &mut VcpuPrivState,
     ) -> (u64, u64) {
         if !pc.is_multiple_of(4) {
@@ -126,17 +139,22 @@ impl JitService {
         };
         let mmu_on = cfg.mmu_enabled();
         let tbi = cfg.tbi0();
+        let fpen = (priv_state.cpacr_el1 >> 20) & 3;
+        let fp_en = if el == 0 {
+            fpen == 3
+        } else {
+            fpen == 1 || fpen == 3
+        };
 
         // Walk guest page tables and check execute permissions (P-1).
         let pa = if mmu_on {
-            let reader = SlicePhysReader { ram, ram_base };
             let ctx = AccessCtx {
                 el,
                 unpriv: false,
                 pan: false,
                 kind: AccessKind::Fetch,
             };
-            match walk(&cfg, pc, ctx, &reader) {
+            match walk(&cfg, pc, ctx, mem) {
                 Ok(w) => w.pa,
                 Err(fault) => return (TRANSLATE_INSN_ABORT, fault.fsc() as u64),
             }
@@ -150,6 +168,7 @@ impl JitService {
             el,
             mmu_on,
             tbi,
+            fp_en,
         };
         if let Some(hit) = self.cache.get(&key) {
             write_lookup_entry(ctrl, el, pc, hit.entry_va);
@@ -166,12 +185,10 @@ impl JitService {
             if (word_pa & !0xFFF) != (pa & !0xFFF) {
                 return None;
             }
-            let off = word_pa.checked_sub(ram_base)? as usize;
-            let bytes = ram.get(off..off + 4)?;
-            Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            mem.read_u32(word_pa)
         };
 
-        let mut region = luigi_a64::lift_block(pc, max_insns, fetch);
+        let mut region = luigi_a64::lift_block_with_fp(pc, max_insns, fp_en, fetch);
         if self.optimize {
             luigi_opt::optimize(&mut region);
         }
@@ -307,6 +324,9 @@ fn convert_fault_site(entry_va: u64, s: &luigi_x86::FaultSite) -> FaultEntry {
     if s.is_imm {
         flags |= FAULT_IMM;
     }
+    if s.pair_va_in_slot {
+        flags |= FAULT_PAIR_VA_IN_SLOT;
+    }
     FaultEntry {
         host_rip: entry_va + s.rip_offset as u64,
         next_rip: entry_va + s.next_rip_offset as u64,
@@ -319,7 +339,8 @@ fn convert_fault_site(entry_va: u64, s: &luigi_x86::FaultSite) -> FaultEntry {
         val_reg: s.val_reg,
         size: s.size,
         flags,
-        _pad: [0; 2],
+        atomic_op: s.atomic_op,
+        aux_reg: s.aux_reg,
     }
 }
 

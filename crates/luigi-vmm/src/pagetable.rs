@@ -4,8 +4,15 @@ use luigi_mmu::views::{
     CODE_EL0_SIZE, CODE_EL0_VA_BASE, CODE_EL1_SIZE, CODE_EL1_VA_BASE, CODE_GPA_BASE, CODE_RW_SIZE, CODE_RW_VA_BASE,
     CTRL_CTX_SIZE, CTRL_EL0_STACK_SIZE, CTRL_GPA_BASE, CTRL_LOOKUP_SIZE, CTRL_OFF_CTX, CTRL_OFF_EL0_LOOKUP,
     CTRL_OFF_EL0_STACK, CTRL_OFF_PT_POOL, CTRL_PT_POOL_SIZE, CTRL_SIZE, CTRL_VA_BASE, EL0_LOOKUP_RW_VA,
-    PHYSMAP_VA_BASE, RAM_GPA_BASE, STUB_GPA_BASE, STUB_SIZE, STUB_VA_BASE,
+    PHYSMAP_MAX_SIZE, PHYSMAP_VA_BASE, RAM_GPA_BASE, STUB_GPA_BASE, STUB_SIZE, STUB_VA_BASE,
 };
+
+/// Number of 4 KiB pages at the start of the PT pool reserved exclusively for host-side page tables
+/// (`flat_pml4_pa`, `window_pdpt_pa`, and dynamic physmap mappings) in [`crate::ExternalMachine`].
+///
+/// The in-VM stub's shadow page-table allocator starts at `HOST_PT_POOL_PAGES` so late host `map_memory`
+/// or `unmap_memory` calls never collide with stub allocations.
+pub const HOST_PT_POOL_PAGES: u32 = 1024;
 
 use crate::elf::{Elf, PF_W, PF_X};
 
@@ -24,13 +31,19 @@ struct Pool<'a> {
 }
 
 impl Pool<'_> {
-    fn alloc_page(&mut self) -> u64 {
-        assert!(self.used < self.cap, "initial PT pool exhausted");
+    fn try_alloc_page(&mut self) -> Result<u64, &'static str> {
+        if self.used >= self.cap {
+            return Err("host PT pool exhausted");
+        }
         let idx = self.used;
         self.used += 1;
         let off = CTRL_OFF_PT_POOL + (idx as usize) * 4096;
         self.ctrl[off..off + 4096].fill(0);
-        self.pool_gpa + (idx as u64) * 4096
+        Ok(self.pool_gpa + (idx as u64) * 4096)
+    }
+
+    fn alloc_page(&mut self) -> u64 {
+        self.try_alloc_page().expect("initial PT pool exhausted")
     }
 
     fn read_entry(&self, table_gpa: u64, idx: usize) -> u64 {
@@ -83,6 +96,202 @@ impl Pool<'_> {
             | if exec { 0 } else { PTE_NX };
         self.write_entry(pd, i2, (gpa & !0x1F_FFFF) | flags);
     }
+
+    fn try_ensure_table(&mut self, parent_gpa: u64, idx: usize, user: bool) -> Result<u64, &'static str> {
+        let entry = self.read_entry(parent_gpa, idx);
+        if (entry & PTE_P) != 0 && (entry & PTE_PS) == 0 {
+            if user && (entry & PTE_US) == 0 {
+                self.write_entry(parent_gpa, idx, entry | PTE_US);
+            }
+            return Ok(entry & PTE_ADDR_MASK);
+        }
+        if (entry & PTE_P) != 0 && (entry & PTE_PS) != 0 {
+            // Split an existing 2 MiB leaf into 512 4 KiB entries preserving its mapping and flags.
+            let child = self.try_alloc_page()?;
+            let base_gpa = entry & !0x1F_FFFF;
+            let leaf_flags = entry & !PTE_PS & !PTE_ADDR_MASK;
+            for i in 0..512usize {
+                self.write_entry(child, i, (base_gpa + (i as u64) * 4096) | leaf_flags);
+            }
+            let dir_flags = PTE_P | PTE_RW | if user || (entry & PTE_US) != 0 { PTE_US } else { 0 };
+            self.write_entry(parent_gpa, idx, child | dir_flags);
+            return Ok(child);
+        }
+        let child = self.try_alloc_page()?;
+        let flags = PTE_P | PTE_RW | if user { PTE_US } else { 0 };
+        self.write_entry(parent_gpa, idx, child | flags);
+        Ok(child)
+    }
+
+    fn try_map_4k(&mut self, pml4: u64, va: u64, gpa: u64, writable: bool, user: bool, exec: bool) -> Result<(), &'static str> {
+        let i4 = ((va >> 39) & 0x1FF) as usize;
+        let i3 = ((va >> 30) & 0x1FF) as usize;
+        let i2 = ((va >> 21) & 0x1FF) as usize;
+        let i1 = ((va >> 12) & 0x1FF) as usize;
+        let pdpt = self.try_ensure_table(pml4, i4, user)?;
+        let pd = self.try_ensure_table(pdpt, i3, user)?;
+        let pt = self.try_ensure_table(pd, i2, user)?;
+        let flags =
+            PTE_P | if writable { PTE_RW } else { 0 } | if user { PTE_US } else { 0 } | if exec { 0 } else { PTE_NX };
+        self.write_entry(pt, i1, (gpa & !0xFFF) | flags);
+        Ok(())
+    }
+
+    fn try_map_2m(&mut self, pml4: u64, va: u64, gpa: u64, writable: bool, user: bool, exec: bool) -> Result<bool, &'static str> {
+        let i4 = ((va >> 39) & 0x1FF) as usize;
+        let i3 = ((va >> 30) & 0x1FF) as usize;
+        let i2 = ((va >> 21) & 0x1FF) as usize;
+        let pdpt = self.try_ensure_table(pml4, i4, user)?;
+        let pd = self.try_ensure_table(pdpt, i3, user)?;
+        let existing = self.read_entry(pd, i2);
+        if (existing & PTE_P) != 0 && (existing & PTE_PS) == 0 {
+            return Ok(false);
+        }
+        let flags = PTE_P
+            | PTE_PS
+            | if writable { PTE_RW } else { 0 }
+            | if user { PTE_US } else { 0 }
+            | if exec { 0 } else { PTE_NX };
+        self.write_entry(pd, i2, (gpa & !0x1F_FFFF) | flags);
+        Ok(true)
+    }
+
+    fn try_unmap_2m(&mut self, pml4: u64, va: u64) -> bool {
+        let i4 = ((va >> 39) & 0x1FF) as usize;
+        let i3 = ((va >> 30) & 0x1FF) as usize;
+        let i2 = ((va >> 21) & 0x1FF) as usize;
+        let pdpt_e = self.read_entry(pml4, i4);
+        if (pdpt_e & PTE_P) == 0 || (pdpt_e & PTE_PS) != 0 {
+            return true;
+        }
+        let pdpt = pdpt_e & PTE_ADDR_MASK;
+        let pd_e = self.read_entry(pdpt, i3);
+        if (pd_e & PTE_P) == 0 || (pd_e & PTE_PS) != 0 {
+            return true;
+        }
+        let pd = pd_e & PTE_ADDR_MASK;
+        let entry = self.read_entry(pd, i2);
+        if (entry & PTE_P) == 0 {
+            return true;
+        }
+        if (entry & PTE_PS) != 0 {
+            self.write_entry(pd, i2, 0);
+            return true;
+        }
+        false
+    }
+
+    fn try_unmap_4k(&mut self, pml4: u64, va: u64) -> Result<(), &'static str> {
+        let i4 = ((va >> 39) & 0x1FF) as usize;
+        let i3 = ((va >> 30) & 0x1FF) as usize;
+        let i2 = ((va >> 21) & 0x1FF) as usize;
+        let i1 = ((va >> 12) & 0x1FF) as usize;
+        let pdpt_e = self.read_entry(pml4, i4);
+        if (pdpt_e & PTE_P) == 0 || (pdpt_e & PTE_PS) != 0 {
+            return Ok(());
+        }
+        let pdpt = pdpt_e & PTE_ADDR_MASK;
+        let pd_e = self.read_entry(pdpt, i3);
+        if (pd_e & PTE_P) == 0 || (pd_e & PTE_PS) != 0 {
+            return Ok(());
+        }
+        let pd = pd_e & PTE_ADDR_MASK;
+        let entry = self.read_entry(pd, i2);
+        if (entry & PTE_P) == 0 {
+            return Ok(());
+        }
+        let pt = if (entry & PTE_PS) != 0 {
+            self.try_ensure_table(pd, i2, false)?
+        } else {
+            entry & PTE_ADDR_MASK
+        };
+        self.write_entry(pt, i1, 0);
+        Ok(())
+    }
+}
+
+/// Maps `[PHYSMAP_VA_BASE + guest_pa, +size)` to `[x86_gpa, +size)` in `flat_pml4_pa` (`U=0, NX=1`).
+#[allow(clippy::too_many_arguments)]
+pub fn map_physmap_region(
+    ctrl: &mut [u8],
+    pool_used: u32,
+    pool_cap: u32,
+    flat_pml4_pa: u64,
+    guest_pa: u64,
+    x86_gpa: u64,
+    size: u64,
+    writable: bool,
+) -> Result<u32, &'static str> {
+    if (guest_pa & 0xFFF) != 0 || (x86_gpa & 0xFFF) != 0 || (size & 0xFFF) != 0 {
+        return Err("physmap region must be 4 KiB aligned");
+    }
+    let end = guest_pa
+        .checked_add(size)
+        .ok_or("physmap region address overflow")?;
+    if end > PHYSMAP_MAX_SIZE {
+        return Err("physmap region exceeds 120 GiB window limit");
+    }
+    let pool_gpa = CTRL_GPA_BASE + CTRL_OFF_PT_POOL as u64;
+    let mut pool = Pool {
+        ctrl,
+        pool_gpa,
+        used: pool_used,
+        cap: pool_cap,
+    };
+    let mut off = 0u64;
+    while off < size {
+        let va = PHYSMAP_VA_BASE + guest_pa + off;
+        let gpa = x86_gpa + off;
+        if (va & 0x1F_FFFF) == 0
+            && (gpa & 0x1F_FFFF) == 0
+            && (size - off) >= (2 << 20)
+            && pool.try_map_2m(flat_pml4_pa, va, gpa, writable, false, false)?
+        {
+            off += 2 << 20;
+        } else {
+            pool.try_map_4k(flat_pml4_pa, va, gpa, writable, false, false)?;
+            off += 4096;
+        }
+    }
+    Ok(pool.used)
+}
+
+/// Unmaps `[PHYSMAP_VA_BASE + guest_pa, +size)` from `flat_pml4_pa`.
+pub fn unmap_physmap_region(
+    ctrl: &mut [u8],
+    pool_used: u32,
+    pool_cap: u32,
+    flat_pml4_pa: u64,
+    guest_pa: u64,
+    size: u64,
+) -> Result<u32, &'static str> {
+    if (guest_pa & 0xFFF) != 0 || (size & 0xFFF) != 0 {
+        return Err("physmap unmap range must be 4 KiB aligned");
+    }
+    let end = guest_pa
+        .checked_add(size)
+        .ok_or("physmap unmap range overflow")?;
+    if end > PHYSMAP_MAX_SIZE {
+        return Err("physmap unmap range exceeds 120 GiB window limit");
+    }
+    let pool_gpa = CTRL_GPA_BASE + CTRL_OFF_PT_POOL as u64;
+    let mut pool = Pool {
+        ctrl,
+        pool_gpa,
+        used: pool_used,
+        cap: pool_cap,
+    };
+    let mut off = 0u64;
+    while off < size {
+        let va = PHYSMAP_VA_BASE + guest_pa + off;
+        if (va & 0x1F_FFFF) == 0 && (size - off) >= (2 << 20) && pool.try_unmap_2m(flat_pml4_pa, va) {
+            off += 2 << 20;
+        } else {
+            pool.try_unmap_4k(flat_pml4_pa, va)?;
+            off += 4096;
+        }
+    }
+    Ok(pool.used)
 }
 
 pub struct InitialTables {

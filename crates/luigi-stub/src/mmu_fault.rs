@@ -3,8 +3,10 @@
 use core::sync::atomic::Ordering;
 
 use luigi_mmu::proto::{
-    ExitCmd, FAULT_IMM, FAULT_NO_REG, FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, PSTATE_PAN, SoftTlbEntry,
-    TRACE_MMU_FAULT, TraceEvent, VcpuPrivState,
+    ExitCmd, FAULT_ATOMIC_CMPXCHG, FAULT_ATOMIC_CMPXCHG8B, FAULT_ATOMIC_CMPXCHG16B, FAULT_ATOMIC_CMPXCHG_SET_ZF,
+    FAULT_ATOMIC_NONE, FAULT_ATOMIC_XADD, FAULT_ATOMIC_XCHG, FAULT_IMM, FAULT_NO_REG, FAULT_PAIR_VA_IN_SLOT,
+    FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, PSTATE_PAN, SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent,
+    VcpuPrivState,
 };
 use luigi_mmu::views::{in_window, kernel_va_to_x86, pa_to_physmap, user_va_to_x86};
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, WalkFault, walk};
@@ -43,6 +45,10 @@ fn mmu_cfg(priv_state: &VcpuPrivState) -> MmuConfig {
 }
 
 fn reconstruct_va(frame: &TrapFrame, entry: &luigi_mmu::proto::FaultEntry) -> u64 {
+    if (entry.flags & FAULT_PAIR_VA_IN_SLOT) != 0 {
+        // SAFETY: `SCRATCH_SLOT_VA` (slot 254) lives inside the active spill frame at `frame.rsp`.
+        return unsafe { ((frame.rsp + 254 * 8) as *const u64).read() };
+    }
     if (entry.flags & FAULT_VA_IN_RDX) != 0 {
         return frame.rdx;
     }
@@ -178,8 +184,11 @@ fn emulate_slow_access(
             }
         };
 
+        let is_writable_ram = priv_state.is_ram_writable(walk_res.pa, size as u64);
+        let is_any_ram = priv_state.is_ram(walk_res.pa, size as u64);
+
         // Cache single-page RAM translations for `LDTR`/`STTR` in the software TLB.
-        if unpriv && priv_state.is_ram(walk_res.pa, size as u64) {
+        if unpriv && (if is_write { is_writable_ram } else { is_any_ram }) {
             let idx = ((va >> 12) & 0xFF) as usize;
             let table = priv_state.soft_tlb_va as *mut SoftTlbEntry;
             let tag = (va & !0xFFF) | ((is_write as u64) << 1) | 1;
@@ -188,7 +197,29 @@ fn emulate_slow_access(
             unsafe { table.add(idx).write(SoftTlbEntry { tag, host_page }) };
         }
 
-        if priv_state.is_ram(walk_res.pa, size as u64) {
+        if entry.atomic_op != FAULT_ATOMIC_NONE && is_writable_ram {
+            if (entry.atomic_op == FAULT_ATOMIC_CMPXCHG16B && (walk_res.pa & 15) != 0)
+                || (entry.atomic_op == FAULT_ATOMIC_CMPXCHG8B && (walk_res.pa & 7) != 0)
+            {
+                inject_data_abort(
+                    priv_state,
+                    frame,
+                    va,
+                    entry.guest_pc,
+                    true,
+                    luigi_mmu::walk::WalkFault {
+                        kind: luigi_mmu::walk::WalkFaultKind::Alignment,
+                        level: 1,
+                    },
+                );
+                return;
+            }
+            complete_atomic_physmap(frame, entry, walk_res.pa);
+            frame.rip = entry.next_rip;
+            return;
+        }
+
+        if if is_write { is_writable_ram } else { is_any_ram } {
             if is_write {
                 let val = store_value_from_frame(frame, entry);
                 write_physmap(walk_res.pa, size, val);
@@ -227,7 +258,7 @@ fn emulate_slow_access(
                 return;
             }
         };
-        if priv_state.is_ram(walk_res.pa, 1) {
+        if priv_state.is_ram(walk_res.pa, 1) && (!is_write || priv_state.is_ram_writable(walk_res.pa, 1)) {
             if is_write {
                 write_physmap(walk_res.pa, 1, (val_out >> (i * 8)) & 0xFF);
             } else {
@@ -268,17 +299,19 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
 
     if !mmu_on {
         let pa = va & 0x0000_FFFF_FFFF_FFFF;
-        if priv_state.is_ram(pa, entry.size as u64) && (va & 0xFFF) + entry.size as u64 <= 4096 {
+        let ram_ok = priv_state.is_ram(pa, entry.size as u64);
+        let ro = priv_state.is_ram_readonly(pa);
+        if ram_ok && !(is_write && ro) && (va & 0xFFF) + entry.size as u64 <= 4096 {
             let Some(gpa) = priv_state.ram_gpa(pa) else {
                 panic!("RAM GPA missing for {pa:#x}");
             };
             // SAFETY: single-vCPU stub with IF=0.
             let shadow = unsafe { shadow::get() };
             let (root, _) = shadow.active_root(false, 1, 0, 0);
-            shadow.map_leaf(root, va, gpa, true, false, false, false);
+            shadow.map_leaf(root, va, gpa, !ro, false, false, false);
             return; // Retry the faulting instruction natively!
         }
-        // MMIO (or cross-page RAM/MMIO boundary).
+        // MMIO, ROM write, or cross-page boundary.
         emulate_slow_access(priv_state, frame, &entry, va, 1, false);
         return;
     }
@@ -303,8 +336,12 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
         }
     };
 
-    // If not RAM (MMIO) or crosses a 4 KiB page boundary, emulate on the slow path.
-    if !priv_state.is_ram(walk_res.pa, entry.size as u64) || (va & 0xFFF) + entry.size as u64 > 4096 {
+    // If not RAM (MMIO), write to ROM, or crosses a 4 KiB page boundary, emulate on the slow path.
+    let ro = priv_state.is_ram_readonly(walk_res.pa);
+    if !priv_state.is_ram(walk_res.pa, entry.size as u64)
+        || (is_write && ro)
+        || (va & 0xFFF) + entry.size as u64 > 4096
+    {
         emulate_slow_access(priv_state, frame, &entry, va, el, false);
         return;
     }
@@ -324,11 +361,12 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
         return;
     };
 
-    let writable = if el == 0 {
-        walk_res.perms.el0_w
-    } else {
-        walk_res.perms.el1_w
-    };
+    let writable = !ro
+        && if el == 0 {
+            walk_res.perms.el0_w
+        } else {
+            walk_res.perms.el1_w
+        };
     let el0_acc_in_kernel = el == 1 && walk_res.perms.el0_accessible;
 
     // Install shadow PTE (always 4 KiB for exact permission tracking & simplicity in M4;
@@ -368,7 +406,126 @@ fn handle_soft_tlb_miss(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
     emulate_slow_access(priv_state, frame, &entry, va, 1, true);
 }
 
-/// Rust entry point invoked by `luigi_isr_common` for all CPU exceptions and `int 0x80`.
+fn complete_atomic_physmap(frame: &mut TrapFrame, entry: &luigi_mmu::proto::FaultEntry, pa: u64) {
+    use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering as AO};
+    let va = pa_to_physmap(pa);
+    let src = frame.reg(entry.val_reg);
+    let exp = if entry.aux_reg != FAULT_NO_REG {
+        frame.reg(entry.aux_reg)
+    } else {
+        0
+    };
+    // SAFETY: caller verified `[pa, pa + size)` is writable mapped guest RAM in the physmap.
+    unsafe {
+        match entry.atomic_op {
+            FAULT_ATOMIC_XADD => {
+                let old = match entry.size {
+                    1 => (*(va as *const AtomicU8)).fetch_add(src as u8, AO::SeqCst) as u64,
+                    2 => (*(va as *const AtomicU16)).fetch_add(src as u16, AO::SeqCst) as u64,
+                    4 => (*(va as *const AtomicU32)).fetch_add(src as u32, AO::SeqCst) as u64,
+                    _ => (*(va as *const AtomicU64)).fetch_add(src, AO::SeqCst),
+                };
+                frame.set_reg(entry.val_reg, old);
+            }
+            FAULT_ATOMIC_XCHG => {
+                let old = match entry.size {
+                    1 => (*(va as *const AtomicU8)).swap(src as u8, AO::SeqCst) as u64,
+                    2 => (*(va as *const AtomicU16)).swap(src as u16, AO::SeqCst) as u64,
+                    4 => (*(va as *const AtomicU32)).swap(src as u32, AO::SeqCst) as u64,
+                    _ => (*(va as *const AtomicU64)).swap(src, AO::SeqCst),
+                };
+                frame.set_reg(entry.val_reg, old);
+            }
+            FAULT_ATOMIC_CMPXCHG | FAULT_ATOMIC_CMPXCHG_SET_ZF => {
+                let (old, ok) = match entry.size {
+                    1 => match (*(va as *const AtomicU8)).compare_exchange(exp as u8, src as u8, AO::SeqCst, AO::SeqCst)
+                    {
+                        Ok(v) => (v as u64, true),
+                        Err(v) => (v as u64, false),
+                    },
+                    2 => match (*(va as *const AtomicU16)).compare_exchange(
+                        exp as u16,
+                        src as u16,
+                        AO::SeqCst,
+                        AO::SeqCst,
+                    ) {
+                        Ok(v) => (v as u64, true),
+                        Err(v) => (v as u64, false),
+                    },
+                    4 => match (*(va as *const AtomicU32)).compare_exchange(
+                        exp as u32,
+                        src as u32,
+                        AO::SeqCst,
+                        AO::SeqCst,
+                    ) {
+                        Ok(v) => (v as u64, true),
+                        Err(v) => (v as u64, false),
+                    },
+                    _ => match (*(va as *const AtomicU64)).compare_exchange(exp, src, AO::SeqCst, AO::SeqCst) {
+                        Ok(v) => (v, true),
+                        Err(v) => (v, false),
+                    },
+                };
+                frame.set_reg(entry.aux_reg, old);
+                if ok {
+                    frame.rflags |= 1 << 6; // ZF = 1
+                } else {
+                    frame.rflags &= !(1 << 6); // ZF = 0
+                }
+            }
+            FAULT_ATOMIC_CMPXCHG8B => {
+                let expected = (frame.rax as u32 as u64) | ((frame.rdx as u32 as u64) << 32);
+                let desired = (frame.rbx as u32 as u64) | ((frame.rcx as u32 as u64) << 32);
+                let (old, ok) = match (*(va as *const AtomicU64)).compare_exchange(
+                    expected,
+                    desired,
+                    AO::SeqCst,
+                    AO::SeqCst,
+                ) {
+                    Ok(v) => (v, true),
+                    Err(v) => (v, false),
+                };
+                frame.rax = old as u32 as u64;
+                frame.rdx = old >> 32;
+                if ok {
+                    frame.rflags |= 1 << 6;
+                } else {
+                    frame.rflags &= !(1 << 6);
+                }
+            }
+            FAULT_ATOMIC_CMPXCHG16B => {
+                let mut old_lo = frame.rax;
+                let mut old_hi = frame.rdx;
+                let new_lo = frame.rbx;
+                let new_hi = frame.rcx;
+                let ok: u8;
+                core::arch::asm!(
+                    "push rbx",
+                    "mov rbx, {new_lo}",
+                    "lock cmpxchg16b [{ptr}]",
+                    "setz {ok}",
+                    "pop rbx",
+                    ptr = in(reg) va,
+                    new_lo = in(reg) new_lo,
+                    in("rcx") new_hi,
+                    inout("rax") old_lo,
+                    inout("rdx") old_hi,
+                    ok = out(reg_byte) ok,
+                );
+                frame.rax = old_lo;
+                frame.rdx = old_hi;
+                if ok != 0 {
+                    frame.rflags |= 1 << 6;
+                } else {
+                    frame.rflags &= !(1 << 6);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Rust entry point invoked by `luigi_isr_common` for all CPU exceptions and `int 0x80`/`0x81`.
 #[unsafe(no_mangle)]
 pub extern "C" fn luigi_trap_dispatch(frame: &mut TrapFrame) {
     // SAFETY: `PRIV_VA` is mapped RW at supervisor privilege (`U=0`).
@@ -377,6 +534,9 @@ pub extern "C" fn luigi_trap_dispatch(frame: &mut TrapFrame) {
         14 => handle_pf(priv_state, frame),
         13 => handle_gp(priv_state, frame),
         0x80 => handle_soft_tlb_miss(priv_state, frame),
+        0x81 => {
+            frame.rax = crate::luigi_stub_helper_exec(priv_state.ctx_va, frame.rax, frame.rcx, frame.rdx);
+        }
         6 => panic!("#UD in stub/guest: rip={:#x} cs={:#x}", frame.rip, frame.cs),
         8 => panic!("#DF double fault: rip={:#x} err={:#x}", frame.rip, frame.error_code),
         v => panic!(

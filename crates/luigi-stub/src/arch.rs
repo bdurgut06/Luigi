@@ -254,6 +254,7 @@ pub fn init_idt(
     ud_handler: u64,
     df_handler: u64,
     soft_tlb_handler: u64,
+    helper_handler: u64,
     generic_handler: u64,
 ) {
     let idt = IDT_VA as *mut IdtEntry;
@@ -268,6 +269,8 @@ pub fn init_idt(
         idt.add(14).write(IdtEntry::interrupt_gate(pf_handler, 1, 0));
         // Ring-0 only (`DPL = 0`) gate for `LDTR`/`STTR` inline soft-TLB misses.
         idt.add(0x80).write(IdtEntry::interrupt_gate(soft_tlb_handler, 2, 0));
+        // Ring-3 callable (`DPL = 3`) gate for EL0 FP/SIMD/crypto helper calls.
+        idt.add(0x81).write(IdtEntry::interrupt_gate(helper_handler, 2, 3));
 
         // Leave unused vectors with empty? No, generic_handler gives clean panic diagnostics.
         let _ = IdtEntry::empty();

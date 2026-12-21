@@ -25,6 +25,11 @@ host. See [memory §2–3](memory-and-mmu.md#2-the-address-space-problem-no-la57
 
 Plus the **virtualization** requirement: VT-x with EPT or AMD-V with NPT, and `/dev/kvm` access.
 
+PCID detection (`luigi-vmm/src/hostcpu.rs`): on an x86-64-v4 host PCID is assumed, because every v4 CPU has it and
+some firmware hides the CPUID bit. On a v3-only host the CPUID bit is checked, because some v3 processors lack PCID.
+KVM only allows CR4.PCIDE when the host kernel itself saw PCID in CPUID; if it refuses, Luigi warns and runs without
+PCID.
+
 Note: `PDEP`/`PEXT` are avoided on AMD Zen 1/2 (microcoded, slow). The backend checks the CPU vendor and family.
 
 ## 2. Optimization tier: x86-64-v4 (AVX-512)

@@ -11,9 +11,10 @@ use core::sync::atomic::Ordering;
 
 use luigi_helpers as _;
 use luigi_mmu::proto::{
-    ExitCmd, PANIC_BUF_SIZE, PSTATE_I, TRACE_TRANSLATE, TRANSLATE_INSN_ABORT, TRANSLATE_OK, TraceEvent, VcpuPrivState,
+    ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, TRACE_TRANSLATE, TRANSLATE_INSN_ABORT, TRANSLATE_OK, TraceEvent,
+    VcpuPrivState,
 };
-use luigi_mmu::views::{KERNEL_GS_BASE, PRIV_VA, USER_GS_BASE, USER_TBI_MASK};
+use luigi_mmu::views::{EL0_HELPER_VA, KERNEL_GS_BASE, PRIV_VA, USER_GS_BASE, USER_TBI_MASK};
 
 mod arch;
 mod mmu_fault;
@@ -30,6 +31,11 @@ const CTX_CHAIN_SITE: u64 = 280;
 const CTX_LOOKUP: u64 = 288;
 const CTX_EPILOGUE: u64 = 296;
 const CTX_SOFT_TLB: u64 = 304;
+const CTX_HELPER_FN: u64 = 312;
+const CTX_VREGS: u64 = 320;
+const CTX_FPCR: u64 = 832;
+const CTX_FPSR: u64 = 836;
+const CTX_FLAG_N: u64 = 264;
 
 const EXIT_CHAIN: u32 = 1;
 const EXIT_INDIRECT: u32 = 2;
@@ -50,6 +56,38 @@ const EXC_MRS: u32 = 9;
 const EXC_MSR: u32 = 10;
 const EXC_MSR_IMM: u32 = 11;
 const EXC_SYS: u32 = 12;
+const EXC_FP_TRAP: u32 = 13;
+
+/// Helper dispatcher called from EL1 (`luigi_el1_helper_trampoline`) and EL0 (`int 0x81` ISR).
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn luigi_stub_helper_exec(ctx: u64, packed: u64, arg0: u64, arg1: u64) -> u64 {
+    // SAFETY: `ctx` points to the mapped `VcpuContext` page (`CTX_VA`) with `vregs`, `flags`, `fpcr`, `fpsr`
+    // at fixed non-overlapping offsets.
+    unsafe {
+        let fptr = (ctx + CTX_FLAG_N) as *mut u8;
+        let mut flags = ((fptr.read() & 1) << 3)
+            | ((fptr.add(1).read() & 1) << 2)
+            | ((fptr.add(2).read() & 1) << 1)
+            | (fptr.add(3).read() & 1);
+        let vregs = &mut *((ctx + CTX_VREGS) as *mut [[u64; 2]; 32]);
+        let fpcr = &mut *((ctx + CTX_FPCR) as *mut u32);
+        let fpsr = &mut *((ctx + CTX_FPSR) as *mut u32);
+        let mut fp = luigi_helpers::FpState {
+            vregs,
+            flags: &mut flags,
+            fpcr,
+            fpsr,
+        };
+        let id = (packed >> 32) as u16;
+        let imm = packed as u32;
+        let ret = luigi_helpers::exec_helper_raw(&mut fp, id, imm, arg0, arg1);
+        fptr.write((flags >> 3) & 1);
+        fptr.add(1).write((flags >> 2) & 1);
+        fptr.add(2).write((flags >> 1) & 1);
+        fptr.add(3).write(flags & 1);
+        ret
+    }
+}
 
 #[inline]
 fn priv_state() -> &'static mut VcpuPrivState {
@@ -146,6 +184,7 @@ pub extern "C" fn _start() -> ! {
         trap::luigi_isr_ud as *const () as usize as u64,
         trap::luigi_isr_df as *const () as usize as u64,
         trap::luigi_isr_soft_tlb as *const () as usize as u64,
+        trap::luigi_isr_helper as *const () as usize as u64,
         trap::luigi_isr_generic as *const () as usize as u64,
     );
 
@@ -168,20 +207,32 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
     let mut next_code_va: Option<u64> = None;
 
     loop {
+        if ps.physmap_dirty.swap(0, Ordering::AcqRel) != 0 {
+            // SAFETY: single-vCPU stub with IF=0.
+            let shadow = unsafe { shadow::get() };
+            shadow.sync_window_pdpt();
+        }
+
         if ps.host_stop.swap(0, Ordering::AcqRel) != 0 {
             next_code_va = None;
             arch::host_exit(ExitCmd::Stop);
             continue;
         }
 
-        // Check pending unmasked IRQ or GIC-enabled timer interrupt.
+        // Check pending unmasked IRQ, FIQ, or GIC-enabled timer interrupt.
         let irq_word = ps.irq_pending.load(Ordering::Acquire);
         let external_irq = (irq_word & 1) != 0;
+        let external_fiq = (irq_word & 2) != 0;
         let timer_en = ((irq_word >> 8) & 3) as u64;
         let timer_irq = (sysreg::timer_ppi_mask(ps) & timer_en) != 0;
         if (ps.pstate & PSTATE_I) == 0 && (external_irq || timer_irq) {
             let pc = ctx_read_u64(ctx, CTX_PC);
             let off = sysreg::irq_vec_offset(ps);
+            sysreg::take_exception(ps, off, 0, pc);
+            next_code_va = None;
+        } else if (ps.pstate & PSTATE_F) == 0 && external_fiq {
+            let pc = ctx_read_u64(ctx, CTX_PC);
+            let off = sysreg::sync_vec_offset(ps) + 0x100;
             sysreg::take_exception(ps, off, 0, pc);
             next_code_va = None;
         }
@@ -218,6 +269,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         let run_status = if el == 0 {
             ctx_write_u64(ctx, CTX_LOOKUP, ps.el0_lookup_va);
             ctx_write_u64(ctx, CTX_EPILOGUE, ps.el0_epilogue_va);
+            ctx_write_u64(ctx, CTX_HELPER_FN, EL0_HELPER_VA);
             // Always load USER_TBI_MASK in r14 so user-view accesses can never hit the window;
             // when TCR_EL1.TBI0 == 0, the JIT emits an explicit check on bits 63:48.
             // SAFETY: `ctx`, `code_va`, and `el0_stack_top` are mapped `U=1` for ring-3 EL0 execution.
@@ -225,6 +277,11 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         } else {
             ctx_write_u64(ctx, CTX_LOOKUP, ps.el1_lookup_va);
             ctx_write_u64(ctx, CTX_EPILOGUE, trap::luigi_el1_epilogue as *const () as usize as u64);
+            ctx_write_u64(
+                ctx,
+                CTX_HELPER_FN,
+                trap::luigi_el1_helper_trampoline as *const () as usize as u64,
+            );
             let r14_val = if mmu_on { KERNEL_GS_BASE } else { 0 };
             // SAFETY: `ctx` and `code_va` are valid ring-0 addresses.
             unsafe { trap::luigi_enter_el1(ctx, code_va, r14_val) }
@@ -312,15 +369,11 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 }
                 EXC_WFI => {
                     let irq_word = ps.irq_pending.load(Ordering::Acquire);
-                    let external = (irq_word & 1) != 0;
+                    let external = (irq_word & 3) != 0;
                     let timer_en = ((irq_word >> 8) & 3) as u64;
                     let timer_pending = (sysreg::timer_ppi_mask(ps) & timer_en) != 0;
                     if !external && !timer_pending {
-                        let wait_ns = if timer_en != 0 {
-                            sysreg::next_timer_wait_ns(ps)
-                        } else {
-                            u64::MAX
-                        };
+                        let wait_ns = sysreg::next_timer_wait_ns(ps);
                         ps.exit_arg[0] = wait_ns;
                         ps.exit_arg[1] = exit_pc;
                         ps.exit_arg[2] = sysreg::timer_ppi_mask(ps);
@@ -340,6 +393,11 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 EXC_MSR => sysreg::handle_msr(ps, exit_pc, imm),
                 EXC_MSR_IMM => sysreg::handle_msr_imm(ps, exit_pc, imm),
                 EXC_SYS => sysreg::handle_sys(ps, exit_pc, imm),
+                EXC_FP_TRAP => {
+                    let esr = (0x07u64 << 26) | (1 << 25) | 0x01E0_0000;
+                    let off = sysreg::sync_vec_offset(ps);
+                    sysreg::take_exception(ps, off, esr, exit_pc);
+                }
                 _ => panic!("unknown exception kind {exc_idx} at pc={exit_pc:#x}"),
             },
             _ => panic!("unknown exit reason {reason} at pc={exit_pc:#x}"),

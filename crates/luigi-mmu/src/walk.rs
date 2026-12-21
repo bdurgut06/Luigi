@@ -105,6 +105,7 @@ pub enum WalkFaultKind {
     Translation,
     AccessFlag,
     Permission,
+    Alignment,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +123,7 @@ impl WalkFault {
             WalkFaultKind::Translation => 0x04,
             WalkFaultKind::AccessFlag => 0x08,
             WalkFaultKind::Permission => 0x0C,
+            WalkFaultKind::Alignment => 0x20,
         };
         base | (self.level as u32 & 0x3)
     }
@@ -258,7 +260,10 @@ pub fn walk<R: PhysReader + ?Sized>(
         2
     };
 
-    let mut table_pa = ttbr & DESC_PA_MASK;
+    let start_shift = 12 + 9 * (3 - start_level) as u32;
+    let start_idx_bits = (va_bits - start_shift).min(9);
+    let root_align = ((1u64 << start_idx_bits) * 8).max(64);
+    let mut table_pa = ttbr & 0x0000_FFFF_FFFF_FFFF & !(root_align - 1);
     // Note: top-level index mask shrinks when TxSZ > (64 - (39 + 9*(3-start_level)))?
     // Specifically: index bits are va[(39 - 9*level)..=(47 - 9*level)], masked to VA range.
     let mut ap_table = 0u64;

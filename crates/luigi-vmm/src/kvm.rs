@@ -19,13 +19,21 @@ const KVM_SET_SREGS: libc::c_ulong = 0x4138_AE84;
 const KVM_SET_CPUID2: libc::c_ulong = 0x4008_AE90;
 const KVM_SET_XCRS: libc::c_ulong = 0x4188_AEA7;
 const KVM_GET_TSC_KHZ: libc::c_ulong = 0xAEA3;
+const KVM_SET_MSRS: libc::c_ulong = 0x4008_AE89;
+const KVM_SET_DEVICE_ATTR: libc::c_ulong = 0x4018_AEE1;
+
+const KVM_VCPU_TSC_CTRL: u32 = 0;
+const KVM_VCPU_TSC_OFFSET: u64 = 0;
 
 pub const KVM_API_VERSION: i32 = 12;
+
+pub const KVM_MEM_READONLY: u32 = 1 << 1;
 
 pub const KVM_EXIT_IO: u32 = 2;
 pub const KVM_EXIT_HLT: u32 = 5;
 pub const KVM_EXIT_SHUTDOWN: u32 = 8;
 pub const KVM_EXIT_FAIL_ENTRY: u32 = 9;
+pub const KVM_EXIT_INTR: u32 = 10;
 pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
 
 pub const KVM_EXIT_IO_OUT: u8 = 1;
@@ -163,6 +171,31 @@ pub struct KvmXcrs {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmDeviceAttr {
+    pub flags: u32,
+    pub group: u32,
+    pub attr: u64,
+    pub addr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmMsrEntry {
+    pub index: u32,
+    pub reserved: u32,
+    pub data: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct KvmMsrs {
+    nmsrs: u32,
+    pad: u32,
+    entries: [KvmMsrEntry; 1],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct KvmRunIo {
     pub direction: u8,
@@ -180,6 +213,8 @@ const _: () = {
     assert!(std::mem::size_of::<KvmSregs>() == 312);
     assert!(std::mem::size_of::<KvmCpuidEntry2>() == 40);
     assert!(std::mem::size_of::<KvmXcrs>() == 392);
+    assert!(std::mem::size_of::<KvmDeviceAttr>() == 24);
+    assert!(std::mem::size_of::<KvmMsrEntry>() == 16);
 };
 
 #[derive(Debug)]
@@ -188,6 +223,7 @@ pub enum KvmExit {
     IoOther { port: u16, direction: u8, size: u8 },
     Hlt,
     Shutdown,
+    Intr,
     FailEntry { reason: u64 },
     InternalError { suberror: u32 },
     Other(u32),
@@ -333,6 +369,48 @@ impl Vcpu {
         Ok(khz as u64)
     }
 
+    /// Sets the vCPU TSC offset control to 0 via `KVM_SET_DEVICE_ATTR`.
+    pub fn set_tsc_offset_zero(&self) -> io::Result<()> {
+        let offset: u64 = 0;
+        let attr = KvmDeviceAttr {
+            flags: 0,
+            group: KVM_VCPU_TSC_CTRL,
+            attr: KVM_VCPU_TSC_OFFSET,
+            addr: &offset as *const u64 as u64,
+        };
+        // SAFETY: `attr.addr` points to a live `u64` for the duration of the ioctl.
+        let r = unsafe { libc::ioctl(self.fd.as_raw_fd(), KVM_SET_DEVICE_ATTR, &attr) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Writes a single MSR via `KVM_SET_MSRS`.
+    pub fn set_msr(&self, index: u32, data: u64) -> io::Result<()> {
+        let msrs = KvmMsrs {
+            nmsrs: 1,
+            pad: 0,
+            entries: [KvmMsrEntry {
+                index,
+                reserved: 0,
+                data,
+            }],
+        };
+        // SAFETY: `msrs` has `nmsrs = 1` and a valid writable entry for the ioctl.
+        let r = unsafe { libc::ioctl(self.fd.as_raw_fd(), KVM_SET_MSRS, &msrs) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if r != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("KVM_SET_MSRS set {r} of 1 MSRs"),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn get_sregs(&self) -> io::Result<KvmSregs> {
         let mut sregs = KvmSregs::default();
         // SAFETY: `sregs` is valid writable storage for `KVM_GET_SREGS`.
@@ -365,7 +443,11 @@ impl Vcpu {
         // SAFETY: `KVM_RUN` executes the vCPU until a VM exit, updating `self.run`.
         let r = unsafe { libc::ioctl(self.fd.as_raw_fd(), KVM_RUN, 0) };
         if r < 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                return Ok(KvmExit::Intr);
+            }
+            return Err(err);
         }
         let base = self.run.as_ptr();
         // SAFETY: `kvm_run` offsets `exit_reason` (8) and union `io` (32) are ABI-guaranteed.
@@ -388,6 +470,7 @@ impl Vcpu {
             }
             KVM_EXIT_HLT => KvmExit::Hlt,
             KVM_EXIT_SHUTDOWN => KvmExit::Shutdown,
+            KVM_EXIT_INTR => KvmExit::Intr,
             KVM_EXIT_FAIL_ENTRY => {
                 // SAFETY: `exit_reason == KVM_EXIT_FAIL_ENTRY` guarantees `hardware_entry_failure_reason` at offset 32.
                 let reason = unsafe { base.add(32).cast::<u64>().read() };

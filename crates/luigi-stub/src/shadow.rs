@@ -311,12 +311,19 @@ impl ShadowState {
             // Don't overwrite an existing 4 KiB table with a 2 MiB leaf.
             if (entry & PTE_P) == 0 || (entry & PTE_PS) != 0 {
                 self.write_table_entry(pd_pa, i2, (gpa & !0x1F_FFFF) | leaf_flags | PTE_PS);
+                if (entry & PTE_P) != 0 {
+                    crate::arch::invlpg(x86_va);
+                }
                 return Ok(());
             }
         }
 
         let pt_pa = self.ensure_table(pd_pa, i2)?;
+        let old = self.read_table_entry(pt_pa, i1);
         self.write_table_entry(pt_pa, i1, (gpa & !0xFFF) | leaf_flags);
+        if (old & PTE_P) != 0 {
+            crate::arch::invlpg(x86_va);
+        }
         Ok(())
     }
 
@@ -327,7 +334,23 @@ impl ShadowState {
         }
         let child_pa = self.alloc_page().ok_or(())?;
         self.write_table_entry(parent_pa, idx, child_pa | PTE_P | PTE_RW | PTE_US);
+        if (entry & PTE_PS) != 0 {
+            invpcid(self.features, 2, 0, 0);
+        }
         Ok(child_pa)
+    }
+
+    /// Re-copies the shared window `PDPT[0..128]` into kernel and user shadow roots after host RAM map/unmap.
+    pub fn sync_window_pdpt(&mut self) {
+        for i3 in 0..WINDOW_PDPT_END {
+            let e = self.read_table_entry(self.flat_pdpt256_pa, i3);
+            self.write_table_entry(self.kernel_pdpt256_pa, i3, e);
+            for i in 0..USER_ROOT_SLOTS {
+                let pdpt = self.user_roots[i].pdpt256_pa;
+                self.write_table_entry(pdpt, i3, e);
+            }
+        }
+        invpcid(self.features, 2, 0, 0);
     }
 
     /// Flushes `flat`, `kernel`, and all `user` shadow roots and resets the PT pool.

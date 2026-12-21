@@ -120,3 +120,15 @@ fn m4_permissions_p1() {
 fn m4_timer_uart_gic() {
     run_kernel("timer_uart_gic", "TIMER_UART_GIC_PASS");
 }
+
+#[test]
+#[ignore = "requires /dev/kvm and clang+lld"]
+fn m5_fp_atomics() {
+    run_kernel("m5_fp_atomics", "M5_FP_ATOMICS_PASS");
+}
+
+#[test]
+#[ignore = "requires /dev/kvm and clang+lld"]
+fn m6_timer_seq() {
+    run_kernel("m6_timer_seq", "M6_TIMER_SEQ_PASS");
+}

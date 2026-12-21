@@ -38,6 +38,8 @@ pub enum ExitCmd {
     Panic = 11,
     /// Clean stop request.
     Stop = 12,
+    /// Timer register write: `arg[0]` = earliest wait in ns (`u64::MAX` if disarmed), `arg[2]` = timer PPI mask.
+    TimerSync = 13,
 }
 
 impl ExitCmd {
@@ -55,6 +57,7 @@ impl ExitCmd {
             10 => Some(ExitCmd::TraceFlush),
             11 => Some(ExitCmd::Panic),
             12 => Some(ExitCmd::Stop),
+            13 => Some(ExitCmd::TimerSync),
             _ => None,
         }
     }
@@ -119,10 +122,13 @@ pub struct FaultEntry {
     pub scale: u8,
     /// Destination register (load) or source register (store), or `NO_REG` if immediate store.
     pub val_reg: u8,
-    /// Access width in bytes: `1`, `2`, `4`, or `8`.
+    /// Access width in bytes: `1`, `2`, `4`, `8`, or `16`.
     pub size: u8,
     pub flags: u8,
-    pub _pad: [u8; 2],
+    /// `FAULT_ATOMIC_*` kind (`0` = plain load/store).
+    pub atomic_op: u8,
+    /// Auxiliary register (e.g. `expected` register for `FAULT_ATOMIC_CMPXCHG`).
+    pub aux_reg: u8,
 }
 
 pub const FAULT_NO_REG: u8 = 0xFF;
@@ -131,6 +137,15 @@ pub const FAULT_SEXT: u8 = 1 << 1;
 pub const FAULT_VA_IN_RDX: u8 = 1 << 2;
 pub const FAULT_UNPRIV: u8 = 1 << 3;
 pub const FAULT_IMM: u8 = 1 << 4;
+pub const FAULT_PAIR_VA_IN_SLOT: u8 = 1 << 5;
+
+pub const FAULT_ATOMIC_NONE: u8 = 0;
+pub const FAULT_ATOMIC_XADD: u8 = 1;
+pub const FAULT_ATOMIC_XCHG: u8 = 2;
+pub const FAULT_ATOMIC_CMPXCHG: u8 = 3;
+pub const FAULT_ATOMIC_CMPXCHG_SET_ZF: u8 = 4;
+pub const FAULT_ATOMIC_CMPXCHG8B: u8 = 5;
+pub const FAULT_ATOMIC_CMPXCHG16B: u8 = 6;
 
 pub const MAX_FAULT_ENTRIES: usize = crate::views::CTRL_FAULT_TABLE_SIZE / core::mem::size_of::<FaultEntry>();
 
@@ -187,16 +202,19 @@ impl TraceRing {
     }
 }
 
-/// Guest physical RAM region registered by the host VMM.
+/// Guest physical RAM/ROM region registered by the host VMM.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RamRegion {
     pub guest_pa: u64,
     pub size: u64,
     pub x86_gpa: u64,
+    pub flags: u32,
+    pub _pad: u32,
 }
 
-pub const MAX_RAM_REGIONS: usize = 16;
+pub const RAM_FLAG_READONLY: u32 = 1 << 0;
+pub const MAX_RAM_REGIONS: usize = 32;
 pub const PANIC_BUF_SIZE: usize = 2048;
 
 /// Supervisor-only (`U=0`) per-vCPU private state living at [`crate::views::PRIV_VA`].
@@ -228,6 +246,10 @@ pub struct VcpuPrivState {
     pub trap_brk_to_host: u8,
     /// Non-zero to forward `HVC` to the host (always 1 in harness / PSCI).
     pub trap_hvc_to_host: u8,
+    /// Non-zero when host mapped/unmapped RAM regions and shadow roots must resync `PDPT[0..128]`.
+    pub physmap_dirty: AtomicU32,
+    /// `OSLAR_EL1.OSLK` latch bit.
+    pub oslk: u32,
     pub _cfg_pad: [u8; 6],
 
     // ---- Saved ring-0 RSP while running ring-3 EL0 code ----
@@ -315,6 +337,27 @@ impl VcpuPrivState {
         false
     }
 
+    /// Returns true if `[pa, pa + size)` lies completely inside a writable guest RAM region.
+    #[inline]
+    pub fn is_ram_writable(&self, pa: u64, size: u64) -> bool {
+        let Some(end) = pa.checked_add(size) else {
+            return false;
+        };
+        let n = (self.num_ram_regions as usize).min(MAX_RAM_REGIONS);
+        for r in &self.ram_regions[..n] {
+            if (r.flags & RAM_FLAG_READONLY) != 0 {
+                continue;
+            }
+            if let Some(rend) = r.guest_pa.checked_add(r.size)
+                && pa >= r.guest_pa
+                && end <= rend
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns the x86 GPA for a guest physical RAM address if it is inside a registered RAM region.
     #[inline]
     pub fn ram_gpa(&self, pa: u64) -> Option<u64> {
@@ -325,6 +368,18 @@ impl VcpuPrivState {
             }
         }
         None
+    }
+
+    /// Returns whether `pa` falls inside a read-only RAM/ROM region.
+    #[inline]
+    pub fn is_ram_readonly(&self, pa: u64) -> bool {
+        let n = (self.num_ram_regions as usize).min(MAX_RAM_REGIONS);
+        for r in &self.ram_regions[..n] {
+            if pa >= r.guest_pa && pa < r.guest_pa.saturating_add(r.size) {
+                return (r.flags & RAM_FLAG_READONLY) != 0;
+            }
+        }
+        false
     }
 }
 
@@ -347,6 +402,9 @@ pub mod sysreg {
     pub const ID_AA64MMFR0_EL1: u16 = enc(3, 0, 0, 7, 0);
     pub const ID_AA64MMFR1_EL1: u16 = enc(3, 0, 0, 7, 1);
     pub const ID_AA64MMFR2_EL1: u16 = enc(3, 0, 0, 7, 2);
+    pub const MVFR0_EL1: u16 = enc(3, 0, 0, 3, 0);
+    pub const MVFR1_EL1: u16 = enc(3, 0, 0, 3, 1);
+    pub const MVFR2_EL1: u16 = enc(3, 0, 0, 3, 2);
     pub const CTR_EL0: u16 = enc(3, 3, 0, 0, 1);
     pub const DCZID_EL0: u16 = enc(3, 3, 0, 0, 7);
     pub const CLIDR_EL1: u16 = enc(3, 1, 0, 0, 1);
@@ -401,22 +459,35 @@ pub mod sysreg {
     pub const OSLSR_EL1: u16 = enc(2, 0, 1, 1, 4);
     pub const OSDLR_EL1: u16 = enc(2, 0, 1, 3, 4);
 
+    pub const FPCR: u16 = enc(3, 3, 4, 4, 0);
+    pub const FPSR: u16 = enc(3, 3, 4, 4, 1);
+
     // GICv3 CPU interface (`ICC_*`): forwarded to host.
     pub const fn is_icc(reg: u16) -> bool {
         let op0 = (reg >> 14) & 3;
         let op1 = (reg >> 11) & 7;
         let crn = (reg >> 7) & 0xF;
         let crm = (reg >> 3) & 0xF;
-        op0 == 3 && (op1 == 0 || op1 == 1) && (crn == 12 && (crm == 8 || crm == 11 || crm == 12))
+        // ICC_PMR_EL1 is (3, 0, 4, 6, 0).
+        (op0 == 3 && op1 == 0 && crn == 4 && crm == 6)
+            || (op0 == 3 && (op1 == 0 || op1 == 1) && crn == 12 && (crm == 8 || crm == 9 || crm == 11 || crm == 12))
     }
 
-    /// Synthesised ID register values advertised by Luigi (M4 baseline).
-    /// `ID_AA64PFR0_EL1`: EL0=AArch64(1), EL1=AArch64(1), CSV3=1 (bits 63:60 = 1).
-    pub const VAL_ID_AA64PFR0: u64 = 0x0000_0000_0000_0011 | (1u64 << 60);
-    /// `ID_AA64MMFR0_EL1`: PARange=48bit(5), ASIDBits=8bit(0), TGran4=0 (supported).
-    pub const VAL_ID_AA64MMFR0: u64 = 0x0000_0000_0000_0005 | (0xFu64 << 20) | (0xFu64 << 24);
+    /// Synthesised ID register values advertised by Luigi (M5+M6 baseline).
+    /// `ID_AA64PFR0_EL1`: EL0=AArch64(1), EL1=AArch64(1), FP=0, AdvSIMD=0, GIC=1 (bits 27:24), CSV3=1 (bits 63:60).
+    pub const VAL_ID_AA64PFR0: u64 = 0x0000_0000_0100_0011 | (1u64 << 60);
+    /// `ID_AA64ISAR0_EL1`: AES=2 (AES+PMULL), SHA1=1, SHA2=1, CRC32=1, Atomic=2 (LSE).
+    pub const VAL_ID_AA64ISAR0: u64 = 0x0000_0000_0021_1120;
+    /// `ID_AA64DFR0_EL1`: DebugVer=6 (ARMv8.0 debug), PMUVer=0 (none).
+    pub const VAL_ID_AA64DFR0: u64 = 0x0000_0000_0000_0006;
+    /// `ID_AA64MMFR0_EL1`: PARange=48bit(5), ASIDBits=8bit(0), TGran64=0xF, TGran16=0x0, TGran4=0 (supported).
+    pub const VAL_ID_AA64MMFR0: u64 = 0x0000_0000_0F00_0005;
     /// `ID_AA64MMFR1_EL1`: PAN=1 (bits 23:20 = 1), HAFDBS=0.
     pub const VAL_ID_AA64MMFR1: u64 = 1u64 << 20;
+    /// `MVFR0/1/2_EL1` standard ARMv8-A FP/SIMD identification values.
+    pub const VAL_MVFR0: u64 = 0x1011_0222;
+    pub const VAL_MVFR1: u64 = 0x1211_1111;
+    pub const VAL_MVFR2: u64 = 0x0000_0043;
     /// `CTR_EL0`: DIC=0 (bit 29), IDC=0 (bit 28), DminLine=4, IminLine=4 (64B lines).
     pub const VAL_CTR_EL0: u64 = 0x0000_0000_8444_8004;
     /// `DCZID_EL0`: BS=4 (64B), DZP=0 (DC ZVA enabled).

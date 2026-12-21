@@ -19,10 +19,14 @@ use luigi_mmu::views::{
 };
 
 mod elf;
+mod external;
+mod hostcpu;
 mod jit_service;
 mod kvm;
+mod memmap;
 mod pagetable;
 
+pub use external::{ExternalConfig, ExternalMachine, KickHandle, VcpuState, VmmExit};
 use jit_service::JitService;
 use kvm::{Kvm, KvmExit, KvmRegs, KvmSegment, KvmUserspaceMemoryRegion, KvmXcr, KvmXcrs, Vcpu, Vm};
 
@@ -248,7 +252,7 @@ pub struct Machine {
     trace_log: Vec<TraceEvent>,
 }
 
-fn code_seg(selector: u16) -> KvmSegment {
+pub(crate) fn code_seg(selector: u16) -> KvmSegment {
     KvmSegment {
         base: 0,
         limit: 0xFFFF_FFFF,
@@ -266,7 +270,7 @@ fn code_seg(selector: u16) -> KvmSegment {
     }
 }
 
-fn data_seg(selector: u16) -> KvmSegment {
+pub(crate) fn data_seg(selector: u16) -> KvmSegment {
     KvmSegment {
         base: 0,
         limit: 0xFFFF_FFFF,
@@ -287,17 +291,16 @@ fn data_seg(selector: u16) -> KvmSegment {
 impl Machine {
     pub fn new(config: MachineConfig) -> Result<Machine, VmmError> {
         let kvm = Kvm::open()?;
-        let cpuid = kvm.get_supported_cpuid()?;
+        let mut cpuid = kvm.get_supported_cpuid()?;
 
-        // Inspect host CPUID capabilities (critical: AMD host may have pcid = false!).
+        // Inspect host CPUID capabilities. PCID follows `hostcpu::pcid_supported` (assumed on x86-64-v4 hosts).
         let mut features = 0u64;
         let mut has_xsave = false;
         let mut xcr0_mask = 0u64;
+        let mut cpuid_pcid = false;
         for entry in &cpuid.entries[..cpuid.nent as usize] {
             if entry.function == 1 && entry.index == 0 {
-                if (entry.ecx & (1 << 17)) != 0 {
-                    features |= FEAT_PCID;
-                }
+                cpuid_pcid = (entry.ecx & (1 << 17)) != 0;
                 if (entry.ecx & (1 << 26)) != 0 {
                     has_xsave = true;
                 }
@@ -314,6 +317,10 @@ impl Machine {
             } else if entry.function == 0xD && entry.index == 0 {
                 xcr0_mask = entry.eax as u64 | ((entry.edx as u64) << 32);
             }
+        }
+        if crate::hostcpu::pcid_supported(cpuid_pcid) {
+            features |= FEAT_PCID;
+            crate::hostcpu::advertise_pcid(&mut cpuid);
         }
 
         let vm = kvm.create_vm()?;
@@ -334,9 +341,12 @@ impl Machine {
             stub_mem.as_slice_mut()[off..end].copy_from_slice(seg.data);
         }
 
-        // Write ring-3 EL0 epilogue (`syscall; ud2`) at offset 0 of CODE_EL0.
+        // Write ring-3 EL0 epilogue (`syscall; ud2`) at offset 0 and helper trampoline (`int 0x81; ret; ud2`)
+        // at offset 16 of CODE_EL0.
         let el0_epilogue = &mut code_mem.as_slice_mut()[CODE_EL1_SIZE..CODE_EL1_SIZE + 4];
         el0_epilogue.copy_from_slice(&[0x0F, 0x05, 0x0F, 0x0B]);
+        let el0_helper = &mut code_mem.as_slice_mut()[CODE_EL1_SIZE + 16..CODE_EL1_SIZE + 21];
+        el0_helper.copy_from_slice(&[0xCD, 0x81, 0xC3, 0x0F, 0x0B]);
 
         // Build initial 4-level x86-64 page tables covering the 128 GiB window.
         let init_pt = pagetable::build(
@@ -427,7 +437,7 @@ impl Machine {
         sregs.cr4 = cr4;
         // EFER: SCE | LME | LMA | NXE.
         sregs.efer = (1 << 0) | (1 << 8) | (1 << 10) | (1 << 11);
-        vcpu.set_sregs(&sregs)?;
+        hostcpu::set_initial_sregs(&vcpu, &mut sregs, &mut features)?;
 
         // Configure XCR0 (x87 + SSE + AVX when supported).
         if has_xsave && (xcr0_mask & 0x3) == 0x3 {
@@ -487,6 +497,8 @@ impl Machine {
             guest_pa: ram_base,
             size: ram_size,
             x86_gpa: RAM_GPA_BASE,
+            flags: 0,
+            _pad: 0,
         };
         ps.pt_pool_va = PT_POOL_VA;
         ps.pt_pool_pa = CTRL_GPA_BASE + luigi_mmu::views::CTRL_OFF_PT_POOL as u64;
@@ -596,15 +608,13 @@ impl Machine {
                             let ps = unsafe { &mut *(ctrl.as_mut_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
                             let pc = ps.exit_arg[0];
                             let el = ps.exit_arg[1] as u8;
-                            let (status, val) = self.jit.translate(
-                                pc,
-                                el,
-                                self.code_mem.as_slice_mut(),
-                                ctrl,
-                                self.ram_mem.as_slice(),
-                                self.config.ram_base,
-                                ps,
-                            );
+                            let mem = jit_service::SlicePhysMem {
+                                ram: self.ram_mem.as_slice(),
+                                ram_base: self.config.ram_base,
+                            };
+                            let (status, val) = self
+                                .jit
+                                .translate(pc, el, self.code_mem.as_slice_mut(), ctrl, &mem, ps);
                             ps.exit_res[0] = status;
                             ps.exit_res[1] = val;
                         }
@@ -697,6 +707,11 @@ impl Machine {
                                 (ps.exit_arg[0], ps.exit_arg[2])
                             };
                             devices.on_wfi(wait_ns);
+                            let irq = devices.poll_irq(timer_mask);
+                            self.set_irq_state(irq, devices.timer_ppi_enabled_mask());
+                        }
+                        ExitCmd::TimerSync => {
+                            let timer_mask = self.priv_state().exit_arg[2];
                             let irq = devices.poll_irq(timer_mask);
                             self.set_irq_state(irq, devices.timer_ppi_enabled_mask());
                         }

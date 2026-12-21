@@ -15,16 +15,52 @@ use luigi_testvec::Rng;
 
 use crate::Result;
 
-/// Features Luigi advertises to guests, in llvm-mc `-mattr` syntax (ARMv8.0-A + LSE + CRC32).
-const MATTR: &str = "+v8a,+lse,+crc";
+/// Features Luigi advertises to guests, in llvm-mc `-mattr` syntax (ARMv8.0-A + LSE + CRC32 + FP/SIMD + AES/SHA2).
+const MATTR: &str = "+v8a,+lse,+crc,+fp-armv8,+neon,+aes,+sha2";
 
-/// Random word in one of the integer encoding classes.
+/// Deterministic sweep over the scalar and vector Advanced SIMD two-register miscellaneous
+/// encodings (`01 U 11110 size 10000 opcode 10 Rn Rd` and `0 Q U 01110 size 10000 opcode 10 Rn Rd`).
+/// Uniform random words almost never hit these sparse encodings (e.g. scalar `UCVTF` has 21 fixed
+/// bits), so the sweep guarantees every U/size/opcode/Q selection is compared with llvm-mc.
+fn directed_words() -> Vec<u32> {
+    let mut words = Vec::new();
+    for u in 0..2u32 {
+        for size in 0..4u32 {
+            for opcode in 0..32u32 {
+                words.push(
+                    (0b01 << 30)
+                        | (u << 29)
+                        | (0b11110 << 24)
+                        | (size << 22)
+                        | (1 << 21)
+                        | (opcode << 12)
+                        | (0b10 << 10),
+                );
+                for q in 0..2u32 {
+                    words.push(
+                        (q << 30)
+                            | (u << 29)
+                            | (0b01110 << 24)
+                            | (size << 22)
+                            | (1 << 21)
+                            | (opcode << 12)
+                            | (0b10 << 10),
+                    );
+                }
+            }
+        }
+    }
+    words
+}
+
+/// Random word across all A64 encoding classes Luigi decodes (integer, branch/system, loads/stores, FP/SIMD/crypto).
 fn random_word(rng: &mut Rng) -> u32 {
     loop {
         let w = rng.next_u64() as u32;
         match (w >> 25) & 0xf {
             0b1000 | 0b1001 | 0b1010 | 0b1011 | 0b0101 | 0b1101 => return w,
-            0b0100 | 0b0110 | 0b1100 | 0b1110 if w & (1 << 26) == 0 => return w,
+            0b0100 | 0b0110 | 0b1100 | 0b1110 => return w,
+            0b0111 | 0b1111 => return w,
             _ => {}
         }
     }
@@ -42,13 +78,20 @@ fn llvm_quirk(text: &str) -> bool {
 }
 
 fn variant(insn: &Insn) -> String {
-    let debug = format!("{insn:?}");
-    debug.split([' ', '{']).next().unwrap_or("").to_string()
+    match insn {
+        Insn::FpSimd { kind, .. } => format!("FpSimd::{kind:?}"),
+        _ => {
+            let debug = format!("{insn:?}");
+            debug.split([' ', '{']).next().unwrap_or("").to_string()
+        }
+    }
 }
 
 pub fn fuzz_decoder(count: usize) -> Result {
     let mut rng = Rng(0x0066_757a_7a64_6563);
-    let words: Vec<u32> = (0..count).map(|_| random_word(&mut rng)).collect();
+    let mut words = directed_words();
+    words.extend((0..count).map(|_| random_word(&mut rng)));
+    let count = words.len();
     let input: String = words
         .iter()
         .map(|w| {

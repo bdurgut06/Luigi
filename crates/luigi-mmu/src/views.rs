@@ -67,7 +67,8 @@ pub const CTRL_PT_POOL_SIZE: usize = 28 << 20;
 /// Convenience virtual addresses for control regions.
 pub const CTX_VA: u64 = CTRL_VA_BASE + CTRL_OFF_CTX as u64;
 pub const EL0_STACK_VA: u64 = CTRL_VA_BASE + CTRL_OFF_EL0_STACK as u64;
-pub const EL0_STACK_TOP_VA: u64 = EL0_STACK_VA + CTRL_EL0_STACK_SIZE as u64;
+/// Midpoint of the 4 KiB EL0 spill page: 2 KiB below `rsp` for `call` frames, 2 KiB above for 256 spill slots.
+pub const EL0_STACK_TOP_VA: u64 = EL0_STACK_VA + (CTRL_EL0_STACK_SIZE as u64 / 2);
 pub const EL0_LOOKUP_VA: u64 = CTRL_VA_BASE + CTRL_OFF_EL0_LOOKUP as u64;
 pub const PRIV_VA: u64 = CTRL_VA_BASE + CTRL_OFF_PRIV as u64;
 pub const EL1_LOOKUP_VA: u64 = CTRL_VA_BASE + CTRL_OFF_EL1_LOOKUP as u64;
@@ -91,8 +92,11 @@ pub const CODE_EL0_SIZE: usize = 32 << 20;
 /// Offset in `CODE_EL0_VA_BASE` holding the 4-byte `syscall; ud2` ring-3 epilogue.
 pub const EL0_EPILOGUE_OFFSET: u64 = 0;
 pub const EL0_EPILOGUE_VA: u64 = CODE_EL0_VA_BASE + EL0_EPILOGUE_OFFSET;
+/// Offset in `CODE_EL0_VA_BASE` holding the 5-byte `int 0x81; ret; ud2` ring-3 helper trampoline.
+pub const EL0_HELPER_OFFSET: u64 = 16;
+pub const EL0_HELPER_VA: u64 = CODE_EL0_VA_BASE + EL0_HELPER_OFFSET;
 /// Offset in `CODE_EL0_VA_BASE` where translated EL0 blocks start.
-pub const CODE_EL0_ALLOC_START: usize = 16;
+pub const CODE_EL0_ALLOC_START: usize = 32;
 
 /// Supervisor-only writable alias of both code caches (`[0..32M)` = EL1, `[32M..64M)` = EL0).
 pub const CODE_RW_VA_BASE: u64 = 0xFFFF_8000_3000_0000;

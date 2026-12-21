@@ -14,7 +14,8 @@
 //! Registers holding a value narrower than 64 bits keep it zero-extended.
 
 use luigi_ir::{
-    BinaryOp, Block, Cond, ExceptionKind, ExtOp, FenceKind, Inst, IntCC, Ordering, Region, Type, UnaryOp, Value, mask,
+    AtomicOp, BinaryOp, Block, Cond, ExceptionKind, ExtOp, FenceKind, Inst, IntCC, Ordering, Region, Type, UnaryOp,
+    Value, mask,
 };
 
 use crate::abi::{self, ctx, exit};
@@ -22,6 +23,12 @@ use crate::asm::{Alu, Asm, Cc, Label, Mem, Reg, Rm, ShiftOp, ShiftX, Size, Unary
 
 /// Software interrupt vector emitted by `LDTR`/`STTR` inline soft-TLB misses (ring-0 only, `DPL=0`).
 pub const SOFT_TLB_INT: u8 = 0x80;
+/// Software interrupt vector emitted by the EL0 helper trampoline (ring-3 callable, `DPL=3`).
+pub const HELPER_INT: u8 = 0x81;
+/// Reserved spill slots used as internal codegen scratch for atomics (never allocated to SSA values).
+const SCRATCH_SLOT_RBX: u32 = (abi::FRAME_SLOTS - 3) as u32;
+pub const SCRATCH_SLOT_VA: u32 = (abi::FRAME_SLOTS - 2) as u32;
+const SCRATCH_SLOT_VAL: u32 = (abi::FRAME_SLOTS - 1) as u32;
 
 /// Guest memory addressing mode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,13 +79,16 @@ pub struct FaultSite {
     pub scale: u8,
     /// x86 register index `0..15` (load dest or store src), or `0xFF` for immediate store.
     pub val_reg: u8,
-    /// Access width in bytes (`1`, `2`, `4`, `8`).
+    /// Access width in bytes (`1`, `2`, `4`, `8`, or `16`).
     pub size: u8,
     pub is_write: bool,
     pub sign_extend: bool,
     pub va_in_rdx: bool,
+    pub pair_va_in_slot: bool,
     pub unpriv: bool,
     pub is_imm: bool,
+    pub atomic_op: u8,
+    pub aux_reg: u8,
 }
 
 /// Generated code for one region.
@@ -410,7 +420,7 @@ impl Selection {
                     };
                     linear[sel.pos[v.index()] + 1..at]
                         .iter()
-                        .all(|&x| !matches!(r.inst(x), Inst::SetFlags { .. }))
+                        .all(|&x| !matches!(r.inst(x), Inst::SetFlags { .. } | Inst::CallHelper { .. }))
                 });
             if ok {
                 sel.kind[v.index()] = Kind::Folded;
@@ -590,7 +600,7 @@ fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenE
     let mut take_slot = |start: usize, end: usize| -> Result<Loc, CodegenError> {
         let slot = match slot_end.iter().position(|&e| e < start) {
             Some(s) => s,
-            None if slot_end.len() < abi::FRAME_SLOTS => {
+            None if slot_end.len() < abi::FRAME_SLOTS - 3 => {
                 slot_end.push(0);
                 slot_end.len() - 1
             }
@@ -931,8 +941,11 @@ impl<'a> Emitter<'a> {
                     is_write: false,
                     sign_extend: false,
                     va_in_rdx: false,
+                    pair_va_in_slot: false,
                     unpriv,
                     is_imm: false,
+                    atomic_op: 0,
+                    aux_reg: 0xFF,
                 });
             }
             MemMode::KernelView => {
@@ -957,8 +970,11 @@ impl<'a> Emitter<'a> {
                     is_write: false,
                     sign_extend: false,
                     va_in_rdx: true,
+                    pair_va_in_slot: false,
                     unpriv,
                     is_imm: false,
+                    atomic_op: 0,
+                    aux_reg: 0xFF,
                 });
             }
             MemMode::UserView { tbi } => {
@@ -982,8 +998,11 @@ impl<'a> Emitter<'a> {
                     is_write: false,
                     sign_extend: false,
                     va_in_rdx: true,
+                    pair_va_in_slot: false,
                     unpriv: false,
                     is_imm: false,
+                    atomic_op: 0,
+                    aux_reg: 0xFF,
                 });
             }
         }
@@ -1046,8 +1065,11 @@ impl<'a> Emitter<'a> {
                     is_write: true,
                     sign_extend: false,
                     va_in_rdx: false,
+                    pair_va_in_slot: false,
                     unpriv,
                     is_imm,
+                    atomic_op: 0,
+                    aux_reg: 0xFF,
                 });
             }
             MemMode::KernelView => {
@@ -1081,8 +1103,11 @@ impl<'a> Emitter<'a> {
                     is_write: true,
                     sign_extend: false,
                     va_in_rdx: true,
+                    pair_va_in_slot: false,
                     unpriv,
                     is_imm,
+                    atomic_op: 0,
+                    aux_reg: 0xFF,
                 });
             }
             MemMode::UserView { tbi } => {
@@ -1115,8 +1140,11 @@ impl<'a> Emitter<'a> {
                     is_write: true,
                     sign_extend: false,
                     va_in_rdx: true,
+                    pair_va_in_slot: false,
                     unpriv: false,
                     is_imm,
+                    atomic_op: 0,
+                    aux_reg: 0xFF,
                 });
             }
         }
@@ -1125,6 +1153,421 @@ impl<'a> Emitter<'a> {
         if ord == Ordering::Release {
             self.a.mfence();
         }
+    }
+
+    /// Computes guest memory pointer into `RCX` (preserving raw VA in `RDX`) and returns `Mem`.
+    fn prepare_atomic_mem(&mut self, addr: Value) -> (Mem, bool) {
+        self.move_into(Reg::RDX, addr);
+        match self.cfg.mem_mode {
+            MemMode::Hosted32 => {
+                self.a.mov_rr(Size::D, Reg::RCX, Reg::RDX);
+                (Mem::base(Reg::RCX, 0).with_gs().with_addr32(), false)
+            }
+            MemMode::Flat64 => {
+                self.a.mov_rr(Size::Q, Reg::RCX, Reg::RDX);
+                (Mem::base(Reg::RCX, 0).with_gs(), true)
+            }
+            MemMode::KernelView => {
+                self.a
+                    .lea(Size::Q, Reg::RCX, Mem::indexed(Some(Reg::RDX), Reg::R14, 1, 0));
+                (Mem::base(Reg::RCX, 0), true)
+            }
+            MemMode::UserView { tbi } => {
+                self.user_view_addr(tbi);
+                (Mem::base(Reg::RCX, 0).with_gs(), true)
+            }
+        }
+    }
+
+    /// Computes guest memory pointer into a caller-chosen register (`R11` for pair atomics) and saves raw VA
+    /// in `SCRATCH_SLOT_VA`. Returns `(Mem, has_fault_site)`.
+    fn prepare_pair_atomic_mem(&mut self, addr: Value) -> (Mem, bool) {
+        self.move_into(Reg::RDX, addr);
+        self.a.store(Size::Q, spill_mem(SCRATCH_SLOT_VA), Reg::RDX);
+        match self.cfg.mem_mode {
+            MemMode::Hosted32 => {
+                self.a.mov_rr(Size::D, Reg::R11, Reg::RDX);
+                (Mem::base(Reg::R11, 0).with_gs().with_addr32(), false)
+            }
+            MemMode::Flat64 => {
+                self.a.mov_rr(Size::Q, Reg::R11, Reg::RDX);
+                (Mem::base(Reg::R11, 0).with_gs(), true)
+            }
+            MemMode::KernelView => {
+                self.a
+                    .lea(Size::Q, Reg::R11, Mem::indexed(Some(Reg::RDX), Reg::R14, 1, 0));
+                (Mem::base(Reg::R11, 0), true)
+            }
+            MemMode::UserView { tbi } => {
+                self.user_view_addr(tbi);
+                self.a.mov_rr(Size::Q, Reg::R11, Reg::RCX);
+                (Mem::base(Reg::R11, 0).with_gs(), true)
+            }
+        }
+    }
+
+    fn emit_store_excl(&mut self, v: Value, addr: Value, val_lo: Value, val_hi: Value, size: u8, ord: Ordering) {
+        let guest_pc = self.r.inst_pc(v);
+        let d = self.dst(v);
+        let fail = self.a.new_label();
+        let done = self.a.new_label();
+
+        // Check exclusive monitor (addr and size match), then clear monitor regardless of outcome.
+        self.move_into(Reg::RAX, addr);
+        self.a.alu_rm(Alu::Cmp, Size::Q, Reg::RAX, ctx_mem(ctx::EXCL_ADDR));
+        self.a.jcc(Cc::Ne, fail);
+        self.a.alu_ri(Alu::Cmp, Size::B, ctx_mem(ctx::EXCL_SIZE), size as i32);
+        self.a.jcc(Cc::Ne, fail);
+        self.a.store_imm(Size::Q, ctx_mem(ctx::EXCL_ADDR), -1);
+
+        if size == 16 {
+            let (m, has_fault) = self.prepare_pair_atomic_mem(addr);
+            // Save RBX (may hold a live SSA value).
+            self.a.store(Size::Q, spill_mem(SCRATCH_SLOT_RBX), Reg::RBX);
+            // Desired pair -> rcx:rbx (save val_hi in rcx first, then val_lo in rbx).
+            self.move_into(Reg::RCX, val_hi);
+            self.move_into(Reg::RBX, val_lo);
+            // Expected pair -> rdx:rax from exclusive monitor.
+            self.a.load(Size::Q, Reg::RAX, ctx_mem(ctx::EXCL_VAL_LO));
+            self.a.load(Size::Q, Reg::RDX, ctx_mem(ctx::EXCL_VAL_HI));
+            let rip_offset = self.a.pos();
+            self.a.lock_cmpxchg16b(m);
+            let next_rip_offset = self.a.pos();
+            if has_fault {
+                self.fault_sites.push(FaultSite {
+                    rip_offset,
+                    next_rip_offset,
+                    guest_pc,
+                    disp: 0,
+                    imm_val: 0,
+                    base_reg: 0xFF,
+                    index_reg: 0xFF,
+                    scale: 1,
+                    val_reg: 0xFF,
+                    size: 16,
+                    is_write: true,
+                    sign_extend: false,
+                    va_in_rdx: false,
+                    pair_va_in_slot: true,
+                    unpriv: false,
+                    is_imm: false,
+                    atomic_op: 6, // FAULT_ATOMIC_CMPXCHG16B
+                    aux_reg: 0xFF,
+                });
+            }
+            self.a.setcc(Cc::Ne, Reg::RAX);
+            self.a.movzx(Size::D, Size::B, Reg::RAX, Rm::Reg(Reg::RAX));
+            self.a.load(Size::Q, Reg::RBX, spill_mem(SCRATCH_SLOT_RBX));
+            self.a.mov_rr(Size::D, d, Reg::RAX);
+            self.a.jmp(done);
+        } else {
+            let sz = Size::from_bits(size as u32 * 8);
+            self.move_into(Reg::R11, val_lo);
+            let (m, has_fault) = self.prepare_atomic_mem(addr);
+            self.a.load(sz, Reg::RAX, ctx_mem(ctx::EXCL_VAL_LO));
+            let rip_offset = self.a.pos();
+            self.a.lock_cmpxchg(sz, m, Reg::R11);
+            let next_rip_offset = self.a.pos();
+            if has_fault {
+                self.fault_sites.push(FaultSite {
+                    rip_offset,
+                    next_rip_offset,
+                    guest_pc,
+                    disp: 0,
+                    imm_val: 0,
+                    base_reg: 0xFF,
+                    index_reg: 0xFF,
+                    scale: 1,
+                    val_reg: Reg::R11.0,
+                    size,
+                    is_write: true,
+                    sign_extend: false,
+                    va_in_rdx: true,
+                    pair_va_in_slot: false,
+                    unpriv: false,
+                    is_imm: false,
+                    atomic_op: 4, // FAULT_ATOMIC_CMPXCHG_SET_ZF
+                    aux_reg: Reg::RAX.0,
+                });
+            }
+            self.a.setcc(Cc::Ne, d);
+            self.a.movzx(Size::D, Size::B, d, Rm::Reg(d));
+            self.a.jmp(done);
+        }
+
+        self.a.bind(fail);
+        self.a.store_imm(Size::Q, ctx_mem(ctx::EXCL_ADDR), -1);
+        self.a.mov_imm(d, 1, false);
+        self.a.bind(done);
+        if ord == Ordering::Release {
+            self.a.mfence();
+        }
+        self.finish(v, d);
+    }
+
+    fn emit_atomic_rmw(&mut self, v: Value, op: AtomicOp, addr: Value, value: Value, ord: Ordering) {
+        let guest_pc = self.r.inst_pc(v);
+        let sz = self.size(v);
+        let op_sz = if sz == Size::Q { Size::Q } else { Size::D };
+        let d = self.dst(v);
+
+        match op {
+            AtomicOp::Add | AtomicOp::Swp => {
+                self.move_into(Reg::R11, value);
+                let (m, has_fault) = self.prepare_atomic_mem(addr);
+                let rip_offset = self.a.pos();
+                if op == AtomicOp::Add {
+                    self.a.lock_xadd(sz, m, Reg::R11);
+                } else {
+                    self.a.xchg_mr(sz, m, Reg::R11);
+                }
+                let next_rip_offset = self.a.pos();
+                if has_fault {
+                    self.fault_sites.push(FaultSite {
+                        rip_offset,
+                        next_rip_offset,
+                        guest_pc,
+                        disp: 0,
+                        imm_val: 0,
+                        base_reg: 0xFF,
+                        index_reg: 0xFF,
+                        scale: 1,
+                        val_reg: Reg::R11.0,
+                        size: sz.bytes() as u8,
+                        is_write: true,
+                        sign_extend: false,
+                        va_in_rdx: true,
+                        pair_va_in_slot: false,
+                        unpriv: false,
+                        is_imm: false,
+                        atomic_op: if op == AtomicOp::Add { 1 } else { 2 }, // XADD / XCHG
+                        aux_reg: 0xFF,
+                    });
+                }
+                self.a.mov_rr(op_sz, d, Reg::R11);
+                self.mask_to(d, self.ty(v));
+            }
+            _ => {
+                // General cmpxchg retry loop using SCRATCH_SLOT_VAL for operand, RAX for old, R11 for new.
+                self.move_into(Reg::R11, value);
+                self.a.store(Size::Q, spill_mem(SCRATCH_SLOT_VAL), Reg::R11);
+                let (m, has_fault) = self.prepare_atomic_mem(addr);
+                let load_rip = self.a.pos();
+                self.emit_load_at(sz, Reg::RAX, m);
+                let load_next = self.a.pos();
+                if has_fault {
+                    // Initial load sets write=true so `#PF` verifies write permission upfront.
+                    self.fault_sites.push(FaultSite {
+                        rip_offset: load_rip,
+                        next_rip_offset: load_next,
+                        guest_pc,
+                        disp: 0,
+                        imm_val: 0,
+                        base_reg: 0xFF,
+                        index_reg: 0xFF,
+                        scale: 1,
+                        val_reg: Reg::RAX.0,
+                        size: sz.bytes() as u8,
+                        is_write: true,
+                        sign_extend: false,
+                        va_in_rdx: true,
+                        pair_va_in_slot: false,
+                        unpriv: false,
+                        is_imm: false,
+                        atomic_op: 0,
+                        aux_reg: 0xFF,
+                    });
+                }
+                let retry = self.a.new_label();
+                self.a.bind(retry);
+                match op {
+                    AtomicOp::Clr => {
+                        self.a.load(op_sz, Reg::R11, spill_mem(SCRATCH_SLOT_VAL));
+                        self.a.unary(Unary::Not, op_sz, Reg::R11);
+                        self.a.alu_rr(Alu::And, op_sz, Reg::R11, Reg::RAX);
+                    }
+                    AtomicOp::Eor => {
+                        self.a.load(op_sz, Reg::R11, spill_mem(SCRATCH_SLOT_VAL));
+                        self.a.alu_rr(Alu::Xor, op_sz, Reg::R11, Reg::RAX);
+                    }
+                    AtomicOp::Set => {
+                        self.a.load(op_sz, Reg::R11, spill_mem(SCRATCH_SLOT_VAL));
+                        self.a.alu_rr(Alu::Or, op_sz, Reg::R11, Reg::RAX);
+                    }
+                    AtomicOp::Smax | AtomicOp::Smin | AtomicOp::Umax | AtomicOp::Umin => {
+                        let bits = self.ty(v).bits();
+                        let signed = matches!(op, AtomicOp::Smax | AtomicOp::Smin);
+                        self.a.load(op_sz, Reg::R11, spill_mem(SCRATCH_SLOT_VAL));
+                        if bits < 32 {
+                            if signed {
+                                self.a.movsx(Size::D, sz, Reg::R11, Rm::Reg(Reg::R11));
+                                self.a.movsx(Size::D, sz, Reg::RAX, Rm::Reg(Reg::RAX));
+                            } else {
+                                self.a.movzx(Size::D, sz, Reg::R11, Rm::Reg(Reg::R11));
+                                self.a.movzx(Size::D, sz, Reg::RAX, Rm::Reg(Reg::RAX));
+                            }
+                        }
+                        self.a.alu_rr(Alu::Cmp, op_sz, Reg::RAX, Reg::R11);
+                        let cc = match op {
+                            AtomicOp::Smax => Cc::G,
+                            AtomicOp::Smin => Cc::L,
+                            AtomicOp::Umax => Cc::A,
+                            AtomicOp::Umin => Cc::B,
+                            _ => unreachable!(),
+                        };
+                        self.a.cmov(cc, op_sz, Reg::R11, Rm::Reg(Reg::RAX));
+                        if bits < 32 {
+                            self.mask_to(Reg::RAX, self.ty(v));
+                            self.mask_to(Reg::R11, self.ty(v));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                let rip_offset = self.a.pos();
+                self.a.lock_cmpxchg(sz, m, Reg::R11);
+                let next_rip_offset = self.a.pos();
+                if has_fault {
+                    self.fault_sites.push(FaultSite {
+                        rip_offset,
+                        next_rip_offset,
+                        guest_pc,
+                        disp: 0,
+                        imm_val: 0,
+                        base_reg: 0xFF,
+                        index_reg: 0xFF,
+                        scale: 1,
+                        val_reg: Reg::R11.0,
+                        size: sz.bytes() as u8,
+                        is_write: true,
+                        sign_extend: false,
+                        va_in_rdx: true,
+                        pair_va_in_slot: false,
+                        unpriv: false,
+                        is_imm: false,
+                        atomic_op: 3, // FAULT_ATOMIC_CMPXCHG
+                        aux_reg: Reg::RAX.0,
+                    });
+                }
+                self.a.jcc(Cc::Ne, retry);
+                self.a.mov_rr(op_sz, d, Reg::RAX);
+                self.mask_to(d, self.ty(v));
+            }
+        }
+        if ord == Ordering::Release {
+            self.a.mfence();
+        }
+        self.finish(v, d);
+    }
+
+    fn emit_cmpxchg(&mut self, v: Value, addr: Value, expected: Value, desired: Value, ord: Ordering) {
+        let guest_pc = self.r.inst_pc(v);
+        let sz = self.size(v);
+        let op_sz = if sz == Size::Q { Size::Q } else { Size::D };
+        let d = self.dst(v);
+
+        self.move_into(Reg::R11, desired);
+        self.move_into(Reg::RAX, expected);
+        let (m, has_fault) = self.prepare_atomic_mem(addr);
+        // Reload expected if `prepare_atomic_mem` didn't touch RAX? Wait: `user_view_addr` touches RAX when `!tbi`!
+        self.move_into(Reg::RAX, expected);
+        let rip_offset = self.a.pos();
+        self.a.lock_cmpxchg(sz, m, Reg::R11);
+        let next_rip_offset = self.a.pos();
+        if has_fault {
+            self.fault_sites.push(FaultSite {
+                rip_offset,
+                next_rip_offset,
+                guest_pc,
+                disp: 0,
+                imm_val: 0,
+                base_reg: 0xFF,
+                index_reg: 0xFF,
+                scale: 1,
+                val_reg: Reg::R11.0,
+                size: sz.bytes() as u8,
+                is_write: true,
+                sign_extend: false,
+                va_in_rdx: true,
+                pair_va_in_slot: false,
+                unpriv: false,
+                is_imm: false,
+                atomic_op: 3, // FAULT_ATOMIC_CMPXCHG
+                aux_reg: Reg::RAX.0,
+            });
+        }
+        self.a.mov_rr(op_sz, d, Reg::RAX);
+        self.mask_to(d, self.ty(v));
+        if ord == Ordering::Release {
+            self.a.mfence();
+        }
+        self.finish(v, d);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cas_pair(
+        &mut self,
+        v: Value,
+        addr: Value,
+        exp_lo: Value,
+        exp_hi: Value,
+        des_lo: Value,
+        des_hi: Value,
+        size: u8,
+        ord: Ordering,
+    ) {
+        let guest_pc = self.r.inst_pc(v);
+        let d = self.dst(v);
+        let (m, has_fault) = self.prepare_pair_atomic_mem(addr);
+        self.a.store(Size::Q, spill_mem(SCRATCH_SLOT_RBX), Reg::RBX);
+
+        self.move_into(Reg::RAX, exp_lo);
+        self.move_into(Reg::RDX, exp_hi);
+        self.move_into(Reg::RCX, des_hi);
+        self.move_into(Reg::RBX, des_lo);
+
+        let rip_offset = self.a.pos();
+        if size == 16 {
+            self.a.lock_cmpxchg16b(m);
+        } else {
+            self.a.lock_cmpxchg8b(m);
+        }
+        let next_rip_offset = self.a.pos();
+        if has_fault {
+            self.fault_sites.push(FaultSite {
+                rip_offset,
+                next_rip_offset,
+                guest_pc,
+                disp: 0,
+                imm_val: 0,
+                base_reg: 0xFF,
+                index_reg: 0xFF,
+                scale: 1,
+                val_reg: 0xFF,
+                size,
+                is_write: true,
+                sign_extend: false,
+                va_in_rdx: false,
+                pair_va_in_slot: true,
+                unpriv: false,
+                is_imm: false,
+                atomic_op: if size == 16 { 6 } else { 5 }, // CMPXCHG16B / CMPXCHG8B
+                aux_reg: 0xFF,
+            });
+        }
+        self.a.setcc(Cc::E, Reg::R11);
+        self.a.movzx(Size::D, Size::B, Reg::R11, Rm::Reg(Reg::R11));
+        if size == 8 {
+            self.a.mov_rr(Size::D, Reg::RAX, Reg::RAX);
+            self.a.mov_rr(Size::D, Reg::RDX, Reg::RDX);
+        }
+        self.a.store(Size::Q, ctx_mem(ctx::CAS_OLD_LO), Reg::RAX);
+        self.a.store(Size::Q, ctx_mem(ctx::CAS_OLD_HI), Reg::RDX);
+        self.a.load(Size::Q, Reg::RBX, spill_mem(SCRATCH_SLOT_RBX));
+        self.a.mov_rr(Size::D, d, Reg::R11);
+        if ord == Ordering::Release {
+            self.a.mfence();
+        }
+        self.finish(v, d);
     }
 
     /// Inline software-TLB fast path for `LDTR`/`STTR` at EL1.
@@ -1264,8 +1707,11 @@ impl<'a> Emitter<'a> {
                         is_write,
                         sign_extend: false,
                         va_in_rdx: true,
+                        pair_va_in_slot: false,
                         unpriv: true,
                         is_imm,
+                        atomic_op: 0,
+                        aux_reg: 0xFF,
                     });
                 }
             }
@@ -1322,6 +1768,98 @@ impl<'a> Emitter<'a> {
                 self.finish(v, d);
             }
             Inst::SetFlags { flags } => self.set_flags(flags),
+            Inst::GetVregHalf { reg, hi } => {
+                let d = self.dst(v);
+                self.a.load(Size::Q, d, ctx_mem(ctx::vreg_half(reg, hi)));
+                self.finish(v, d);
+            }
+            Inst::SetVregHalf { reg, hi, value } => {
+                let m = ctx_mem(ctx::vreg_half(reg, hi));
+                match self.opnd(value, Reg::RAX) {
+                    Opnd::Imm(i) => self.a.store_imm(Size::Q, m, i),
+                    Opnd::Reg(r) => self.a.store(Size::Q, m, r),
+                    Opnd::Mem(_) => {
+                        let r = self.reg(value, Reg::RAX);
+                        self.a.store(Size::Q, m, r);
+                    }
+                }
+            }
+            Inst::GetFpcr => {
+                let d = self.dst(v);
+                self.a.load(Size::D, d, ctx_mem(ctx::FPCR));
+                self.finish(v, d);
+            }
+            Inst::SetFpcr { value } => {
+                let r = self.reg(value, Reg::RAX);
+                self.a.store(Size::D, ctx_mem(ctx::FPCR), r);
+            }
+            Inst::GetFpsr => {
+                let d = self.dst(v);
+                self.a.load(Size::D, d, ctx_mem(ctx::FPSR));
+                self.finish(v, d);
+            }
+            Inst::SetFpsr { value } => {
+                let r = self.reg(value, Reg::RAX);
+                self.a.store(Size::D, ctx_mem(ctx::FPSR), r);
+            }
+            Inst::GetCasOld { hi } => {
+                let d = self.dst(v);
+                self.a
+                    .load(Size::Q, d, ctx_mem(if hi { ctx::CAS_OLD_HI } else { ctx::CAS_OLD_LO }));
+                self.finish(v, d);
+            }
+            Inst::CallHelper { id, imm, arg0, arg1 } => {
+                self.move_into(Reg::RCX, arg0);
+                self.move_into(Reg::RDX, arg1);
+                let packed = ((id as u64) << 32) | (imm as u64);
+                self.a.mov_imm(Reg::RAX, packed, false);
+                self.a.call_indirect(ctx_mem(ctx::HELPER_FN));
+                let d = self.dst(v);
+                if d != Reg::RAX {
+                    self.a.mov_rr(Size::Q, d, Reg::RAX);
+                }
+                self.finish(v, d);
+            }
+            Inst::SetExcl {
+                addr,
+                val_lo,
+                val_hi,
+                size,
+            } => {
+                let r = self.reg(addr, Reg::RAX);
+                self.a.store(Size::Q, ctx_mem(ctx::EXCL_ADDR), r);
+                let lo = self.reg(val_lo, Reg::RCX);
+                self.a.store(Size::Q, ctx_mem(ctx::EXCL_VAL_LO), lo);
+                let hi = self.reg(val_hi, Reg::RDX);
+                self.a.store(Size::Q, ctx_mem(ctx::EXCL_VAL_HI), hi);
+                self.a.store_imm(Size::B, ctx_mem(ctx::EXCL_SIZE), size as i32);
+            }
+            Inst::Clrex => {
+                self.a.store_imm(Size::Q, ctx_mem(ctx::EXCL_ADDR), -1);
+            }
+            Inst::StoreExcl {
+                addr,
+                val_lo,
+                val_hi,
+                size,
+                ord,
+            } => self.emit_store_excl(v, addr, val_lo, val_hi, size, ord),
+            Inst::AtomicRmw { op, addr, value, ord } => self.emit_atomic_rmw(v, op, addr, value, ord),
+            Inst::CmpXchg {
+                addr,
+                expected,
+                desired,
+                ord,
+            } => self.emit_cmpxchg(v, addr, expected, desired, ord),
+            Inst::CasPair {
+                addr,
+                exp_lo,
+                exp_hi,
+                des_lo,
+                des_hi,
+                size,
+                ord,
+            } => self.emit_cas_pair(v, addr, exp_lo, exp_hi, des_lo, des_hi, size, ord),
             Inst::Unary { op, arg } => self.unary(v, op, arg)?,
             Inst::Binary { op, lhs, rhs } => self.binary(v, op, lhs, rhs)?,
             Inst::Icmp { .. } | Inst::Cond { .. } => {

@@ -266,6 +266,99 @@ fn check_types(r: &Region, v: Value) -> Result<(), String> {
             }
             expect_result(None)
         }
+        Inst::GetVregHalf { reg, .. } => {
+            if reg >= 32 {
+                return Err(format!("invalid vector register v{reg}"));
+            }
+            expect_result(Some(Type::I64))
+        }
+        Inst::SetVregHalf { reg, value, .. } => {
+            if reg >= 32 {
+                return Err(format!("invalid vector register v{reg}"));
+            }
+            is_i64(value)?;
+            expect_result(None)
+        }
+        Inst::GetFpcr | Inst::GetFpsr | Inst::GetCasOld { .. } => expect_result(Some(Type::I64)),
+        Inst::SetFpcr { value } | Inst::SetFpsr { value } => {
+            is_i64(value)?;
+            expect_result(None)
+        }
+        Inst::CallHelper { arg0, arg1, .. } => {
+            is_i64(arg0)?;
+            is_i64(arg1)?;
+            expect_result(Some(Type::I64))
+        }
+        Inst::SetExcl {
+            addr,
+            val_lo,
+            val_hi,
+            size,
+        } => {
+            is_i64(addr)?;
+            is_i64(val_lo)?;
+            is_i64(val_hi)?;
+            if !matches!(size, 1 | 2 | 4 | 8 | 16) {
+                return Err(format!("invalid exclusive size {size}"));
+            }
+            expect_result(None)
+        }
+        Inst::Clrex => expect_result(None),
+        Inst::StoreExcl {
+            addr,
+            val_lo,
+            val_hi,
+            size,
+            ..
+        } => {
+            is_i64(addr)?;
+            is_i64(val_lo)?;
+            is_i64(val_hi)?;
+            if !matches!(size, 1 | 2 | 4 | 8 | 16) {
+                return Err(format!("invalid exclusive size {size}"));
+            }
+            expect_result(Some(Type::I32))
+        }
+        Inst::AtomicRmw { addr, value, .. } => {
+            is_i64(addr)?;
+            let t = ty(value);
+            if !matches!(t, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+                return Err(format!("atomic_rmw on {t}"));
+            }
+            expect_result(Some(t))
+        }
+        Inst::CmpXchg {
+            addr,
+            expected,
+            desired,
+            ..
+        } => {
+            is_i64(addr)?;
+            let t = same(expected, desired)?;
+            if !matches!(t, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+                return Err(format!("cmpxchg on {t}"));
+            }
+            expect_result(Some(t))
+        }
+        Inst::CasPair {
+            addr,
+            exp_lo,
+            exp_hi,
+            des_lo,
+            des_hi,
+            size,
+            ..
+        } => {
+            is_i64(addr)?;
+            is_i64(exp_lo)?;
+            is_i64(exp_hi)?;
+            is_i64(des_lo)?;
+            is_i64(des_hi)?;
+            if !matches!(size, 8 | 16) {
+                return Err(format!("invalid cas_pair size {size}"));
+            }
+            expect_result(Some(Type::I1))
+        }
         Inst::Unary { op, arg } => {
             let t = ty(arg);
             if !t.is_int() {

@@ -105,6 +105,7 @@ pub struct Jit {
     fixed: usize,
     entry: u64,
     epilogue: u64,
+    helper_trampoline: u64,
     blocks: HashMap<u64, u64>,
     lookup: Box<[LookupEntry]>,
     /// Bumped by every flush, so a chain site taken before one is not patched after it.
@@ -117,9 +118,30 @@ pub struct Jit {
 const FRAME: i32 = (abi::FRAME_SLOTS * 8 + 8) as i32;
 const SAVED: [Reg; 6] = [Reg::RBX, Reg::RBP, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
 
+/// Rust helper dispatcher called by hosted translated code through `helper_trampoline`.
+extern "sysv64" fn hosted_helper_rust(ctx: *mut Context, packed: u64, arg0: u64, arg1: u64) -> u64 {
+    // SAFETY: `ctx` is the valid live `&mut Context` passed into `Jit::enter`.
+    let ctx = unsafe { &mut *ctx };
+    let mut flags = ctx.nzcv();
+    let mut fp = luigi_helpers::FpState {
+        vregs: &mut ctx.vregs,
+        flags: &mut flags,
+        fpcr: &mut ctx.fpcr,
+        fpsr: &mut ctx.fpsr,
+    };
+    let id = (packed >> 32) as u16;
+    let imm = packed as u32;
+    let ret = luigi_helpers::exec_helper_raw(&mut fp, id, imm, arg0, arg1);
+    ctx.set_nzcv(flags);
+    ret
+}
+
 /// `entry(ctx: *mut Context, code: u64)`: saves callee-saved registers, sets up the frame and `r15`, and jumps
 /// to `code`. Translated code returns by jumping to the epilogue, which returns from `entry`.
-fn trampoline() -> (Vec<u8>, usize) {
+///
+/// Also emits `helper_trampoline`, which saves caller-saved allocatable registers (`rsi, rdi, r8, r9, r10`),
+/// forwards `(r15, rax, rcx, rdx)` to [`hosted_helper_rust`], restores them, and returns.
+fn trampoline() -> (Vec<u8>, usize, usize) {
     let mut a = Asm::new();
     for r in SAVED {
         a.push(r);
@@ -134,13 +156,31 @@ fn trampoline() -> (Vec<u8>, usize) {
         a.pop(*r);
     }
     a.ret();
-    (a.finish().expect("no labels"), epilogue)
+    a.align(16, 0);
+    let helper = a.pos();
+    // Entering via `call`: rsp % 16 == 8. Push 5 regs (40 bytes) -> rsp % 16 == 0 (aligned for SysV call).
+    const HELPER_SAVED: [Reg; 5] = [Reg::RSI, Reg::RDI, Reg::R8, Reg::R9, Reg::R10];
+    for r in HELPER_SAVED {
+        a.push(r);
+    }
+    a.mov_rr(Size::Q, Reg::RDI, Reg::R15);
+    a.mov_rr(Size::Q, Reg::RSI, Reg::RAX);
+    a.mov_rr(Size::Q, Reg::R8, Reg::RCX);
+    a.mov_rr(Size::Q, Reg::RCX, Reg::RDX);
+    a.mov_rr(Size::Q, Reg::RDX, Reg::R8);
+    a.mov_imm(Reg::R11, hosted_helper_rust as *const () as usize as u64, false);
+    a.call_indirect(Reg::R11);
+    for r in HELPER_SAVED.iter().rev() {
+        a.pop(*r);
+    }
+    a.ret();
+    (a.finish().expect("no labels"), epilogue, helper)
 }
 
 impl Jit {
     pub fn new(options: Options) -> Result<Jit, Error> {
         let mut cache = CodeCache::new(options.cache_size)?;
-        let (code, epilogue_off) = trampoline();
+        let (code, epilogue_off, helper_off) = trampoline();
         let entry = cache.alloc(&code).ok_or(Error::CacheTooSmall)?;
         Ok(Jit {
             options,
@@ -148,6 +188,7 @@ impl Jit {
             cache,
             entry,
             epilogue: entry + epilogue_off as u64,
+            helper_trampoline: entry + helper_off as u64,
             blocks: HashMap::new(),
             lookup: vec![LookupEntry { pc: EMPTY_PC, host: 0 }; LOOKUP_ENTRIES].into_boxed_slice(),
             generation: 0,
@@ -202,6 +243,7 @@ impl Jit {
         mem.install_gs()?;
         ctx.lookup = self.lookup.as_ptr() as u64;
         ctx.epilogue = self.epilogue;
+        ctx.helper_fn = self.helper_trampoline;
         ctx.exit_reason = 0;
         self.stats.dispatches += 1;
         // SAFETY: `entry` is the trampoline built in `new`, with the C calling convention of

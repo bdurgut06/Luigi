@@ -1,6 +1,8 @@
 //! IR instructions.
 
-use crate::types::{BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp};
+use crate::types::{
+    AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp,
+};
 
 /// Expands to a match over every instruction that calls `$f` on each value operand, in order.
 macro_rules! visit_args {
@@ -10,12 +12,20 @@ macro_rules! visit_args {
             Inst::Const { .. }
             | Inst::GetReg { .. }
             | Inst::GetFlags
+            | Inst::GetVregHalf { .. }
+            | Inst::GetFpcr
+            | Inst::GetFpsr
+            | Inst::GetCasOld { .. }
+            | Inst::Clrex
             | Inst::Fence { .. }
             | Inst::Br { .. }
             | Inst::ExitDirect { .. }
             | Inst::ExitException { .. } => {}
             Inst::SetReg { value: a, .. }
             | Inst::SetFlags { flags: a }
+            | Inst::SetVregHalf { value: a, .. }
+            | Inst::SetFpcr { value: a }
+            | Inst::SetFpsr { value: a }
             | Inst::Unary { arg: a, .. }
             | Inst::Ext { arg: a, .. }
             | Inst::Extract { arg: a, .. }
@@ -31,7 +41,11 @@ macro_rules! visit_args {
             | Inst::AddFlags { lhs: a, rhs: b }
             | Inst::SubFlags { lhs: a, rhs: b }
             | Inst::Deposit { dst: a, src: b, .. }
-            | Inst::Store { addr: a, value: b, .. } => {
+            | Inst::Store { addr: a, value: b, .. }
+            | Inst::CallHelper { arg0: a, arg1: b, .. }
+            | Inst::AtomicRmw {
+                addr: a, value: b, ..
+            } => {
                 f(a);
                 f(b)
             }
@@ -59,10 +73,42 @@ macro_rules! visit_args {
                 lhs: a,
                 rhs: b,
                 carry: c,
+            }
+            | Inst::SetExcl {
+                addr: a,
+                val_lo: b,
+                val_hi: c,
+                ..
+            }
+            | Inst::StoreExcl {
+                addr: a,
+                val_lo: b,
+                val_hi: c,
+                ..
+            }
+            | Inst::CmpXchg {
+                addr: a,
+                expected: b,
+                desired: c,
+                ..
             } => {
                 f(a);
                 f(b);
                 f(c)
+            }
+            Inst::CasPair {
+                addr: a,
+                exp_lo: b,
+                exp_hi: c,
+                des_lo: d,
+                des_hi: e,
+                ..
+            } => {
+                f(a);
+                f(b);
+                f(c);
+                f(d);
+                f(e)
             }
         }
     }};
@@ -113,6 +159,82 @@ pub enum Inst {
     /// Writes the guest NZCV flags.
     SetFlags {
         flags: Value,
+    },
+    /// Reads the low (`hi == false`) or high (`hi == true`) 64-bit half of vector register `reg` (`0..32`).
+    GetVregHalf {
+        reg: u8,
+        hi: bool,
+    },
+    /// Writes the low or high 64-bit half of vector register `reg` (`0..32`).
+    SetVregHalf {
+        reg: u8,
+        hi: bool,
+        value: Value,
+    },
+    /// Reads `FPCR` zero-extended to `i64`.
+    GetFpcr,
+    /// Writes `FPCR` (low 32 bits).
+    SetFpcr {
+        value: Value,
+    },
+    /// Reads `FPSR` zero-extended to `i64`.
+    GetFpsr,
+    /// Writes `FPSR` (low 32 bits).
+    SetFpsr {
+        value: Value,
+    },
+    /// Calls a pure-integer `luigi-helpers` routine (`id: HelperId as u16`, `imm: u32`, two `i64` args).
+    CallHelper {
+        id: u16,
+        imm: u32,
+        arg0: Value,
+        arg1: Value,
+    },
+    /// Records the exclusive monitor `(addr, val_lo, val_hi, size)` (1, 2, 4, 8, or 16 bytes).
+    SetExcl {
+        addr: Value,
+        val_lo: Value,
+        val_hi: Value,
+        size: u8,
+    },
+    /// Clears the exclusive monitor (`excl_addr = u64::MAX`).
+    Clrex,
+    /// Store-exclusive (`STXR*`/`STLXR*`/`STXP`/`STLXP`): returns `i32` (0 = success, 1 = fail).
+    StoreExcl {
+        addr: Value,
+        val_lo: Value,
+        val_hi: Value,
+        size: u8,
+        ord: Ordering,
+    },
+    /// Atomic read-modify-write (`LDADD*`/`LDCLR*`/`LDEOR*`/`LDSET*`/`LDSMAX*`/`LDSMIN*`/`LDUMAX*`/`LDUMIN*`/`SWP*`).
+    AtomicRmw {
+        op: AtomicOp,
+        addr: Value,
+        value: Value,
+        ord: Ordering,
+    },
+    /// Atomic compare-and-exchange (`CAS*`), returning the old value loaded from memory.
+    CmpXchg {
+        addr: Value,
+        expected: Value,
+        desired: Value,
+        ord: Ordering,
+    },
+    /// 64-bit (`size = 8`, two `u32`s) or 128-bit (`size = 16`, two `u64`s) `CASP*`.
+    /// Stores the old pair into `cas_old_lo`/`cas_old_hi` and returns `i1` (1 = swapped).
+    CasPair {
+        addr: Value,
+        exp_lo: Value,
+        exp_hi: Value,
+        des_lo: Value,
+        des_hi: Value,
+        size: u8,
+        ord: Ordering,
+    },
+    /// Reads `cas_old_lo` (`hi = false`) or `cas_old_hi` (`hi = true`) written by the preceding `CasPair`.
+    GetCasOld {
+        hi: bool,
     },
     Unary {
         op: UnaryOp,
@@ -266,13 +388,35 @@ impl Inst {
     pub const fn has_side_effects(&self) -> bool {
         matches!(
             self,
-            Inst::SetReg { .. } | Inst::SetFlags { .. } | Inst::Store { .. } | Inst::Fence { .. } | Inst::Load { .. }
+            Inst::SetReg { .. }
+                | Inst::SetFlags { .. }
+                | Inst::SetVregHalf { .. }
+                | Inst::SetFpcr { .. }
+                | Inst::SetFpsr { .. }
+                | Inst::CallHelper { .. }
+                | Inst::SetExcl { .. }
+                | Inst::Clrex
+                | Inst::StoreExcl { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::CmpXchg { .. }
+                | Inst::CasPair { .. }
+                | Inst::Store { .. }
+                | Inst::Fence { .. }
+                | Inst::Load { .. }
         ) || self.is_terminator()
     }
 
     /// True if the instruction may fault (needs precise guest state).
     pub const fn may_fault(&self) -> bool {
-        matches!(self, Inst::Load { .. } | Inst::Store { .. })
+        matches!(
+            self,
+            Inst::Load { .. }
+                | Inst::Store { .. }
+                | Inst::StoreExcl { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::CmpXchg { .. }
+                | Inst::CasPair { .. }
+        )
     }
 
     /// Calls `f` on every value operand, in operand order.
@@ -309,6 +453,20 @@ impl Inst {
             Inst::SetReg { .. } => "set_reg",
             Inst::GetFlags => "get_flags",
             Inst::SetFlags { .. } => "set_flags",
+            Inst::GetVregHalf { .. } => "get_vreg_half",
+            Inst::SetVregHalf { .. } => "set_vreg_half",
+            Inst::GetFpcr => "get_fpcr",
+            Inst::SetFpcr { .. } => "set_fpcr",
+            Inst::GetFpsr => "get_fpsr",
+            Inst::SetFpsr { .. } => "set_fpsr",
+            Inst::CallHelper { .. } => "call_helper",
+            Inst::SetExcl { .. } => "set_excl",
+            Inst::Clrex => "clrex",
+            Inst::StoreExcl { .. } => "store_excl",
+            Inst::AtomicRmw { .. } => "atomic_rmw",
+            Inst::CmpXchg { .. } => "cmpxchg",
+            Inst::CasPair { .. } => "cas_pair",
+            Inst::GetCasOld { .. } => "get_cas_old",
             Inst::Unary { op, .. } => op.name(),
             Inst::Binary { op, .. } => op.name(),
             Inst::Icmp { .. } => "icmp",

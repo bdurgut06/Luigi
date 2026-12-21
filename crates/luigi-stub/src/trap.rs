@@ -171,6 +171,28 @@ global_asm!(
     "pop rbx",
     "ret",
 
+    // Ring-0 helper trampoline (`rax = (id<<32)|imm, rcx = arg0, rdx = arg1 -> rax`).
+    // Entering via `call`: rsp % 16 == 8. Push 5 regs (40 bytes) -> rsp % 16 == 0.
+    ".global luigi_el1_helper_trampoline",
+    "luigi_el1_helper_trampoline:",
+    "push rsi",
+    "push rdi",
+    "push r8",
+    "push r9",
+    "push r10",
+    "mov rdi, r15",
+    "mov rsi, rax",
+    "mov r8, rcx",
+    "mov rcx, rdx",
+    "mov rdx, r8",
+    "call luigi_stub_helper_exec",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdi",
+    "pop rsi",
+    "ret",
+
     // ---- Shared ISR dispatcher ----
     "luigi_isr_common:",
     "push rax",
@@ -236,6 +258,12 @@ global_asm!(
     "push 0x80",
     "jmp luigi_isr_common",
 
+    ".global luigi_isr_helper",
+    "luigi_isr_helper:",
+    "push 0",
+    "push 0x81",
+    "jmp luigi_isr_common",
+
     ".global luigi_isr_generic",
     "luigi_isr_generic:",
     "push 0",
@@ -251,6 +279,7 @@ global_asm!(
 unsafe extern "C" {
     pub fn luigi_enter_el1(ctx: u64, code: u64, r14_val: u64) -> u64;
     pub fn luigi_el1_epilogue();
+    pub fn luigi_el1_helper_trampoline();
     pub fn luigi_enter_el0(ctx: u64, code: u64, user_stack: u64, tbi_mask: u64) -> u64;
     pub fn luigi_el0_syscall_entry();
     pub fn luigi_isr_ud();
@@ -258,5 +287,6 @@ unsafe extern "C" {
     pub fn luigi_isr_gp();
     pub fn luigi_isr_pf();
     pub fn luigi_isr_soft_tlb();
+    pub fn luigi_isr_helper();
     pub fn luigi_isr_generic();
 }

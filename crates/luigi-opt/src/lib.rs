@@ -32,22 +32,35 @@ pub fn optimize(region: &mut Region) {
 enum Slot {
     Reg(GuestReg),
     Flags,
+    VregHalf(u8, bool),
+    Fpcr,
+    Fpsr,
 }
 
 fn slot_read(inst: &Inst) -> Option<Slot> {
-    match inst {
-        Inst::GetReg { reg } => Some(Slot::Reg(*reg)),
+    match *inst {
+        Inst::GetReg { reg } => Some(Slot::Reg(reg)),
         Inst::GetFlags => Some(Slot::Flags),
+        Inst::GetVregHalf { reg, hi } => Some(Slot::VregHalf(reg, hi)),
+        Inst::GetFpcr => Some(Slot::Fpcr),
+        Inst::GetFpsr => Some(Slot::Fpsr),
         _ => None,
     }
 }
 
 fn slot_write(inst: &Inst) -> Option<(Slot, Value)> {
-    match inst {
-        Inst::SetReg { reg, value } => Some((Slot::Reg(*reg), *value)),
-        Inst::SetFlags { flags } => Some((Slot::Flags, *flags)),
+    match *inst {
+        Inst::SetReg { reg, value } => Some((Slot::Reg(reg), value)),
+        Inst::SetFlags { flags } => Some((Slot::Flags, flags)),
+        Inst::SetVregHalf { reg, hi, value } => Some((Slot::VregHalf(reg, hi), value)),
+        Inst::SetFpcr { value } => Some((Slot::Fpcr, value)),
+        Inst::SetFpsr { value } => Some((Slot::Fpsr, value)),
         _ => None,
     }
+}
+
+fn is_fp_slot(slot: Slot) -> bool {
+    !matches!(slot, Slot::Reg(_))
 }
 
 /// Applies a substitution map (value → replacement, possibly chained) to every operand.
@@ -97,6 +110,8 @@ pub fn forward_guest_state(region: &mut Region) {
                 known.insert(slot, v);
             } else if let Some((slot, value)) = slot_write(inst) {
                 known.insert(slot, value);
+            } else if matches!(inst, Inst::CallHelper { .. }) {
+                known.retain(|&s, _| !is_fp_slot(s));
             }
             keep.push(v);
         }
@@ -119,6 +134,8 @@ pub fn forward_guest_state(region: &mut Region) {
                 overwritten.push(slot);
             } else if let Some(slot) = slot_read(inst) {
                 overwritten.retain(|s| *s != slot);
+            } else if matches!(inst, Inst::CallHelper { .. }) {
+                overwritten.retain(|s| !is_fp_slot(*s));
             } else if inst.may_fault() {
                 overwritten.clear();
             }

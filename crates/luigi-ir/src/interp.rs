@@ -6,7 +6,7 @@
 use crate::inst::{Block, Inst, Value};
 use crate::region::Region;
 use crate::state::GuestState;
-use crate::types::{BinaryOp, ExceptionKind, ExtOp, Type, UnaryOp, mask, sign_extend};
+use crate::types::{AtomicOp, BinaryOp, ExceptionKind, ExtOp, Type, UnaryOp, mask, sign_extend};
 
 /// A guest memory access that could not be completed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -214,6 +214,196 @@ fn step(region: &Region, v: Value, vals: &mut [u128], state: &mut GuestState, me
         Inst::SetFlags { flags } => {
             state.set_flags(get(vals, flags) as u8);
             return Step::Next;
+        }
+        Inst::GetVregHalf { reg, hi } => state.vregs[reg as usize][hi as usize] as u128,
+        Inst::SetVregHalf { reg, hi, value } => {
+            state.vregs[reg as usize][hi as usize] = get(vals, value) as u64;
+            return Step::Next;
+        }
+        Inst::GetFpcr => state.fpcr as u128,
+        Inst::SetFpcr { value } => {
+            state.fpcr = get(vals, value) as u32;
+            return Step::Next;
+        }
+        Inst::GetFpsr => state.fpsr as u128,
+        Inst::SetFpsr { value } => {
+            state.fpsr = get(vals, value) as u32;
+            return Step::Next;
+        }
+        Inst::GetCasOld { hi } => (if hi { state.cas_old_hi } else { state.cas_old_lo }) as u128,
+        Inst::CallHelper { id, imm, arg0, arg1 } => {
+            let mut flags = state.flags();
+            let mut fp = luigi_helpers::FpState {
+                vregs: &mut state.vregs,
+                flags: &mut flags,
+                fpcr: &mut state.fpcr,
+                fpsr: &mut state.fpsr,
+            };
+            let ret = luigi_helpers::exec_helper_raw(&mut fp, id, imm, get(vals, arg0) as u64, get(vals, arg1) as u64);
+            state.set_flags(flags);
+            ret as u128
+        }
+        Inst::SetExcl {
+            addr,
+            val_lo,
+            val_hi,
+            size,
+        } => {
+            state.excl_addr = get(vals, addr) as u64;
+            state.excl_val_lo = get(vals, val_lo) as u64;
+            state.excl_val_hi = get(vals, val_hi) as u64;
+            state.excl_size = size;
+            return Step::Next;
+        }
+        Inst::Clrex => {
+            state.excl_addr = u64::MAX;
+            return Step::Next;
+        }
+        Inst::StoreExcl {
+            addr,
+            val_lo,
+            val_hi,
+            size,
+            ..
+        } => {
+            let a = get(vals, addr) as u64;
+            if size > 1 && (a & (size as u64 - 1)) != 0 {
+                return Step::Exit(Exit::Fault(Fault {
+                    addr: a,
+                    size: size as u32,
+                    write: true,
+                }));
+            }
+            let matches_mon = state.excl_addr == a && state.excl_size == size;
+            let exp_lo = state.excl_val_lo;
+            let exp_hi = state.excl_val_hi;
+            state.excl_addr = u64::MAX;
+            if !matches_mon {
+                1u128
+            } else {
+                let mut cur = [0u8; 16];
+                if let Err(fault) = mem.read(a, &mut cur[..size as usize]) {
+                    return Step::Exit(Exit::Fault(fault));
+                }
+                let cur_lo = u64::from_le_bytes(cur[..8].try_into().unwrap());
+                let cur_hi = u64::from_le_bytes(cur[8..].try_into().unwrap());
+                let ok = if size == 16 {
+                    cur_lo == exp_lo && cur_hi == exp_hi
+                } else {
+                    let m = mask(size as u32 * 8) as u64;
+                    (cur_lo & m) == (exp_lo & m)
+                };
+                if ok {
+                    let mut out = [0u8; 16];
+                    out[..8].copy_from_slice(&(get(vals, val_lo) as u64).to_le_bytes());
+                    out[8..].copy_from_slice(&(get(vals, val_hi) as u64).to_le_bytes());
+                    if let Err(fault) = mem.write(a, &out[..size as usize]) {
+                        return Step::Exit(Exit::Fault(fault));
+                    }
+                    0u128
+                } else {
+                    1u128
+                }
+            }
+        }
+        Inst::AtomicRmw { op, addr, value, .. } => {
+            let t = result_ty.expect("atomic_rmw has a result");
+            let size = (t.bits() / 8) as usize;
+            let a = get(vals, addr) as u64;
+            let mut buf = [0u8; 16];
+            if let Err(fault) = mem.read(a, &mut buf[..size]) {
+                return Step::Exit(Exit::Fault(fault));
+            }
+            let old = u128::from_le_bytes(buf) & t.mask();
+            let v = get(vals, value) & t.mask();
+            let new_val = match op {
+                AtomicOp::Add => old.wrapping_add(v),
+                AtomicOp::Clr => old & !v,
+                AtomicOp::Eor => old ^ v,
+                AtomicOp::Set => old | v,
+                AtomicOp::Smax => sign_extend(old, t.bits()).max(sign_extend(v, t.bits())) as u128,
+                AtomicOp::Smin => sign_extend(old, t.bits()).min(sign_extend(v, t.bits())) as u128,
+                AtomicOp::Umax => old.max(v),
+                AtomicOp::Umin => old.min(v),
+                AtomicOp::Swp => v,
+            } & t.mask();
+            let bytes = new_val.to_le_bytes();
+            if let Err(fault) = mem.write(a, &bytes[..size]) {
+                return Step::Exit(Exit::Fault(fault));
+            }
+            old
+        }
+        Inst::CmpXchg {
+            addr,
+            expected,
+            desired,
+            ..
+        } => {
+            let t = result_ty.expect("cmpxchg has a result");
+            let size = (t.bits() / 8) as usize;
+            let a = get(vals, addr) as u64;
+            let mut buf = [0u8; 16];
+            if let Err(fault) = mem.read(a, &mut buf[..size]) {
+                return Step::Exit(Exit::Fault(fault));
+            }
+            let old = u128::from_le_bytes(buf) & t.mask();
+            if old == (get(vals, expected) & t.mask()) {
+                let bytes = (get(vals, desired) & t.mask()).to_le_bytes();
+                if let Err(fault) = mem.write(a, &bytes[..size]) {
+                    return Step::Exit(Exit::Fault(fault));
+                }
+            }
+            old
+        }
+        Inst::CasPair {
+            addr,
+            exp_lo,
+            exp_hi,
+            des_lo,
+            des_hi,
+            size,
+            ..
+        } => {
+            let a = get(vals, addr) as u64;
+            if (a & (size as u64 - 1)) != 0 {
+                return Step::Exit(Exit::Fault(Fault {
+                    addr: a,
+                    size: size as u32,
+                    write: true,
+                }));
+            }
+            let mut buf = [0u8; 16];
+            if let Err(fault) = mem.read(a, &mut buf[..size as usize]) {
+                return Step::Exit(Exit::Fault(fault));
+            }
+            let (old_lo, old_hi, eq) = if size == 8 {
+                let olo = u32::from_le_bytes(buf[..4].try_into().unwrap()) as u64;
+                let ohi = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as u64;
+                let eq = olo == (get(vals, exp_lo) as u32 as u64) && ohi == (get(vals, exp_hi) as u32 as u64);
+                (olo, ohi, eq)
+            } else {
+                let olo = u64::from_le_bytes(buf[..8].try_into().unwrap());
+                let ohi = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+                let eq = olo == get(vals, exp_lo) as u64 && ohi == get(vals, exp_hi) as u64;
+                (olo, ohi, eq)
+            };
+            state.cas_old_lo = old_lo;
+            state.cas_old_hi = old_hi;
+            if eq {
+                if size == 8 {
+                    buf[..4].copy_from_slice(&(get(vals, des_lo) as u32).to_le_bytes());
+                    buf[4..8].copy_from_slice(&(get(vals, des_hi) as u32).to_le_bytes());
+                } else {
+                    buf[..8].copy_from_slice(&(get(vals, des_lo) as u64).to_le_bytes());
+                    buf[8..16].copy_from_slice(&(get(vals, des_hi) as u64).to_le_bytes());
+                }
+                if let Err(fault) = mem.write(a, &buf[..size as usize]) {
+                    return Step::Exit(Exit::Fault(fault));
+                }
+                1u128
+            } else {
+                0u128
+            }
         }
         Inst::Load { addr, .. } => {
             let ty = result_ty.expect("load has a result");
