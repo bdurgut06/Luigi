@@ -280,7 +280,11 @@ fn system(insn: u32) -> Insn {
                 return Insn::Barrier { op, crm: crm as u8 };
             }
             if crn == 0b0100 && rt == 31 {
-                return Insn::Unsupported; // MSR (immediate): PSTATE fields
+                return Insn::MsrImm {
+                    op1: op1 as u8,
+                    crm: crm as u8,
+                    op2: op2 as u8,
+                };
             }
             if op1 == 0b011 && crn == 0b0001 {
                 return Insn::Undefined; // WFET/WFIT (FEAT_WFxT)
@@ -288,7 +292,14 @@ fn system(insn: u32) -> Insn {
             Insn::Undefined
         }
         (true, 0b00) => Insn::Undefined,
-        (_, 0b01) => Insn::Unsupported, // SYS/SYSL: DC, IC, AT, TLBI
+        (_, 0b01) => Insn::Sys {
+            l,
+            op1: op1 as u8,
+            crn: crn as u8,
+            crm: crm as u8,
+            op2: op2 as u8,
+            rt,
+        },
         (_, _) => {
             // op0:op1:CRn:CRm:op2 is bits 20:5.
             let reg = SysReg(bits(insn, 20, 5) as u16);
@@ -323,7 +334,7 @@ fn branch_register(insn: u32) -> Insn {
             op: BranchRegOp::Ret,
             rn,
         },
-        0b0100 if rn == 31 => Insn::Unsupported, // ERET
+        0b0100 if rn == 31 => Insn::Eret,
         _ => Insn::Undefined,
     }
 }
@@ -467,7 +478,18 @@ fn load_store_register(insn: u32) -> Insn {
     let addr = match bits(insn, 11, 10) {
         0b00 => AddrMode::Offset(imm9),
         0b01 => AddrMode::PostIndex(imm9),
-        0b10 => return Insn::Unsupported, // LDTR/STTR & co. (unprivileged)
+        0b10 => {
+            if op == MemOp::Prefetch {
+                return Insn::Undefined;
+            }
+            return Insn::LoadStoreUnpriv {
+                size,
+                op,
+                rt,
+                rn,
+                offset: imm9,
+            };
+        }
         _ => AddrMode::PreIndex(imm9),
     };
     if op == MemOp::Prefetch && !matches!(addr, AddrMode::Offset(_)) {

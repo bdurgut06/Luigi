@@ -1,0 +1,723 @@
+//! arm64 stage-1 translation table walker (4 KiB granule, 48-bit VA, EL1&0 regime).
+//!
+//! Shared verbatim between `luigi-stub` (data faults, `LDTR`/`STTR`, `AT`, `DC ZVA`) and `luigi-vmm`
+//! (execute permission checks in the host JIT per P-1).
+
+/// Trait for reading guest physical memory (8-byte table descriptors).
+pub trait PhysReader {
+    fn read_u64(&self, pa: u64) -> Option<u64>;
+}
+
+/// Relevant system-register state for a stage-1 walk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MmuConfig {
+    pub sctlr: u64,
+    pub tcr: u64,
+    pub ttbr0: u64,
+    pub ttbr1: u64,
+    pub mair: u64,
+}
+
+// `SCTLR_EL1` bits.
+pub const SCTLR_M: u64 = 1 << 0;
+pub const SCTLR_A: u64 = 1 << 1;
+pub const SCTLR_C: u64 = 1 << 2;
+pub const SCTLR_I: u64 = 1 << 12;
+pub const SCTLR_WXN: u64 = 1 << 19;
+pub const SCTLR_SPAN: u64 = 1 << 23;
+
+// `TCR_EL1` fields.
+pub const TCR_EPD0: u64 = 1 << 7;
+pub const TCR_EPD1: u64 = 1 << 23;
+pub const TCR_TBI0: u64 = 1 << 37;
+pub const TCR_TBI1: u64 = 1 << 38;
+pub const TCR_HPD0: u64 = 1 << 41;
+pub const TCR_HPD1: u64 = 1 << 42;
+
+impl MmuConfig {
+    #[inline]
+    pub const fn mmu_enabled(&self) -> bool {
+        (self.sctlr & SCTLR_M) != 0
+    }
+
+    #[inline]
+    pub const fn wxn(&self) -> bool {
+        (self.sctlr & SCTLR_WXN) != 0
+    }
+
+    #[inline]
+    pub const fn tbi0(&self) -> bool {
+        (self.tcr & TCR_TBI0) != 0
+    }
+
+    #[inline]
+    pub const fn tbi1(&self) -> bool {
+        (self.tcr & TCR_TBI1) != 0
+    }
+
+    #[inline]
+    pub const fn t0sz(&self) -> u32 {
+        (self.tcr & 0x3F) as u32
+    }
+
+    #[inline]
+    pub const fn t1sz(&self) -> u32 {
+        ((self.tcr >> 16) & 0x3F) as u32
+    }
+
+    #[inline]
+    pub const fn tg0(&self) -> u32 {
+        ((self.tcr >> 14) & 0x3) as u32
+    }
+
+    #[inline]
+    pub const fn tg1(&self) -> u32 {
+        ((self.tcr >> 30) & 0x3) as u32
+    }
+
+    #[inline]
+    pub const fn asid(&self) -> u8 {
+        ((self.ttbr0 >> 48) & 0xFF) as u8
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessKind {
+    Read,
+    Write,
+    Fetch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessCtx {
+    /// Current Exception Level (`0` or `1`).
+    pub el: u8,
+    /// True for unprivileged access instructions (`LDTR`/`STTR` at EL1, or `AT S1E0*`).
+    pub unpriv: bool,
+    /// Current `PSTATE.PAN`.
+    pub pan: bool,
+    pub kind: AccessKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkFaultKind {
+    AddressSize,
+    Translation,
+    AccessFlag,
+    Permission,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkFault {
+    pub kind: WalkFaultKind,
+    pub level: u8,
+}
+
+impl WalkFault {
+    /// ARMv8-A DFSC / IFSC encoding for `ESR_EL1.ISS[5:0]` and `PAR_EL1.FST`.
+    #[inline]
+    pub const fn fsc(self) -> u32 {
+        let base = match self.kind {
+            WalkFaultKind::AddressSize => 0x00,
+            WalkFaultKind::Translation => 0x04,
+            WalkFaultKind::AccessFlag => 0x08,
+            WalkFaultKind::Permission => 0x0C,
+        };
+        base | (self.level as u32 & 0x3)
+    }
+}
+
+/// Effective stage-1 permissions after combining leaf `AP`/`UXN`/`PXN`, table bits, implicit PXN, and `WXN`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Permissions {
+    pub el1_r: bool,
+    pub el1_w: bool,
+    pub el1_x: bool,
+    pub el0_r: bool,
+    pub el0_w: bool,
+    pub el0_x: bool,
+    /// True if EL0 can read (or write) the page — used for `PSTATE.PAN` checks and user-view filtering.
+    pub el0_accessible: bool,
+    pub attr_idx: u8,
+    pub mair_attr: u8,
+}
+
+impl Permissions {
+    pub const fn allows(&self, ctx: AccessCtx) -> bool {
+        let effective_el = if ctx.unpriv { 0 } else { ctx.el };
+        match (effective_el, ctx.kind) {
+            (0, AccessKind::Read) => self.el0_r,
+            (0, AccessKind::Write) => self.el0_w,
+            (0, AccessKind::Fetch) => self.el0_x,
+            (_, AccessKind::Read) => self.el1_r,
+            (_, AccessKind::Write) => self.el1_w,
+            (_, AccessKind::Fetch) => self.el1_x,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkResult {
+    pub pa: u64,
+    /// `4096`, `2 MiB`, or `1 GiB`.
+    pub page_size: u64,
+    pub perms: Permissions,
+    pub level: u8,
+    pub is_ttbr1: bool,
+}
+
+/// Descriptor output-address mask (48-bit PA, bits 47:12).
+const DESC_PA_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+
+/// Performs an arm64 stage-1 page-table walk for `va` under `cfg` and `ctx`.
+pub fn walk<R: PhysReader + ?Sized>(
+    cfg: &MmuConfig,
+    va: u64,
+    ctx: AccessCtx,
+    reader: &R,
+) -> Result<WalkResult, WalkFault> {
+    if !cfg.mmu_enabled() {
+        return Ok(WalkResult {
+            pa: va & 0x0000_FFFF_FFFF_FFFF,
+            page_size: 4096,
+            perms: Permissions {
+                el1_r: true,
+                el1_w: true,
+                el1_x: true,
+                el0_r: true,
+                el0_w: true,
+                el0_x: true,
+                el0_accessible: true,
+                attr_idx: 0,
+                mair_attr: 0,
+            },
+            level: 0,
+            is_ttbr1: false,
+        });
+    }
+
+    // Select TTBR0 vs TTBR1 using bit 55 (when TBI is enabled, or per ARMv8 D5.2.3).
+    let is_ttbr1 = (va >> 55) & 1 != 0;
+    let (txsz, epd, tbi, tg_ok, hpd, ttbr) = if is_ttbr1 {
+        (
+            cfg.t1sz(),
+            (cfg.tcr & TCR_EPD1) != 0,
+            cfg.tbi1(),
+            cfg.tg1() == 0b10,
+            (cfg.tcr & TCR_HPD1) != 0,
+            cfg.ttbr1,
+        )
+    } else {
+        (
+            cfg.t0sz(),
+            (cfg.tcr & TCR_EPD0) != 0,
+            cfg.tbi0(),
+            cfg.tg0() == 0b00,
+            (cfg.tcr & TCR_HPD0) != 0,
+            cfg.ttbr0,
+        )
+    };
+
+    // Valid TxSZ range for 4 KiB granule (ARMv8-A without FEAT_LVA): 16..=39.
+    if !(16..=39).contains(&txsz) || !tg_ok {
+        return Err(WalkFault {
+            kind: WalkFaultKind::Translation,
+            level: 0,
+        });
+    }
+
+    // Validate top bits of the VA against TxSZ and TBI.
+    let va_bits = 64 - txsz;
+    let top_shift = if tbi { 56 } else { 64 };
+    let sign_check_mask = if top_shift == 64 {
+        u64::MAX << va_bits
+    } else {
+        ((1u64 << top_shift) - 1) & (u64::MAX << va_bits)
+    };
+    let expected = if is_ttbr1 { sign_check_mask } else { 0 };
+    if (va & sign_check_mask) != expected {
+        return Err(WalkFault {
+            kind: WalkFaultKind::Translation,
+            level: 0,
+        });
+    }
+
+    if epd {
+        return Err(WalkFault {
+            kind: WalkFaultKind::Translation,
+            level: 0,
+        });
+    }
+
+    // Starting lookup level for 4 KiB granule.
+    let start_level: u8 = if txsz <= 24 {
+        0
+    } else if txsz <= 33 {
+        1
+    } else {
+        2
+    };
+
+    let mut table_pa = ttbr & DESC_PA_MASK;
+    // Note: top-level index mask shrinks when TxSZ > (64 - (39 + 9*(3-start_level)))?
+    // Specifically: index bits are va[(39 - 9*level)..=(47 - 9*level)], masked to VA range.
+    let mut ap_table = 0u64;
+    let mut pxn_table = false;
+    let mut uxn_table = false;
+
+    let mut level = start_level;
+    loop {
+        let shift = 12 + 9 * (3 - level) as u32;
+        let idx_bits = if level == start_level {
+            (va_bits - shift).min(9)
+        } else {
+            9
+        };
+        let idx = (va >> shift) & ((1u64 << idx_bits) - 1);
+        let desc_pa = table_pa + idx * 8;
+        let desc = reader.read_u64(desc_pa).ok_or(WalkFault {
+            kind: WalkFaultKind::AddressSize,
+            level,
+        })?;
+
+        // Invalid descriptor (bit 0 == 0).
+        if (desc & 1) == 0 {
+            return Err(WalkFault {
+                kind: WalkFaultKind::Translation,
+                level,
+            });
+        }
+
+        let is_table_bit = (desc & 2) != 0;
+        if level < 3 && is_table_bit {
+            // Next-level table descriptor.
+            if !hpd {
+                ap_table |= (desc >> 61) & 0x3;
+                uxn_table |= (desc & (1 << 60)) != 0;
+                pxn_table |= (desc & (1 << 59)) != 0;
+            }
+            table_pa = desc & DESC_PA_MASK;
+            level += 1;
+            continue;
+        }
+
+        // At level 3, bit 1 must be 1 for a valid page descriptor (bit 1 == 0 is reserved/invalid).
+        if level == 3 && !is_table_bit {
+            return Err(WalkFault {
+                kind: WalkFaultKind::Translation,
+                level,
+            });
+        }
+        // Level 0 block descriptors are invalid for 4 KiB granule.
+        if level == 0 {
+            return Err(WalkFault {
+                kind: WalkFaultKind::Translation,
+                level,
+            });
+        }
+
+        // Access Flag (AF, bit 10).
+        if (desc & (1 << 10)) == 0 {
+            return Err(WalkFault {
+                kind: WalkFaultKind::AccessFlag,
+                level,
+            });
+        }
+
+        // Compute output PA and page size.
+        let page_size = 1u64 << shift;
+        let page_mask = page_size - 1;
+        let out_base = desc & DESC_PA_MASK & !page_mask;
+        let pa = out_base | (va & page_mask);
+
+        // Combine leaf AP[2:1] with hierarchical APTable[1:0].
+        let mut ap_priv = (desc >> 7) & 1; // AP[2]: 0 = RW, 1 = RO
+        let mut ap_user = (desc >> 6) & 1; // AP[1]: 0 = EL1 only, 1 = EL1+EL0
+        if (ap_table & 0b01) != 0 {
+            // No EL0 access.
+            ap_user = 0;
+        }
+        if (ap_table & 0b10) != 0 {
+            // Read-only at all ELs.
+            ap_priv = 1;
+        }
+
+        let el1_r = true;
+        let el1_w = ap_priv == 0;
+        let el0_r = ap_user != 0;
+        let el0_w = ap_user != 0 && ap_priv == 0;
+        let el0_accessible = el0_r || el0_w;
+
+        let leaf_pxn = (desc & (1 << 53)) != 0;
+        let leaf_uxn = (desc & (1 << 54)) != 0;
+        let wxn = cfg.wxn();
+
+        // Implicit PXN: EL0-writable pages are never executable at EL1.
+        let mut el1_x = !leaf_pxn && !pxn_table && !el0_w;
+        let mut el0_x = !leaf_uxn && !uxn_table;
+
+        // SCTLR_EL1.WXN: any writable page is execute-never.
+        if wxn {
+            if el1_w {
+                el1_x = false;
+            }
+            if el0_w {
+                el0_x = false;
+            }
+        }
+
+        let attr_idx = ((desc >> 2) & 0x7) as u8;
+        let mair_attr = ((cfg.mair >> (attr_idx as u32 * 8)) & 0xFF) as u8;
+
+        let perms = Permissions {
+            el1_r,
+            el1_w,
+            el1_x,
+            el0_r,
+            el0_w,
+            el0_x,
+            el0_accessible,
+            attr_idx,
+            mair_attr,
+        };
+
+        // Check permission for the requested access.
+        if !perms.allows(ctx) {
+            return Err(WalkFault {
+                kind: WalkFaultKind::Permission,
+                level,
+            });
+        }
+
+        // PSTATE.PAN: EL1 plain data access to an EL0-accessible page faults.
+        // Instruction fetches and unprivileged (`LDTR`/`STTR`) accesses are exempt.
+        if ctx.el == 1 && !ctx.unpriv && ctx.pan && ctx.kind != AccessKind::Fetch && perms.el0_accessible {
+            return Err(WalkFault {
+                kind: WalkFaultKind::Permission,
+                level,
+            });
+        }
+
+        return Ok(WalkResult {
+            pa,
+            page_size,
+            perms,
+            level,
+            is_ttbr1,
+        });
+    }
+}
+
+/// Formats a stage-1 walk result into `PAR_EL1`.
+pub const fn par_el1(res: Result<WalkResult, WalkFault>) -> u64 {
+    match res {
+        Ok(w) => {
+            // F=0, ATTR in bits 63:56, PA[47:12] in bits 47:12, SH=0b11 (Inner Shareable).
+            ((w.perms.mair_attr as u64) << 56) | (w.pa & DESC_PA_MASK) | (0b11 << 7)
+        }
+        Err(f) => {
+            // F=1, FST in bits 6:1.
+            1 | ((f.fsc() as u64) << 1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Simple in-memory physical reader backed by a flat byte buffer starting at `base`.
+    struct Mem {
+        base: u64,
+        data: Vec<u8>,
+    }
+
+    impl Mem {
+        fn new(base: u64, size: usize) -> Mem {
+            Mem {
+                base,
+                data: vec![0; size],
+            }
+        }
+
+        fn write_u64(&mut self, pa: u64, val: u64) {
+            let off = (pa - self.base) as usize;
+            self.data[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    impl PhysReader for Mem {
+        fn read_u64(&self, pa: u64) -> Option<u64> {
+            let off = pa.checked_sub(self.base)? as usize;
+            let bytes = self.data.get(off..off + 8)?;
+            Some(u64::from_le_bytes(bytes.try_into().unwrap()))
+        }
+    }
+
+    const AF: u64 = 1 << 10;
+    const PXN: u64 = 1 << 53;
+    const UXN: u64 = 1 << 54;
+    const PXN_TBL: u64 = 1 << 59;
+    const UXN_TBL: u64 = 1 << 60;
+    const AP_TBL_NO_EL0: u64 = 1 << 61;
+    const AP_TBL_RO: u64 = 1 << 62;
+
+    fn base_cfg(t0_pa: u64, t1_pa: u64) -> MmuConfig {
+        // 48-bit VA: T0SZ=16, T1SZ=16, TG0=0 (4K), TG1=2 (4K).
+        MmuConfig {
+            sctlr: SCTLR_M,
+            tcr: 16 | (16 << 16) | (2 << 30),
+            ttbr0: t0_pa,
+            ttbr1: t1_pa,
+            mair: 0xFF, // attr0 = normal WB
+        }
+    }
+
+    fn setup_4k_page(mem: &mut Mem, l0_pa: u64, va: u64, out_pa: u64, tbl_flags: u64, leaf_flags: u64) {
+        let l1 = l0_pa + 0x1000;
+        let l2 = l0_pa + 0x2000;
+        let l3 = l0_pa + 0x3000;
+        mem.write_u64(l0_pa + ((va >> 39) & 0x1FF) * 8, l1 | 0b11);
+        mem.write_u64(l1 + ((va >> 30) & 0x1FF) * 8, l2 | 0b11);
+        mem.write_u64(l2 + ((va >> 21) & 0x1FF) * 8, l3 | tbl_flags | 0b11);
+        mem.write_u64(l3 + ((va >> 12) & 0x1FF) * 8, out_pa | leaf_flags | 0b11);
+    }
+
+    #[test]
+    fn exhaustive_permissions_ap_xn_wxn_pan_unpriv() {
+        let va = 0x0000_0000_4000_1234;
+        let target_pa = 0x0000_0000_5000_0000;
+
+        for ap in 0u64..4 {
+            for ap_tbl in 0u64..4 {
+                for pxn in [false, true] {
+                    for uxn in [false, true] {
+                        for pxn_tbl in [false, true] {
+                            for uxn_tbl in [false, true] {
+                                for wxn in [false, true] {
+                                    for hpd in [false, true] {
+                                        let mut mem = Mem::new(0x1000_0000, 0x8000);
+                                        let tbl_flags = (if ap_tbl & 1 != 0 { AP_TBL_NO_EL0 } else { 0 })
+                                            | (if ap_tbl & 2 != 0 { AP_TBL_RO } else { 0 })
+                                            | (if pxn_tbl { PXN_TBL } else { 0 })
+                                            | (if uxn_tbl { UXN_TBL } else { 0 });
+                                        let leaf_flags =
+                                            AF | (ap << 6) | (if pxn { PXN } else { 0 }) | (if uxn { UXN } else { 0 });
+                                        setup_4k_page(&mut mem, 0x1000_0000, va, target_pa, tbl_flags, leaf_flags);
+
+                                        let mut cfg = base_cfg(0x1000_0000, 0x1000_4000);
+                                        if wxn {
+                                            cfg.sctlr |= SCTLR_WXN;
+                                        }
+                                        if hpd {
+                                            cfg.tcr |= TCR_HPD0;
+                                        }
+
+                                        let eff_no_el0 = !hpd && (ap_tbl & 1 != 0);
+                                        let eff_ro = !hpd && (ap_tbl & 2 != 0);
+                                        let eff_pxn = pxn || (!hpd && pxn_tbl);
+                                        let eff_uxn = uxn || (!hpd && uxn_tbl);
+
+                                        let el0_acc = (ap & 1 != 0) && !eff_no_el0;
+                                        let writable = (ap & 2 == 0) && !eff_ro;
+                                        let el1_w = writable;
+                                        let el0_w = el0_acc && writable;
+                                        // Implicit PXN: EL0-writable is never EL1-executable.
+                                        let el1_x = !eff_pxn && !el0_w && !(wxn && el1_w);
+                                        let el0_x = !eff_uxn && !(wxn && el0_w);
+
+                                        for el in [0u8, 1u8] {
+                                            for unpriv in [false, true] {
+                                                for pan in [false, true] {
+                                                    for kind in [AccessKind::Read, AccessKind::Write, AccessKind::Fetch]
+                                                    {
+                                                        let ctx = AccessCtx { el, unpriv, pan, kind };
+                                                        let res = walk(&cfg, va, ctx, &mem);
+                                                        let eff_el = if unpriv { 0 } else { el };
+                                                        let mut ok = match (eff_el, kind) {
+                                                            (0, AccessKind::Read) => el0_acc,
+                                                            (0, AccessKind::Write) => el0_w,
+                                                            (0, AccessKind::Fetch) => el0_x,
+                                                            (_, AccessKind::Read) => true,
+                                                            (_, AccessKind::Write) => el1_w,
+                                                            (_, AccessKind::Fetch) => el1_x,
+                                                        };
+                                                        if el == 1
+                                                            && !unpriv
+                                                            && pan
+                                                            && kind != AccessKind::Fetch
+                                                            && el0_acc
+                                                        {
+                                                            ok = false;
+                                                        }
+                                                        if ok {
+                                                            let w = res.expect("expected walk ok");
+                                                            assert_eq!(w.pa, target_pa + (va & 0xFFF));
+                                                            assert_eq!(w.page_size, 4096);
+                                                        } else {
+                                                            let f = res.expect_err("expected perm fault");
+                                                            assert_eq!(f.kind, WalkFaultKind::Permission);
+                                                            assert_eq!(f.fsc(), 0x0F);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_sizes_af_fault_ttbr1_and_par() {
+        let mut mem = Mem::new(0x1000_0000, 0x1_0000);
+        let l0 = 0x1000_0000;
+        let l1 = 0x1000_1000;
+        let l2 = 0x1000_2000;
+        let l3 = 0x1000_3000;
+        let cfg = base_cfg(l0, l0);
+
+        // L1 1 GiB block at 0x4000_0000 -> PA 0x4000_0000.
+        mem.write_u64(l0, l1 | 0b11);
+        mem.write_u64(l1 + 8, 0x4000_0000 | AF | 0b01);
+        let r = walk(
+            &cfg,
+            0x4012_3456,
+            AccessCtx {
+                el: 1,
+                unpriv: false,
+                pan: false,
+                kind: AccessKind::Read,
+            },
+            &mem,
+        )
+        .unwrap();
+        assert_eq!(r.pa, 0x4012_3456);
+        assert_eq!(r.page_size, 1 << 30);
+        assert_eq!(r.level, 1);
+        assert_eq!(par_el1(Ok(r)), (0xFFu64 << 56) | 0x4012_3000 | (0b11 << 7));
+
+        // L2 2 MiB block at 0x0020_0000 -> PA 0x8020_0000.
+        mem.write_u64(l1, l2 | 0b11);
+        mem.write_u64(l2 + 8, 0x8020_0000 | AF | 0b01);
+        let r2 = walk(
+            &cfg,
+            0x0020_0040,
+            AccessCtx {
+                el: 1,
+                unpriv: false,
+                pan: false,
+                kind: AccessKind::Read,
+            },
+            &mem,
+        )
+        .unwrap();
+        assert_eq!(r2.pa, 0x8020_0040);
+        assert_eq!(r2.page_size, 2 << 20);
+        assert_eq!(r2.level, 2);
+
+        // AF=0 -> AccessFlag fault at L3 (FSC = 0x0B).
+        mem.write_u64(l2 + 16, l3 | 0b11);
+        mem.write_u64(l3, 0x9000_0000 | 0b11); // AF missing!
+        let f = walk(
+            &cfg,
+            0x0040_0000,
+            AccessCtx {
+                el: 1,
+                unpriv: false,
+                pan: false,
+                kind: AccessKind::Read,
+            },
+            &mem,
+        )
+        .unwrap_err();
+        assert_eq!(f.kind, WalkFaultKind::AccessFlag);
+        assert_eq!(f.fsc(), 0x0B);
+        assert_eq!(par_el1(Err(f)), 1 | (0x0B << 1));
+
+        // Unmapped L2 entry -> Translation fault at L2 (FSC = 0x06).
+        let ft = walk(
+            &cfg,
+            0x0060_0000,
+            AccessCtx {
+                el: 1,
+                unpriv: false,
+                pan: false,
+                kind: AccessKind::Read,
+            },
+            &mem,
+        )
+        .unwrap_err();
+        assert_eq!(ft.kind, WalkFaultKind::Translation);
+        assert_eq!(ft.fsc(), 0x06);
+
+        // TTBR1 walk with TBI1 enabled.
+        let mut cfg_tbi = cfg;
+        cfg_tbi.tcr |= TCR_TBI1;
+        let va_ttbr1 = 0xFFFF_0000_4000_0008;
+        mem.write_u64(l0, l1 | 0b11); // index 0 in TTBR1
+        let r3 = walk(
+            &cfg_tbi,
+            va_ttbr1,
+            AccessCtx {
+                el: 1,
+                unpriv: false,
+                pan: false,
+                kind: AccessKind::Read,
+            },
+            &mem,
+        )
+        .unwrap();
+        assert!(r3.is_ttbr1);
+        assert_eq!(r3.pa, 0x4000_0008);
+    }
+
+    #[test]
+    fn t0sz_25_starts_at_level_1() {
+        let mut mem = Mem::new(0x2000_0000, 0x4000);
+        let l1 = 0x2000_0000;
+        let cfg = MmuConfig {
+            sctlr: SCTLR_M,
+            tcr: 25 | (16 << 16) | (2 << 30), // 39-bit TTBR0 VA
+            ttbr0: l1,
+            ttbr1: l1,
+            mair: 0,
+        };
+        mem.write_u64(l1 + 8, 0x4000_0000 | AF | 0b01);
+        let r = walk(
+            &cfg,
+            0x4000_0010,
+            AccessCtx {
+                el: 1,
+                unpriv: false,
+                pan: false,
+                kind: AccessKind::Read,
+            },
+            &mem,
+        )
+        .unwrap();
+        assert_eq!(r.pa, 0x4000_0010);
+        assert_eq!(r.level, 1);
+
+        // Out-of-range VA (>39 bits) fails translation at level 0.
+        assert!(
+            walk(
+                &cfg,
+                1u64 << 39,
+                AccessCtx {
+                    el: 1,
+                    unpriv: false,
+                    pan: false,
+                    kind: AccessKind::Read,
+                },
+                &mem
+            )
+            .is_err()
+        );
+    }
+}

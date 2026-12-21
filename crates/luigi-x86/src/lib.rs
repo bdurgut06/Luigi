@@ -6,7 +6,7 @@ pub mod abi;
 pub mod asm;
 mod codegen;
 
-pub use codegen::{ALLOCATABLE, CodegenError, Compiled, Config, compile};
+pub use codegen::{ALLOCATABLE, CodegenError, Compiled, Config, FaultSite, MemMode, SOFT_TLB_INT, compile};
 
 #[cfg(test)]
 mod asm_tests;

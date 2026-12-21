@@ -12,6 +12,8 @@ pub struct Region {
     /// Guest address of the first instruction.
     pub entry_pc: u64,
     insts: Vec<InstData>,
+    /// Guest PC corresponding to each instruction in `insts`.
+    inst_pcs: Vec<u64>,
     blocks: Vec<Vec<Value>>,
 }
 
@@ -20,6 +22,7 @@ impl Region {
         Region {
             entry_pc,
             insts: Vec::new(),
+            inst_pcs: Vec::new(),
             blocks: vec![Vec::new()],
         }
     }
@@ -68,10 +71,21 @@ impl Region {
             .unwrap_or_else(|| panic!("{v:?} has no result"))
     }
 
+    /// Guest PC associated with instruction `v`.
+    pub fn inst_pc(&self, v: Value) -> u64 {
+        self.inst_pcs.get(v.index()).copied().unwrap_or(self.entry_pc)
+    }
+
     /// Appends an instruction to the arena without placing it in a block.
     pub fn push_inst(&mut self, inst: Inst, ty: Option<Type>) -> Value {
+        self.push_inst_at(inst, ty, self.entry_pc)
+    }
+
+    /// Appends an instruction to the arena with an explicit guest PC.
+    pub fn push_inst_at(&mut self, inst: Inst, ty: Option<Type>, pc: u64) -> Value {
         let v = Value(self.insts.len() as u32);
         self.insts.push(InstData { inst, ty });
+        self.inst_pcs.push(pc);
         v
     }
 
@@ -172,6 +186,7 @@ impl Region {
 pub struct Builder {
     region: Region,
     current: Block,
+    current_pc: u64,
 }
 
 impl Builder {
@@ -179,7 +194,13 @@ impl Builder {
         Builder {
             region: Region::new(entry_pc),
             current: Block::ENTRY,
+            current_pc: entry_pc,
         }
+    }
+
+    /// Sets the guest PC recorded for subsequent emitted instructions.
+    pub fn set_current_pc(&mut self, pc: u64) {
+        self.current_pc = pc;
     }
 
     pub fn finish(self) -> Region {
@@ -213,7 +234,7 @@ impl Builder {
 
     /// Appends `inst` with result type `ty` to the current block.
     pub fn push(&mut self, inst: Inst, ty: Option<Type>) -> Value {
-        let v = self.region.push_inst(inst, ty);
+        let v = self.region.push_inst_at(inst, ty, self.current_pc);
         self.region.blocks[self.current.index()].push(v);
         v
     }
@@ -392,11 +413,43 @@ impl Builder {
     }
 
     pub fn load(&mut self, ty: Type, addr: Value, ord: Ordering) -> Value {
-        self.push_value(Inst::Load { addr, ord }, ty)
+        self.push_value(
+            Inst::Load {
+                addr,
+                ord,
+                unpriv: false,
+            },
+            ty,
+        )
+    }
+
+    pub fn load_unpriv(&mut self, ty: Type, addr: Value) -> Value {
+        self.push_value(
+            Inst::Load {
+                addr,
+                ord: Ordering::Plain,
+                unpriv: true,
+            },
+            ty,
+        )
     }
 
     pub fn store(&mut self, addr: Value, value: Value, ord: Ordering) {
-        self.push_void(Inst::Store { addr, value, ord });
+        self.push_void(Inst::Store {
+            addr,
+            value,
+            ord,
+            unpriv: false,
+        });
+    }
+
+    pub fn store_unpriv(&mut self, addr: Value, value: Value) {
+        self.push_void(Inst::Store {
+            addr,
+            value,
+            ord: Ordering::Plain,
+            unpriv: true,
+        });
     }
 
     pub fn fence(&mut self, kind: FenceKind) {

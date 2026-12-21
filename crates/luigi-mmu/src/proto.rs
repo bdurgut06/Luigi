@@ -1,0 +1,426 @@
+//! Shared VM↔host exit protocol, context layout, fault metadata, trace ring, and system register IDs.
+
+use core::sync::atomic::AtomicU32;
+
+/// I/O port used by `luigi-stub` for synchronous hypercalls (`out dx, al`).
+///
+/// Works identically on Intel VT-x and AMD SVM without kernel interception or extra `KVM_GET_REGS` ioctls.
+pub const LUIGI_EXIT_PORT: u16 = 0x4C55;
+
+/// Hypercall command byte written to [`LUIGI_EXIT_PORT`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitCmd {
+    /// Request translation of `exit_arg[0]` (guest PC), `exit_arg[1]` (`el`).
+    Translate = 1,
+    /// MMIO access: `arg[0]` = pa, `arg[1]` = size, `arg[2]` = is_write, `arg[3]` = value;
+    /// response `res[0]` = read value.
+    Mmio = 2,
+    /// `HVC #imm`: `arg[0]` = imm, `arg[1]` = pc. Host may modify `VcpuContext` regs.
+    /// `res[0] == 0` resume, `1` stop VM cleanly.
+    Hvc = 3,
+    /// `SMC #imm`: same convention as `Hvc`.
+    Smc = 4,
+    /// `BRK #imm` (when `trap_brk_to_host != 0`).
+    Brk = 5,
+    /// `HLT #imm`.
+    Hlt = 6,
+    /// `WFI` / `WFE`: `arg[0]` = deadline in ns (`u64::MAX` if no timer armed).
+    Wfi = 7,
+    /// Forwarded system register access (e.g., GIC `ICC_*`):
+    /// `arg[0]` = sysreg encoding, `arg[1]` = is_write, `arg[2]` = value; `res[0]` = read value.
+    SysReg = 8,
+    /// Code invalidation (`IC IVAU` / `IC IALLU`): `arg[0]` = all (1) or single PA (0), `arg[1]` = PA.
+    Invalidate = 9,
+    /// Flush trace ring buffer to the host logger.
+    TraceFlush = 10,
+    /// Stub panic: `panic_buf[..panic_len]` contains the UTF-8 message.
+    Panic = 11,
+    /// Clean stop request.
+    Stop = 12,
+}
+
+impl ExitCmd {
+    pub const fn from_u8(v: u8) -> Option<ExitCmd> {
+        match v {
+            1 => Some(ExitCmd::Translate),
+            2 => Some(ExitCmd::Mmio),
+            3 => Some(ExitCmd::Hvc),
+            4 => Some(ExitCmd::Smc),
+            5 => Some(ExitCmd::Brk),
+            6 => Some(ExitCmd::Hlt),
+            7 => Some(ExitCmd::Wfi),
+            8 => Some(ExitCmd::SysReg),
+            9 => Some(ExitCmd::Invalidate),
+            10 => Some(ExitCmd::TraceFlush),
+            11 => Some(ExitCmd::Panic),
+            12 => Some(ExitCmd::Stop),
+            _ => None,
+        }
+    }
+}
+
+/// Host CPU feature flags passed to the stub in `VcpuPrivState::features`.
+pub const FEAT_PCID: u64 = 1 << 0;
+pub const FEAT_INVPCID: u64 = 1 << 1;
+pub const FEAT_FSGSBASE: u64 = 1 << 2;
+pub const FEAT_SMEP: u64 = 1 << 3;
+
+/// `PSTATE` bit definitions (ARMv8-A SPSR_EL1 layout).
+pub const PSTATE_M_MASK: u64 = 0xF;
+pub const PSTATE_EL0T: u64 = 0b0000;
+pub const PSTATE_EL1T: u64 = 0b0100;
+pub const PSTATE_EL1H: u64 = 0b0101;
+pub const PSTATE_F: u64 = 1 << 6;
+pub const PSTATE_I: u64 = 1 << 7;
+pub const PSTATE_A: u64 = 1 << 8;
+pub const PSTATE_D: u64 = 1 << 9;
+pub const PSTATE_DAIF_MASK: u64 = PSTATE_D | PSTATE_A | PSTATE_I | PSTATE_F;
+pub const PSTATE_PAN: u64 = 1 << 22;
+pub const PSTATE_V: u64 = 1 << 28;
+pub const PSTATE_C: u64 = 1 << 29;
+pub const PSTATE_Z: u64 = 1 << 30;
+pub const PSTATE_N: u64 = 1 << 31;
+pub const PSTATE_NZCV_MASK: u64 = 0xF000_0000;
+
+/// Result codes written by the host into `exit_res[0]` for `ExitCmd::Translate`.
+pub const TRANSLATE_OK: u64 = 0;
+pub const TRANSLATE_INSN_ABORT: u64 = 1;
+pub const TRANSLATE_ERROR: u64 = 2;
+
+/// Software TLB entry for `LDTR`/`STTR` at EL1 (256 entries = 4 KiB).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoftTlbEntry {
+    /// `(va & !0xFFF) | ((is_write as u64) << 1) | 1`. Zero means invalid.
+    pub tag: u64,
+    /// `PHYSMAP_VA_BASE + (pa & !0xFFF)`.
+    pub host_page: u64,
+}
+
+pub const SOFT_TLB_ENTRIES: usize = 256;
+
+/// Fault recovery metadata record emitted by the host JIT for every guest memory instruction.
+///
+/// The table at `FAULT_TABLE_VA` is kept sorted by `host_rip` for O(log n) lookup in `#PF`/`#GP`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaultEntry {
+    pub host_rip: u64,
+    pub next_rip: u64,
+    pub guest_pc: u64,
+    pub disp: i32,
+    pub imm_val: i32,
+    /// x86 register index `0..15`, or `NO_REG` (`0xFF`).
+    pub base_reg: u8,
+    /// x86 register index `0..15`, or `NO_REG` (`0xFF`).
+    pub index_reg: u8,
+    /// `1`, `2`, `4`, or `8`.
+    pub scale: u8,
+    /// Destination register (load) or source register (store), or `NO_REG` if immediate store.
+    pub val_reg: u8,
+    /// Access width in bytes: `1`, `2`, `4`, or `8`.
+    pub size: u8,
+    pub flags: u8,
+    pub _pad: [u8; 2],
+}
+
+pub const FAULT_NO_REG: u8 = 0xFF;
+pub const FAULT_WRITE: u8 = 1 << 0;
+pub const FAULT_SEXT: u8 = 1 << 1;
+pub const FAULT_VA_IN_RDX: u8 = 1 << 2;
+pub const FAULT_UNPRIV: u8 = 1 << 3;
+pub const FAULT_IMM: u8 = 1 << 4;
+
+pub const MAX_FAULT_ENTRIES: usize = crate::views::CTRL_FAULT_TABLE_SIZE / core::mem::size_of::<FaultEntry>();
+
+/// Trace event kinds recorded in [`TraceRing`].
+pub const TRACE_TRANSLATE: u32 = 1;
+pub const TRACE_EXCEPTION: u32 = 2;
+pub const TRACE_MMU_FAULT: u32 = 3;
+pub const TRACE_TLBI: u32 = 4;
+pub const TRACE_SYSREG: u32 = 5;
+pub const TRACE_EL_SWITCH: u32 = 6;
+pub const TRACE_IRQ: u32 = 7;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TraceEvent {
+    pub tsc: u64,
+    pub kind: u32,
+    pub extra: u32,
+    pub a: u64,
+    pub b: u64,
+}
+
+pub const TRACE_RING_CAP: usize = 256;
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct TraceRing {
+    pub head: u32,
+    pub tail: u32,
+    pub dropped: u32,
+    pub _pad: u32,
+    pub events: [TraceEvent; TRACE_RING_CAP],
+}
+
+impl TraceRing {
+    #[inline]
+    pub fn push(&mut self, event: TraceEvent) {
+        let next = (self.head as usize + 1) % TRACE_RING_CAP;
+        if next == self.tail as usize {
+            self.dropped = self.dropped.wrapping_add(1);
+            return;
+        }
+        self.events[self.head as usize] = event;
+        self.head = next as u32;
+    }
+
+    pub fn pop(&mut self) -> Option<TraceEvent> {
+        if self.tail == self.head {
+            return None;
+        }
+        let ev = self.events[self.tail as usize];
+        self.tail = ((self.tail as usize + 1) % TRACE_RING_CAP) as u32;
+        Some(ev)
+    }
+}
+
+/// Guest physical RAM region registered by the host VMM.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RamRegion {
+    pub guest_pa: u64,
+    pub size: u64,
+    pub x86_gpa: u64,
+}
+
+pub const MAX_RAM_REGIONS: usize = 16;
+pub const PANIC_BUF_SIZE: usize = 2048;
+
+/// Supervisor-only (`U=0`) per-vCPU private state living at [`crate::views::PRIV_VA`].
+///
+/// Ring-3 EL0 translated code cannot read or write this struct.
+#[repr(C)]
+pub struct VcpuPrivState {
+    // ---- Boot / VMM configuration ----
+    pub ctx_va: u64,
+    pub el0_stack_top: u64,
+    pub el0_epilogue_va: u64,
+    pub el1_lookup_va: u64,
+    pub el0_lookup_va: u64,
+    pub soft_tlb_va: u64,
+    pub fault_table_va: u64,
+    pub fault_count: AtomicU32,
+    pub num_ram_regions: u32,
+    pub pt_pool_va: u64,
+    pub pt_pool_pa: u64,
+    pub pt_pool_pages: u32,
+    pub pt_pool_used: u32,
+    pub flat_pml4_pa: u64,
+    pub window_pdpt_pa: u64,
+    pub features: u64,
+    pub tsc_freq_hz: u64,
+    pub tsc_boot: u64,
+    pub ram_regions: [RamRegion; MAX_RAM_REGIONS],
+    /// Non-zero to forward `BRK` to the host (used by M3 vector tests).
+    pub trap_brk_to_host: u8,
+    /// Non-zero to forward `HVC` to the host (always 1 in harness / PSCI).
+    pub trap_hvc_to_host: u8,
+    pub _cfg_pad: [u8; 6],
+
+    // ---- Saved ring-0 RSP while running ring-3 EL0 code ----
+    pub el0_saved_rsp: u64,
+    /// Saved ring-0 unwind state for arm64 abort / fault exit from translated code.
+    pub abort_rsp: u64,
+    pub abort_rip: u64,
+    pub active_el: u8,
+    pub active_mmu: u8,
+    pub _act_pad: [u8; 6],
+
+    // ---- Interrupt lines (set by host, read by stub) ----
+    /// Bit 0 = IRQ, bit 1 = FIQ, bit 2 = SError.
+    pub irq_pending: AtomicU32,
+    /// Set by host to break out of WFI or interrupt guest execution.
+    pub host_stop: AtomicU32,
+
+    // ---- Architectural arm64 system registers ----
+    pub pstate: u64,
+    pub sp_el0: u64,
+    pub sp_el1: u64,
+    pub elr_el1: u64,
+    pub spsr_el1: u64,
+    pub esr_el1: u64,
+    pub far_el1: u64,
+    pub vbar_el1: u64,
+    pub sctlr_el1: u64,
+    pub tcr_el1: u64,
+    pub ttbr0_el1: u64,
+    pub ttbr1_el1: u64,
+    pub mair_el1: u64,
+    pub cpacr_el1: u64,
+    pub contextidr_el1: u64,
+    pub tpidr_el0: u64,
+    pub tpidrro_el0: u64,
+    pub tpidr_el1: u64,
+    pub par_el1: u64,
+    pub mpidr_el1: u64,
+    pub midr_el1: u64,
+    pub afsr0_el1: u64,
+    pub afsr1_el1: u64,
+    pub amair_el1: u64,
+    pub csselr_el1: u64,
+    pub cntfrq_el0: u64,
+    pub cntkctl_el1: u64,
+    pub cntvoff_el2: u64,
+    pub cntv_ctl_el0: u64,
+    pub cntv_cval_el0: u64,
+    pub cntp_ctl_el0: u64,
+    pub cntp_cval_el0: u64,
+
+    // ---- Hypercall mailbox ----
+    pub exit_arg: [u64; 8],
+    pub exit_res: [u64; 8],
+
+    // ---- Trace & panic buffers ----
+    pub trace: TraceRing,
+    pub panic_len: u32,
+    pub _panic_pad: u32,
+    pub panic_buf: [u8; PANIC_BUF_SIZE],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<VcpuPrivState>() <= crate::views::CTRL_PRIV_SIZE);
+    assert!(core::mem::size_of::<FaultEntry>() == 40);
+    assert!(core::mem::size_of::<SoftTlbEntry>() == 16);
+};
+
+impl VcpuPrivState {
+    /// Returns true if `[pa, pa + size)` lies completely inside a registered guest RAM region.
+    #[inline]
+    pub fn is_ram(&self, pa: u64, size: u64) -> bool {
+        let Some(end) = pa.checked_add(size) else {
+            return false;
+        };
+        let n = (self.num_ram_regions as usize).min(MAX_RAM_REGIONS);
+        for r in &self.ram_regions[..n] {
+            if let Some(rend) = r.guest_pa.checked_add(r.size)
+                && pa >= r.guest_pa
+                && end <= rend
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the x86 GPA for a guest physical RAM address if it is inside a registered RAM region.
+    #[inline]
+    pub fn ram_gpa(&self, pa: u64) -> Option<u64> {
+        let n = (self.num_ram_regions as usize).min(MAX_RAM_REGIONS);
+        for r in &self.ram_regions[..n] {
+            if pa >= r.guest_pa && pa < r.guest_pa.saturating_add(r.size) {
+                return Some(r.x86_gpa + (pa - r.guest_pa));
+            }
+        }
+        None
+    }
+}
+
+/// System register encodings (`op0:op1:CRn:CRm:op2`, 16 bits, matching `luigi_a64::SysReg`).
+pub mod sysreg {
+    pub const fn enc(op0: u16, op1: u16, crn: u16, crm: u16, op2: u16) -> u16 {
+        op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2
+    }
+
+    // ID & cache/feature registers (RO).
+    pub const MIDR_EL1: u16 = enc(3, 0, 0, 0, 0);
+    pub const MPIDR_EL1: u16 = enc(3, 0, 0, 0, 5);
+    pub const REVIDR_EL1: u16 = enc(3, 0, 0, 0, 6);
+    pub const ID_AA64PFR0_EL1: u16 = enc(3, 0, 0, 4, 0);
+    pub const ID_AA64PFR1_EL1: u16 = enc(3, 0, 0, 4, 1);
+    pub const ID_AA64DFR0_EL1: u16 = enc(3, 0, 0, 5, 0);
+    pub const ID_AA64DFR1_EL1: u16 = enc(3, 0, 0, 5, 1);
+    pub const ID_AA64ISAR0_EL1: u16 = enc(3, 0, 0, 6, 0);
+    pub const ID_AA64ISAR1_EL1: u16 = enc(3, 0, 0, 6, 1);
+    pub const ID_AA64MMFR0_EL1: u16 = enc(3, 0, 0, 7, 0);
+    pub const ID_AA64MMFR1_EL1: u16 = enc(3, 0, 0, 7, 1);
+    pub const ID_AA64MMFR2_EL1: u16 = enc(3, 0, 0, 7, 2);
+    pub const CTR_EL0: u16 = enc(3, 3, 0, 0, 1);
+    pub const DCZID_EL0: u16 = enc(3, 3, 0, 0, 7);
+    pub const CLIDR_EL1: u16 = enc(3, 1, 0, 0, 1);
+    pub const CCSIDR_EL1: u16 = enc(3, 1, 0, 0, 0);
+    pub const CSSELR_EL1: u16 = enc(3, 2, 0, 0, 0);
+
+    // Core control & MMU registers.
+    pub const SCTLR_EL1: u16 = enc(3, 0, 1, 0, 0);
+    pub const ACTLR_EL1: u16 = enc(3, 0, 1, 0, 1);
+    pub const CPACR_EL1: u16 = enc(3, 0, 1, 0, 2);
+    pub const TTBR0_EL1: u16 = enc(3, 0, 2, 0, 0);
+    pub const TTBR1_EL1: u16 = enc(3, 0, 2, 0, 1);
+    pub const TCR_EL1: u16 = enc(3, 0, 2, 0, 2);
+    pub const MAIR_EL1: u16 = enc(3, 0, 10, 2, 0);
+    pub const AMAIR_EL1: u16 = enc(3, 0, 10, 3, 0);
+    pub const AFSR0_EL1: u16 = enc(3, 0, 5, 1, 0);
+    pub const AFSR1_EL1: u16 = enc(3, 0, 5, 1, 1);
+    pub const ESR_EL1: u16 = enc(3, 0, 5, 2, 0);
+    pub const FAR_EL1: u16 = enc(3, 0, 6, 0, 0);
+    pub const PAR_EL1: u16 = enc(3, 0, 7, 4, 0);
+    pub const VBAR_EL1: u16 = enc(3, 0, 12, 0, 0);
+    pub const CONTEXTIDR_EL1: u16 = enc(3, 0, 13, 0, 1);
+    pub const TPIDR_EL0: u16 = enc(3, 3, 13, 0, 2);
+    pub const TPIDRRO_EL0: u16 = enc(3, 3, 13, 0, 3);
+    pub const TPIDR_EL1: u16 = enc(3, 0, 13, 0, 4);
+
+    // PSTATE / exception registers.
+    pub const SP_EL0: u16 = enc(3, 0, 4, 1, 0);
+    pub const SPSEL: u16 = enc(3, 0, 4, 2, 0);
+    pub const CURRENT_EL: u16 = enc(3, 0, 4, 2, 2);
+    pub const PAN: u16 = enc(3, 0, 4, 2, 3);
+    pub const SPSR_EL1: u16 = enc(3, 0, 4, 0, 0);
+    pub const ELR_EL1: u16 = enc(3, 0, 4, 0, 1);
+    pub const NZCV: u16 = enc(3, 3, 4, 2, 0);
+    pub const DAIF: u16 = enc(3, 3, 4, 2, 1);
+
+    // Generic Timer registers.
+    pub const CNTFRQ_EL0: u16 = enc(3, 3, 14, 0, 0);
+    pub const CNTPCT_EL0: u16 = enc(3, 3, 14, 0, 1);
+    pub const CNTVCT_EL0: u16 = enc(3, 3, 14, 0, 2);
+    pub const CNTKCTL_EL1: u16 = enc(3, 0, 14, 1, 0);
+    pub const CNTP_TVAL_EL0: u16 = enc(3, 3, 14, 2, 0);
+    pub const CNTP_CTL_EL0: u16 = enc(3, 3, 14, 2, 1);
+    pub const CNTP_CVAL_EL0: u16 = enc(3, 3, 14, 2, 2);
+    pub const CNTV_TVAL_EL0: u16 = enc(3, 3, 14, 3, 0);
+    pub const CNTV_CTL_EL0: u16 = enc(3, 3, 14, 3, 1);
+    pub const CNTV_CVAL_EL0: u16 = enc(3, 3, 14, 3, 2);
+
+    // Debug/MDSCR stub (read 0 / ignore write).
+    pub const MDSCR_EL1: u16 = enc(2, 0, 0, 2, 2);
+    pub const OSLAR_EL1: u16 = enc(2, 0, 1, 0, 4);
+    pub const OSLSR_EL1: u16 = enc(2, 0, 1, 1, 4);
+    pub const OSDLR_EL1: u16 = enc(2, 0, 1, 3, 4);
+
+    // GICv3 CPU interface (`ICC_*`): forwarded to host.
+    pub const fn is_icc(reg: u16) -> bool {
+        let op0 = (reg >> 14) & 3;
+        let op1 = (reg >> 11) & 7;
+        let crn = (reg >> 7) & 0xF;
+        let crm = (reg >> 3) & 0xF;
+        op0 == 3 && (op1 == 0 || op1 == 1) && (crn == 12 && (crm == 8 || crm == 11 || crm == 12))
+    }
+
+    /// Synthesised ID register values advertised by Luigi (M4 baseline).
+    /// `ID_AA64PFR0_EL1`: EL0=AArch64(1), EL1=AArch64(1), CSV3=1 (bits 63:60 = 1).
+    pub const VAL_ID_AA64PFR0: u64 = 0x0000_0000_0000_0011 | (1u64 << 60);
+    /// `ID_AA64MMFR0_EL1`: PARange=48bit(5), ASIDBits=8bit(0), TGran4=0 (supported).
+    pub const VAL_ID_AA64MMFR0: u64 = 0x0000_0000_0000_0005 | (0xFu64 << 20) | (0xFu64 << 24);
+    /// `ID_AA64MMFR1_EL1`: PAN=1 (bits 23:20 = 1), HAFDBS=0.
+    pub const VAL_ID_AA64MMFR1: u64 = 1u64 << 20;
+    /// `CTR_EL0`: DIC=0 (bit 29), IDC=0 (bit 28), DminLine=4, IminLine=4 (64B lines).
+    pub const VAL_CTR_EL0: u64 = 0x0000_0000_8444_8004;
+    /// `DCZID_EL0`: BS=4 (64B), DZP=0 (DC ZVA enabled).
+    pub const VAL_DCZID_EL0: u64 = 4;
+    /// `MIDR_EL1`: ARM Cortex-A53 style dummy implementer/part.
+    pub const VAL_MIDR_EL1: u64 = 0x410F_D034;
+}

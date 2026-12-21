@@ -33,7 +33,9 @@ pub mod ctx {
     pub const LOOKUP: i32 = 288;
     /// Address translated code jumps to when it exits.
     pub const EPILOGUE: i32 = 296;
-    pub const SIZE: usize = 304;
+    /// Base VA of the per-vCPU `LDTR`/`STTR` software TLB (supervisor-only, `U=0`).
+    pub const SOFT_TLB: i32 = 304;
+    pub const SIZE: usize = 312;
 
     pub const fn reg(index: usize) -> i32 {
         REGS + 8 * index as i32
@@ -51,6 +53,8 @@ pub mod exit {
     pub const EXCEPTION: u32 = 3;
     /// `ctx.pending` was set at a block entry: `ctx.pc` is that block.
     pub const PENDING: u32 = 4;
+    /// Reserved for soft-TLB exits.
+    pub const SOFT_TLB_MISS: u32 = 5;
 }
 
 /// Spill slots in the frame.

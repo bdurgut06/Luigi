@@ -20,22 +20,65 @@ use luigi_ir::{
 use crate::abi::{self, ctx, exit};
 use crate::asm::{Alu, Asm, Cc, Label, Mem, Reg, Rm, ShiftOp, ShiftX, Size, Unary};
 
+/// Software interrupt vector emitted by `LDTR`/`STTR` inline soft-TLB misses (ring-0 only, `DPL=0`).
+pub const SOFT_TLB_INT: u8 = 0x80;
+
+/// Guest memory addressing mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemMode {
+    /// Hosted mode (M2): guest addresses truncated to 32 bits inside a 4 GiB reservation.
+    Hosted32,
+    /// KVM with MMU disabled: 64-bit `gs:[ea]` with fault recovery metadata.
+    Flat64,
+    /// KVM EL1 with MMU enabled (TTBR1 view): reserves `r14` for `KERNEL_GS_BASE`, emits `lea rcx, [ea + r14]`,
+    /// inline soft-TLB for `LDTR`/`STTR`.
+    KernelView,
+    /// KVM EL0 with MMU enabled (TTBR0 view): reserves `r14` for `USER_TBI_MASK`, emits mask + `btc 47`.
+    UserView { tbi: bool },
+}
+
 /// Backend options.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Hosted mode: guest addresses are truncated to 32 bits (address-size prefix) inside a 4 GiB reservation.
-    pub mem32: bool,
-    /// Number of allocatable registers to use (at most 10). Tests lower it to exercise spilling.
+    pub mem_mode: MemMode,
+    /// Number of allocatable registers to use (at most 10; at most 9 in [`MemMode::UserView`]).
     pub max_regs: usize,
 }
 
 impl Default for Config {
     fn default() -> Config {
         Config {
-            mem32: true,
+            mem_mode: MemMode::Hosted32,
             max_regs: ALLOCATABLE.len(),
         }
     }
+}
+
+/// Recovery metadata for one guest memory access instruction in [`Compiled::code`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FaultSite {
+    /// Offset of the faulting instruction (or the pushed RIP right after `int 0x80` for soft-TLB misses).
+    pub rip_offset: usize,
+    /// Offset of the next instruction to resume at after slow-path / MMIO completion.
+    pub next_rip_offset: usize,
+    /// Guest arm64 PC of the load/store instruction.
+    pub guest_pc: u64,
+    pub disp: i32,
+    pub imm_val: i32,
+    /// x86 register index `0..15`, or `0xFF` for none.
+    pub base_reg: u8,
+    /// x86 register index `0..15`, or `0xFF` for none.
+    pub index_reg: u8,
+    pub scale: u8,
+    /// x86 register index `0..15` (load dest or store src), or `0xFF` for immediate store.
+    pub val_reg: u8,
+    /// Access width in bytes (`1`, `2`, `4`, `8`).
+    pub size: u8,
+    pub is_write: bool,
+    pub sign_extend: bool,
+    pub va_in_rdx: bool,
+    pub unpriv: bool,
+    pub is_imm: bool,
 }
 
 /// Generated code for one region.
@@ -45,6 +88,8 @@ pub struct Compiled {
     pub code: Vec<u8>,
     /// Direct exits: offset of each patchable `rel32` and the guest PC it leads to.
     pub chain_sites: Vec<(usize, u64)>,
+    /// Fault recovery sites for guest memory accesses (empty in [`MemMode::Hosted32`]).
+    pub fault_sites: Vec<FaultSite>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -338,7 +383,7 @@ impl Selection {
                     let from = sel.pos[flags.index()];
                     linear[from + 1..sel.pos[u.index()]]
                         .iter()
-                        .all(|&x| sel.flag_neutral(r, x, *flags, v))
+                        .all(|&x| sel.flag_neutral(r, x, *flags, v, cfg))
                 }
                 _ => true,
             };
@@ -407,13 +452,14 @@ impl Selection {
     }
 
     /// True if emitting `x` leaves EFLAGS from `producer` intact (`cond` is the fused condition being checked).
-    fn flag_neutral(&self, r: &Region, x: Value, producer: Value, cond: Value) -> bool {
+    fn flag_neutral(&self, r: &Region, x: Value, producer: Value, cond: Value, cfg: &Config) -> bool {
         if x == cond || self.kind[x.index()] == Kind::Folded {
             return true;
         }
         match r.inst(x) {
-            Inst::Const { .. } | Inst::GetReg { .. } | Inst::SetReg { .. } | Inst::Load { .. } | Inst::Store { .. } => {
-                true
+            Inst::Const { .. } | Inst::GetReg { .. } | Inst::SetReg { .. } => true,
+            Inst::Load { unpriv, .. } | Inst::Store { unpriv, .. } => {
+                !*unpriv && !matches!(cfg.mem_mode, MemMode::UserView { .. })
             }
             Inst::Fence { .. } => true,
             Inst::SetFlags { flags } | Inst::Cond { flags, .. } => *flags == producer,
@@ -429,7 +475,8 @@ impl Selection {
     }
 
     fn fold_addr(&mut self, r: &Region, mem: Value, addr: Value, cfg: &Config) -> Addr {
-        let fits = |c: u64| cfg.mem32 || (c as i64) == (c as i32 as i64);
+        let mem32 = cfg.mem_mode == MemMode::Hosted32;
+        let fits = |c: u64| mem32 || (c as i64) == (c as i32 as i64);
         if let Kind::Const(c) = self.kind[addr.index()]
             && fits(c)
         {
@@ -529,11 +576,12 @@ fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenE
     }
     intervals.sort();
 
-    let regs: Vec<Reg> = ALLOCATABLE
+    let avail: Vec<Reg> = ALLOCATABLE
         .iter()
         .copied()
-        .take(cfg.max_regs.clamp(1, ALLOCATABLE.len()))
+        .filter(|&r| !matches!(cfg.mem_mode, MemMode::KernelView | MemMode::UserView { .. }) || r != Reg::R14)
         .collect();
+    let regs: Vec<Reg> = avail.iter().copied().take(cfg.max_regs.clamp(1, avail.len())).collect();
     let mut loc = vec![Loc::None; n];
     let mut free: Vec<Reg> = regs.iter().rev().copied().collect();
     // Latest end of any interval placed in each spill slot. A spilled interval lives in its slot from its start,
@@ -609,12 +657,25 @@ struct Emitter<'a> {
     /// Cold code emitted after the main body: (label, what to emit).
     stubs: Vec<(Label, Stub)>,
     chain_sites: Vec<(usize, u64)>,
+    fault_sites: Vec<FaultSite>,
 }
 
 enum Stub {
-    Chain { pc: u64, site: Label },
+    Chain {
+        pc: u64,
+        site: Label,
+    },
     Indirect,
     Pending,
+    SoftTlbMiss {
+        guest_pc: u64,
+        done: Label,
+        val_reg: u8,
+        imm_val: i32,
+        size: u8,
+        is_write: bool,
+        is_imm: bool,
+    },
 }
 
 const fn size_of_bits(bits: u32) -> Size {
@@ -646,6 +707,7 @@ impl<'a> Emitter<'a> {
             labels,
             stubs: Vec::new(),
             chain_sites: Vec::new(),
+            fault_sites: Vec::new(),
         }
     }
 
@@ -753,6 +815,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn guest_mem(&mut self, addr: Addr) -> Mem {
+        let mem32 = self.cfg.mem_mode == MemMode::Hosted32;
         let base = addr.base.map(|b| self.reg(b, Reg::RCX));
         let index = addr.index.map(|(i, s)| (self.reg(i, Reg::RDX), s));
         let mut m = Mem {
@@ -761,14 +824,380 @@ impl<'a> Emitter<'a> {
             scale: index.map_or(1, |(_, s)| s),
             disp: addr.disp as i32,
             gs: true,
-            addr32: self.cfg.mem32,
+            addr32: mem32,
         };
-        if m.base.is_none() && m.index.is_none() && !self.cfg.mem32 && !fits_i32(addr.disp as u64) {
+        if m.base.is_none() && m.index.is_none() && !mem32 && !fits_i32(addr.disp as u64) {
             self.a.mov_imm(Reg::RCX, addr.disp as u64, true);
             m.base = Some(Reg::RCX);
             m.disp = 0;
         }
         m
+    }
+
+    /// Computes the full 64-bit arm64 effective address of `addr` into `RDX` without modifying `R11` or flags.
+    fn compute_ea_rdx(&mut self, addr: Addr) {
+        if addr.base.is_none() && addr.index.is_none() {
+            self.a.mov_imm(Reg::RDX, addr.disp as u64, true);
+            return;
+        }
+        if addr.index.is_none() && addr.disp == 0 {
+            let base = addr.base.unwrap();
+            self.move_into(Reg::RDX, base);
+            return;
+        }
+        let base = addr.base.map(|b| self.reg(b, Reg::RCX));
+        let index = addr.index.map(|(i, s)| (self.reg(i, Reg::RAX), s));
+        let m = Mem {
+            base,
+            index: index.map(|(r, _)| r),
+            scale: index.map_or(1, |(_, s)| s),
+            disp: addr.disp as i32,
+            gs: false,
+            addr32: false,
+        };
+        self.a.lea(Size::Q, Reg::RDX, m);
+    }
+
+    /// Transforms raw arm64 VA in `RDX` into user-view x86 offset in `RCX` (ADR-009).
+    ///
+    /// Uses `r14` (`USER_TBI_MASK`) and `rax` as scratch. When `!tbi`, non-zero bits 63:48 force bit 50 high so
+    /// the access is guaranteed non-canonical (`#GP`) and can never hit the window.
+    fn user_view_addr(&mut self, tbi: bool) {
+        self.a.mov_rr(Size::Q, Reg::RCX, Reg::RDX);
+        self.a.alu_rr(Alu::And, Size::Q, Reg::RCX, Reg::R14);
+        self.a.btc_ri(Size::Q, Reg::RCX, 47);
+        if !tbi {
+            let ok = self.a.new_label();
+            self.a.mov_rr(Size::Q, Reg::RAX, Reg::RDX);
+            self.a.shift_ri(ShiftOp::Shr, Size::Q, Reg::RAX, 48);
+            self.a.test_rr(Size::Q, Reg::RAX, Reg::RAX);
+            self.a.jcc(Cc::E, ok);
+            self.a.mov_imm(Reg::RAX, 1u64 << 50, false);
+            self.a.alu_rr(Alu::Or, Size::Q, Reg::RCX, Reg::RAX);
+            self.a.bind(ok);
+        }
+    }
+
+    fn emit_load_at(&mut self, size: Size, d: Reg, m: Mem) {
+        match size {
+            Size::B => self.a.movzx(Size::D, Size::B, d, Rm::Mem(m)),
+            Size::W => self.a.movzx(Size::D, Size::W, d, Rm::Mem(m)),
+            Size::D => self.a.load(Size::D, d, m),
+            Size::Q => self.a.load(Size::Q, d, m),
+        }
+    }
+
+    fn emit_store_at(&mut self, size: Size, m: Mem, val: Opnd) {
+        match val {
+            Opnd::Imm(i) => self.a.store_imm(size, m, i),
+            Opnd::Reg(r) => self.a.store(size, m, r),
+            Opnd::Mem(_) => unreachable!(),
+        }
+    }
+
+    fn emit_guest_load(&mut self, v: Value, unpriv: bool) {
+        let addr = self.sel.addrs[v.index()].expect("selected");
+        let size = self.size(v);
+        let d = self.dst(v);
+        let guest_pc = self.r.inst_pc(v);
+
+        if unpriv && self.cfg.mem_mode == MemMode::KernelView {
+            self.emit_soft_tlb(addr, size, false, d.0, 0, false, guest_pc);
+            self.finish(v, d);
+            return;
+        }
+
+        match self.cfg.mem_mode {
+            MemMode::Hosted32 => {
+                let m = self.guest_mem(addr);
+                self.emit_load_at(size, d, m);
+            }
+            MemMode::Flat64 => {
+                let m = self.guest_mem(addr);
+                let rip_offset = self.a.pos();
+                self.emit_load_at(size, d, m);
+                let next_rip_offset = self.a.pos();
+                self.fault_sites.push(FaultSite {
+                    rip_offset,
+                    next_rip_offset,
+                    guest_pc,
+                    disp: m.disp,
+                    imm_val: 0,
+                    base_reg: m.base.map_or(0xFF, |r| r.0),
+                    index_reg: m.index.map_or(0xFF, |r| r.0),
+                    scale: m.scale,
+                    val_reg: d.0,
+                    size: size.bytes() as u8,
+                    is_write: false,
+                    sign_extend: false,
+                    va_in_rdx: false,
+                    unpriv,
+                    is_imm: false,
+                });
+            }
+            MemMode::KernelView => {
+                self.compute_ea_rdx(addr);
+                self.a
+                    .lea(Size::Q, Reg::RCX, Mem::indexed(Some(Reg::RDX), Reg::R14, 1, 0));
+                let m = Mem::base(Reg::RCX, 0);
+                let rip_offset = self.a.pos();
+                self.emit_load_at(size, d, m);
+                let next_rip_offset = self.a.pos();
+                self.fault_sites.push(FaultSite {
+                    rip_offset,
+                    next_rip_offset,
+                    guest_pc,
+                    disp: 0,
+                    imm_val: 0,
+                    base_reg: 0xFF,
+                    index_reg: 0xFF,
+                    scale: 1,
+                    val_reg: d.0,
+                    size: size.bytes() as u8,
+                    is_write: false,
+                    sign_extend: false,
+                    va_in_rdx: true,
+                    unpriv,
+                    is_imm: false,
+                });
+            }
+            MemMode::UserView { tbi } => {
+                self.compute_ea_rdx(addr);
+                self.user_view_addr(tbi);
+                let m = Mem::base(Reg::RCX, 0).with_gs();
+                let rip_offset = self.a.pos();
+                self.emit_load_at(size, d, m);
+                let next_rip_offset = self.a.pos();
+                self.fault_sites.push(FaultSite {
+                    rip_offset,
+                    next_rip_offset,
+                    guest_pc,
+                    disp: 0,
+                    imm_val: 0,
+                    base_reg: 0xFF,
+                    index_reg: 0xFF,
+                    scale: 1,
+                    val_reg: d.0,
+                    size: size.bytes() as u8,
+                    is_write: false,
+                    sign_extend: false,
+                    va_in_rdx: true,
+                    unpriv: false,
+                    is_imm: false,
+                });
+            }
+        }
+        self.finish(v, d);
+    }
+
+    fn emit_guest_store(&mut self, v: Value, value: Value, ord: Ordering, unpriv: bool) {
+        let addr = self.sel.addrs[v.index()].expect("selected");
+        let size = self.size(value);
+        let guest_pc = self.r.inst_pc(v);
+
+        if unpriv && self.cfg.mem_mode == MemMode::KernelView {
+            let val = match self.opnd(value, Reg::R11) {
+                Opnd::Mem(_) => Opnd::Reg(self.reg(value, Reg::R11)),
+                o => o,
+            };
+            let (val_reg, imm_val, is_imm) = match val {
+                Opnd::Reg(r) => (r.0, 0, false),
+                Opnd::Imm(i) => (0xFF, i, true),
+                Opnd::Mem(_) => unreachable!(),
+            };
+            self.emit_soft_tlb(addr, size, true, val_reg, imm_val, is_imm, guest_pc);
+            return;
+        }
+
+        match self.cfg.mem_mode {
+            MemMode::Hosted32 => {
+                let val = match self.opnd(value, Reg::RAX) {
+                    Opnd::Mem(_) => Opnd::Reg(self.reg(value, Reg::RAX)),
+                    o => o,
+                };
+                let m = self.guest_mem(addr);
+                self.emit_store_at(size, m, val);
+            }
+            MemMode::Flat64 => {
+                let val = match self.opnd(value, Reg::RAX) {
+                    Opnd::Mem(_) => Opnd::Reg(self.reg(value, Reg::RAX)),
+                    o => o,
+                };
+                let (val_reg, imm_val, is_imm) = match val {
+                    Opnd::Reg(r) => (r.0, 0, false),
+                    Opnd::Imm(i) => (0xFF, i, true),
+                    Opnd::Mem(_) => unreachable!(),
+                };
+                let m = self.guest_mem(addr);
+                let rip_offset = self.a.pos();
+                self.emit_store_at(size, m, val);
+                let next_rip_offset = self.a.pos();
+                self.fault_sites.push(FaultSite {
+                    rip_offset,
+                    next_rip_offset,
+                    guest_pc,
+                    disp: m.disp,
+                    imm_val,
+                    base_reg: m.base.map_or(0xFF, |r| r.0),
+                    index_reg: m.index.map_or(0xFF, |r| r.0),
+                    scale: m.scale,
+                    val_reg,
+                    size: size.bytes() as u8,
+                    is_write: true,
+                    sign_extend: false,
+                    va_in_rdx: false,
+                    unpriv,
+                    is_imm,
+                });
+            }
+            MemMode::KernelView => {
+                let val = match self.opnd(value, Reg::R11) {
+                    Opnd::Mem(_) => Opnd::Reg(self.reg(value, Reg::R11)),
+                    o => o,
+                };
+                let (val_reg, imm_val, is_imm) = match val {
+                    Opnd::Reg(r) => (r.0, 0, false),
+                    Opnd::Imm(i) => (0xFF, i, true),
+                    Opnd::Mem(_) => unreachable!(),
+                };
+                self.compute_ea_rdx(addr);
+                self.a
+                    .lea(Size::Q, Reg::RCX, Mem::indexed(Some(Reg::RDX), Reg::R14, 1, 0));
+                let m = Mem::base(Reg::RCX, 0);
+                let rip_offset = self.a.pos();
+                self.emit_store_at(size, m, val);
+                let next_rip_offset = self.a.pos();
+                self.fault_sites.push(FaultSite {
+                    rip_offset,
+                    next_rip_offset,
+                    guest_pc,
+                    disp: 0,
+                    imm_val,
+                    base_reg: 0xFF,
+                    index_reg: 0xFF,
+                    scale: 1,
+                    val_reg,
+                    size: size.bytes() as u8,
+                    is_write: true,
+                    sign_extend: false,
+                    va_in_rdx: true,
+                    unpriv,
+                    is_imm,
+                });
+            }
+            MemMode::UserView { tbi } => {
+                let val = match self.opnd(value, Reg::R11) {
+                    Opnd::Mem(_) => Opnd::Reg(self.reg(value, Reg::R11)),
+                    o => o,
+                };
+                let (val_reg, imm_val, is_imm) = match val {
+                    Opnd::Reg(r) => (r.0, 0, false),
+                    Opnd::Imm(i) => (0xFF, i, true),
+                    Opnd::Mem(_) => unreachable!(),
+                };
+                self.compute_ea_rdx(addr);
+                self.user_view_addr(tbi);
+                let m = Mem::base(Reg::RCX, 0).with_gs();
+                let rip_offset = self.a.pos();
+                self.emit_store_at(size, m, val);
+                let next_rip_offset = self.a.pos();
+                self.fault_sites.push(FaultSite {
+                    rip_offset,
+                    next_rip_offset,
+                    guest_pc,
+                    disp: 0,
+                    imm_val,
+                    base_reg: 0xFF,
+                    index_reg: 0xFF,
+                    scale: 1,
+                    val_reg,
+                    size: size.bytes() as u8,
+                    is_write: true,
+                    sign_extend: false,
+                    va_in_rdx: true,
+                    unpriv: false,
+                    is_imm,
+                });
+            }
+        }
+        // Stores are already release stores on x86, but a later acquire load could pass this one:
+        // arm64 release/acquire pairs are sequentially consistent.
+        if ord == Ordering::Release {
+            self.a.mfence();
+        }
+    }
+
+    /// Inline software-TLB fast path for `LDTR`/`STTR` at EL1.
+    ///
+    /// On miss (or page crossing), jumps to a cold `int 0x80; ud2` stub that enters the ring-0 handler
+    /// with the exact `FaultSite` metadata and returns straight to `done`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_soft_tlb(
+        &mut self,
+        addr: Addr,
+        size: Size,
+        is_write: bool,
+        val_reg: u8,
+        imm_val: i32,
+        is_imm: bool,
+        guest_pc: u64,
+    ) {
+        let miss = self.a.new_label();
+        let done = self.a.new_label();
+        let bytes = size.bytes();
+
+        self.compute_ea_rdx(addr);
+
+        // Page-crossing accesses always take the slow path.
+        self.a.mov_rr(Size::D, Reg::RAX, Reg::RDX);
+        self.a.alu_ri(Alu::And, Size::D, Reg::RAX, 0xFFF);
+        self.a.alu_ri(Alu::Cmp, Size::D, Reg::RAX, (4096 - bytes) as i32);
+        self.a.jcc(Cc::A, miss);
+
+        // Compute soft-TLB entry pointer in RCX.
+        self.a.mov_rr(Size::Q, Reg::RCX, Reg::RDX);
+        self.a.shift_ri(ShiftOp::Shr, Size::Q, Reg::RCX, 12);
+        self.a.alu_ri(Alu::And, Size::D, Reg::RCX, 0xFF);
+        self.a.shift_ri(ShiftOp::Shl, Size::D, Reg::RCX, 4);
+        self.a.alu_rm(Alu::Add, Size::Q, Reg::RCX, ctx_mem(ctx::SOFT_TLB));
+
+        // Compare tag == (va & !0xFFF) | ((is_write << 1) | 1).
+        self.a.mov_rr(Size::Q, Reg::RAX, Reg::RDX);
+        self.a.alu_ri(Alu::And, Size::Q, Reg::RAX, -4096);
+        let tag_flags = ((is_write as i32) << 1) | 1;
+        self.a.alu_ri(Alu::Or, Size::D, Reg::RAX, tag_flags);
+        self.a.alu_rm(Alu::Cmp, Size::Q, Reg::RAX, Mem::base(Reg::RCX, 0));
+        self.a.jcc(Cc::Ne, miss);
+
+        // Hit: RAX = host_page + (va & 0xFFF).
+        self.a.mov_rr(Size::D, Reg::RAX, Reg::RDX);
+        self.a.alu_ri(Alu::And, Size::D, Reg::RAX, 0xFFF);
+        self.a.alu_rm(Alu::Add, Size::Q, Reg::RAX, Mem::base(Reg::RCX, 8));
+        let m = Mem::base(Reg::RAX, 0);
+        if is_write {
+            let opnd = if is_imm {
+                Opnd::Imm(imm_val)
+            } else {
+                Opnd::Reg(Reg(val_reg))
+            };
+            self.emit_store_at(size, m, opnd);
+        } else {
+            self.emit_load_at(size, Reg(val_reg), m);
+        }
+        self.a.bind(done);
+
+        self.stubs.push((
+            miss,
+            Stub::SoftTlbMiss {
+                guest_pc,
+                done,
+                val_reg,
+                imm_val,
+                size: bytes as u8,
+                is_write,
+                is_imm,
+            },
+        ));
     }
 
     fn emit(mut self) -> Result<Compiled, CodegenError> {
@@ -808,12 +1237,50 @@ impl<'a> Emitter<'a> {
                     self.a
                         .store_imm(Size::D, ctx_mem(ctx::EXIT_REASON), exit::PENDING as i32);
                 }
+                Stub::SoftTlbMiss {
+                    guest_pc,
+                    done,
+                    val_reg,
+                    imm_val,
+                    size,
+                    is_write,
+                    is_imm,
+                } => {
+                    self.a.int(SOFT_TLB_INT);
+                    let rip_offset = self.a.pos();
+                    self.a.ud2();
+                    let next_rip_offset = self.a.label_offset(done).expect("done label bound");
+                    self.fault_sites.push(FaultSite {
+                        rip_offset,
+                        next_rip_offset,
+                        guest_pc,
+                        disp: 0,
+                        imm_val,
+                        base_reg: 0xFF,
+                        index_reg: 0xFF,
+                        scale: 1,
+                        val_reg,
+                        size,
+                        is_write,
+                        sign_extend: false,
+                        va_in_rdx: true,
+                        unpriv: true,
+                        is_imm,
+                    });
+                }
             }
-            self.a.jmp_indirect(ctx_mem(ctx::EPILOGUE));
+            if !matches!(stub, Stub::SoftTlbMiss { .. }) {
+                self.a.jmp_indirect(ctx_mem(ctx::EPILOGUE));
+            }
         }
         let chain_sites = self.chain_sites;
+        let fault_sites = self.fault_sites;
         let code = self.a.finish().map_err(|e| unsupported(format!("assembler: {e:?}")))?;
-        Ok(Compiled { code, chain_sites })
+        Ok(Compiled {
+            code,
+            chain_sites,
+            fault_sites,
+        })
     }
 
     fn inst(&mut self, v: Value, next: Option<Block>) -> Result<(), CodegenError> {
@@ -1000,38 +1467,8 @@ impl<'a> Emitter<'a> {
                 self.a.alu_ri(Alu::And, Size::D, d, 0xF);
                 self.finish(v, d);
             }
-            Inst::Load { .. } => {
-                let addr = self.sel.addrs[v.index()].expect("selected");
-                let m = self.guest_mem(addr);
-                let d = self.dst(v);
-                match self.size(v) {
-                    Size::B => self.a.movzx(Size::D, Size::B, d, Rm::Mem(m)),
-                    Size::W => self.a.movzx(Size::D, Size::W, d, Rm::Mem(m)),
-                    Size::D => self.a.load(Size::D, d, m),
-                    Size::Q => self.a.load(Size::Q, d, m),
-                }
-                self.finish(v, d);
-            }
-            Inst::Store { value, ord, .. } => {
-                let addr = self.sel.addrs[v.index()].expect("selected");
-                let size = self.size(value);
-                let val = self.opnd(value, Reg::RAX);
-                let val = match val {
-                    Opnd::Mem(_) => Opnd::Reg(self.reg(value, Reg::RAX)),
-                    o => o,
-                };
-                let m = self.guest_mem(addr);
-                match val {
-                    Opnd::Imm(i) => self.a.store_imm(size, m, i),
-                    Opnd::Reg(r) => self.a.store(size, m, r),
-                    Opnd::Mem(_) => unreachable!(),
-                }
-                // Stores are already release stores on x86, but a later acquire load could pass this one:
-                // arm64 release/acquire pairs are sequentially consistent.
-                if ord == Ordering::Release {
-                    self.a.mfence();
-                }
-            }
+            Inst::Load { unpriv, .. } => self.emit_guest_load(v, unpriv),
+            Inst::Store { value, ord, unpriv, .. } => self.emit_guest_store(v, value, ord, unpriv),
             Inst::Fence { kind } => {
                 if kind == FenceKind::Full {
                     self.a.mfence();

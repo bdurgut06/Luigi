@@ -22,6 +22,7 @@ pub fn lift_block(pc: u64, max_insns: usize, fetch: &mut dyn FnMut(u64) -> Optio
         if i > 0 && pc.is_multiple_of(PAGE_SIZE) {
             break;
         }
+        lifter.b.set_current_pc(pc);
         let Some(word) = fetch(pc) else {
             lifter.b.exit_exception(ExceptionKind::InsnAbort, pc, 0);
             return lifter.b.finish();
@@ -289,6 +290,42 @@ impl Lifter {
                 let f = self.b.flags_unpack(v);
                 self.b.set_flags(f);
             }
+            Insn::Mrs { rt, reg } => {
+                let imm = ((reg.0 as u32) << 5) | rt as u32;
+                self.b.exit_exception(ExceptionKind::Mrs, pc, imm);
+                return true;
+            }
+            Insn::Msr { reg, rt } => {
+                let imm = ((reg.0 as u32) << 5) | rt as u32;
+                self.b.exit_exception(ExceptionKind::Msr, pc, imm);
+                return true;
+            }
+            Insn::MsrImm { op1, crm, op2 } => {
+                let imm = ((op1 as u32) << 7) | ((crm as u32) << 3) | op2 as u32;
+                self.b.exit_exception(ExceptionKind::MsrImm, pc, imm);
+                return true;
+            }
+            Insn::Sys {
+                l,
+                op1,
+                crn,
+                crm,
+                op2,
+                rt,
+            } => {
+                let imm = ((l as u32) << 19)
+                    | ((op1 as u32) << 16)
+                    | ((crn as u32) << 12)
+                    | ((crm as u32) << 8)
+                    | ((op2 as u32) << 5)
+                    | rt as u32;
+                self.b.exit_exception(ExceptionKind::Sys, pc, imm);
+                return true;
+            }
+            Insn::Eret => {
+                self.b.exit_exception(ExceptionKind::Eret, pc, 0);
+                return true;
+            }
             Insn::AddSubShifted {
                 sf,
                 sub,
@@ -435,6 +472,40 @@ impl Lifter {
                 self.set(rd, v, false);
             }
             Insn::LoadStore { size, op, rt, rn, addr } => self.load_store(size, op, rt, rn, addr),
+            Insn::LoadStoreUnpriv {
+                size,
+                op,
+                rt,
+                rn,
+                offset,
+            } => {
+                let base = self.x(rn, true);
+                let off = self.b.i64(offset as u64);
+                let addr = self.b.add(base, off);
+                let t = mem_type(size);
+                match op {
+                    MemOp::Prefetch => {}
+                    MemOp::Store => {
+                        let v = self.x(rt, false);
+                        let v = self.b.trunc(v, t);
+                        self.b.store_unpriv(addr, v);
+                    }
+                    MemOp::Load => {
+                        let v = self.b.load_unpriv(t, addr);
+                        self.set(rt, v, false);
+                    }
+                    MemOp::LoadSigned64 => {
+                        let v = self.b.load_unpriv(t, addr);
+                        let v = self.b.sext(v, Type::I64);
+                        self.set(rt, v, false);
+                    }
+                    MemOp::LoadSigned32 => {
+                        let v = self.b.load_unpriv(t, addr);
+                        let v = self.b.sext(v, Type::I32);
+                        self.set(rt, v, false);
+                    }
+                }
+            }
             Insn::LoadStorePair {
                 kind,
                 load,
@@ -498,7 +569,7 @@ impl Lifter {
                     self.b.store(addr, v, Ordering::Release);
                 }
             }
-            Insn::Udf { .. } | Insn::Undefined | Insn::Unsupported | Insn::Mrs { .. } | Insn::Msr { .. } => {
+            Insn::Udf { .. } | Insn::Undefined | Insn::Unsupported => {
                 self.undef(pc, word);
                 return true;
             }

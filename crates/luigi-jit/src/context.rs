@@ -22,6 +22,7 @@ pub struct Context {
     pub chain_site: u64,
     pub lookup: u64,
     pub epilogue: u64,
+    pub soft_tlb: u64,
 }
 
 const _: () = {
@@ -35,6 +36,7 @@ const _: () = {
     assert!(offset_of!(Context, chain_site) == ctx::CHAIN_SITE as usize);
     assert!(offset_of!(Context, lookup) == ctx::LOOKUP as usize);
     assert!(offset_of!(Context, epilogue) == ctx::EPILOGUE as usize);
+    assert!(offset_of!(Context, soft_tlb) == ctx::SOFT_TLB as usize);
     assert!(size_of::<Context>() == ctx::SIZE);
 };
 

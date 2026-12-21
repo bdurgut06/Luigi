@@ -410,5 +410,17 @@ named_enum! {
         Wfi = "wfi",
         /// The instruction at `pc` could not be fetched.
         InsnAbort = "insn_abort",
+        /// `ERET` exception return.
+        Eret = "eret",
+        /// `MRS Xt, sysreg` (non-NZCV). `imm = (sysreg << 5) | rt`.
+        Mrs = "mrs",
+        /// `MSR sysreg, Xt` (non-NZCV). `imm = (sysreg << 5) | rt`.
+        Msr = "msr",
+        /// `MSR PSTATEfield, #imm` (`SPSel`, `DAIFSet`, `DAIFClr`, `PAN`).
+        /// `imm = (op1 << 7) | (crm << 3) | op2`.
+        MsrImm = "msr_imm",
+        /// `SYS` / `SYSL` (`TLBI`, `AT`, `DC`, `IC`).
+        /// `imm = (l << 19) | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5) | rt`.
+        Sys = "sys",
     }
 }

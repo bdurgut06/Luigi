@@ -206,15 +206,19 @@ pub enum Inst {
         arg: Value,
     },
     /// Little-endian load of the result type from guest address `addr` (`i64`).
+    /// `unpriv` marks EL1 unprivileged loads (`LDTR*`), checked with EL0 permissions.
     Load {
         addr: Value,
         ord: Ordering,
+        unpriv: bool,
     },
     /// Little-endian store of `value` (its type gives the size).
+    /// `unpriv` marks EL1 unprivileged stores (`STTR*`), checked with EL0 permissions.
     Store {
         addr: Value,
         value: Value,
         ord: Ordering,
+        unpriv: bool,
     },
     Fence {
         kind: FenceKind,

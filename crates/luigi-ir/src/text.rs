@@ -78,12 +78,23 @@ fn format_inst(inst: &Inst, name: &dyn Fn(Value) -> String) -> String {
             ops.extend([name(*dst), name(*src), lsb.to_string(), width.to_string()])
         }
         Inst::Cond { flags, cc } => ops.extend([name(*flags), cc.to_string()]),
-        Inst::Load { addr, ord } => {
+        Inst::Load { addr, ord, unpriv } => {
             push_ord(&mut s, *ord);
+            if *unpriv {
+                s.push_str(".unpriv");
+            }
             ops.push(name(*addr));
         }
-        Inst::Store { addr, value, ord } => {
+        Inst::Store {
+            addr,
+            value,
+            ord,
+            unpriv,
+        } => {
             push_ord(&mut s, *ord);
+            if *unpriv {
+                s.push_str(".unpriv");
+            }
             ops.extend([name(*addr), name(*value)]);
         }
         Inst::Fence { kind } => ops.push(kind.to_string()),
@@ -276,9 +287,25 @@ fn parse_inst(body: &str, values: &HashMap<&str, Value>, blocks: &HashMap<&str, 
     let blk = |s: &str| blocks.get(s).copied().ok_or_else(|| format!("unknown block `{s}`"));
     let num_u8 = |s: &str| s.parse::<u8>().map_err(|_| format!("bad number `{s}`"));
     let reg = |s: &str| GuestReg::parse(s).ok_or_else(|| format!("bad register `{s}`"));
-    let ord = || match suffix {
-        None => Ok(Ordering::Plain),
-        Some(s) => Ordering::from_name(s).ok_or_else(|| format!("bad ordering `{s}`")),
+    let parse_mem_suffix = || -> Result<(Ordering, bool), String> {
+        let Some(mut s) = suffix else {
+            return Ok((Ordering::Plain, false));
+        };
+        let unpriv = if s == "unpriv" {
+            s = "";
+            true
+        } else if let Some(rest) = s.strip_suffix(".unpriv") {
+            s = rest;
+            true
+        } else {
+            false
+        };
+        let ord = if s.is_empty() {
+            Ordering::Plain
+        } else {
+            Ordering::from_name(s).ok_or_else(|| format!("bad ordering `{s}`"))?
+        };
+        Ok((ord, unpriv))
     };
     if suffix.is_some() && !matches!(base, "load" | "store") {
         return Err(format!("unknown instruction `{mnemonic}`"));
@@ -413,17 +440,21 @@ fn parse_inst(body: &str, values: &HashMap<&str, Value>, blocks: &HashMap<&str, 
         }
         "load" => {
             want(1)?;
+            let (ord, unpriv) = parse_mem_suffix()?;
             Inst::Load {
                 addr: val(ops[0])?,
-                ord: ord()?,
+                ord,
+                unpriv,
             }
         }
         "store" => {
             want(2)?;
+            let (ord, unpriv) = parse_mem_suffix()?;
             Inst::Store {
                 addr: val(ops[0])?,
                 value: val(ops[1])?,
-                ord: ord()?,
+                ord,
+                unpriv,
             }
         }
         "fence" => {

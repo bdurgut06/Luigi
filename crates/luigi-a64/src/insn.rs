@@ -302,6 +302,19 @@ pub enum Insn {
     Mrs { rt: u8, reg: SysReg },
     /// `MSR sysreg, Xt`. `rt`: 31 = zero.
     Msr { reg: SysReg, rt: u8 },
+    /// `MSR (immediate)`: `SPSel`, `DAIFSet`, `DAIFClr`, `PAN`.
+    MsrImm { op1: u8, crm: u8, op2: u8 },
+    /// `SYS` / `SYSL`: `TLBI`, `AT`, `DC`, `IC`.
+    Sys {
+        l: bool,
+        op1: u8,
+        crn: u8,
+        crm: u8,
+        op2: u8,
+        rt: u8,
+    },
+    /// `ERET`: exception return.
+    Eret,
     /// `ADD/SUB(S) Rd, Rn, Rm, shift #amount`. Registers: 31 = zero.
     AddSubShifted {
         sf: bool,
@@ -390,6 +403,14 @@ pub enum Insn {
         rn: u8,
         addr: AddrMode,
     },
+    /// Unprivileged single-register load/store (`LDTR*`/`STTR*`) of `1 << size` bytes.
+    LoadStoreUnpriv {
+        size: u8,
+        op: MemOp,
+        rt: u8,
+        rn: u8,
+        offset: i64,
+    },
     /// `LDP/STP/LDPSW` (and `LDNP/STNP` as `Offset`). `offset` is in bytes. `rn`: 31 = SP; `rt`/`rt2`: 31 = zero.
     LoadStorePair {
         kind: PairKind,
@@ -423,10 +444,14 @@ impl Insn {
             | Insn::CompareBranch { .. }
             | Insn::TestBranch { .. }
             | Insn::BranchReg { .. }
+            | Insn::Eret
+            | Insn::MsrImm { .. }
+            | Insn::Sys { .. }
             | Insn::Exception { .. }
             | Insn::Udf { .. }
             | Insn::Undefined
             | Insn::Unsupported => true,
+            Insn::Mrs { reg, .. } | Insn::Msr { reg, .. } => *reg != SysReg::NZCV,
             Insn::Hint { op } => matches!(op, 2 | 3),
             Insn::Barrier { op, .. } => *op == BarrierOp::Isb,
             _ => false,
