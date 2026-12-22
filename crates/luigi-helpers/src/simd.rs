@@ -53,11 +53,7 @@ fn write_lane(v: &mut u128, esize: u32, i: usize, val: u64) {
 
 #[inline]
 fn lane_mask(esize: u32) -> u64 {
-    if esize == 64 {
-        u64::MAX
-    } else {
-        (1u64 << esize) - 1
-    }
+    if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 }
 }
 
 #[inline]
@@ -414,10 +410,8 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     let rd = bits(insn, 4, 0) as usize;
 
     let esize = 8u32 << size;
-    let is_fp = matches!(
-        opcode,
-        0b11001..=0b11111
-    ) && (size & 2 != 0 || (opcode == 0b11001 && !scalar) || (opcode == 0b11100 && !scalar));
+    let is_fp = matches!(opcode, 0b11001..=0b11111)
+        && (size & 2 != 0 || (opcode == 0b11001 && !scalar) || (opcode == 0b11100 && !scalar));
     // Actually FP three-same has opcode >= 0b11000 and is distinguished by exact `(u, size, opcode)`:
     let _ = is_fp;
 
@@ -425,7 +419,7 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     let vm = state.read_v(rm);
     let vd = state.read_v(rd);
     let datasize = if scalar {
-        if opcode >= 0b11000 && opcode <= 0b11111 && opcode != 0b11011 {
+        if (0b11000..=0b11111).contains(&opcode) && opcode != 0b11011 {
             // Scalar FP three-same uses bit 22 (`size & 1`) for S/D!
             32u32 << (size & 1)
         } else {
@@ -436,9 +430,7 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     } else {
         64
     };
-    let elem_size = if scalar && matches!(opcode, 0b11001 | 0b11010 | 0b11100 | 0b11101 | 0b11110 | 0b11111) {
-        32u32 << (size & 1)
-    } else if !scalar && matches!(opcode, 0b11001 | 0b11010 | 0b11100 | 0b11101 | 0b11110 | 0b11111) {
+    let elem_size = if matches!(opcode, 0b11001 | 0b11010 | 0b11100 | 0b11101 | 0b11110 | 0b11111) {
         32u32 << (size & 1)
     } else {
         esize
@@ -487,17 +479,17 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
                 (read_lane_u(vm, es, 2 * k), read_lane_u(vm, es, 2 * k + 1))
             };
             let v = match (opcode, (size >> 1) & 1) {
-                (0b11000, 0) => fminmaxnm(fmt, a, b, true, *state.fpcr, state.fpsr),  // FMAXNMP
+                (0b11000, 0) => fminmaxnm(fmt, a, b, true, *state.fpcr, state.fpsr), // FMAXNMP
                 (0b11000, 1) => fminmaxnm(fmt, a, b, false, *state.fpcr, state.fpsr), // FMINNMP
-                (0b11010, 0) => fadd(fmt, a, b, *state.fpcr, state.fpsr),              // FADDP
+                (0b11010, 0) => fadd(fmt, a, b, *state.fpcr, state.fpsr),            // FADDP
                 (0b11010, 1) => {
                     // FABD (NOT pairwise!)
                     let n = read_lane_u(vn, es, e);
                     let m = read_lane_u(vm, es, e);
                     fabd(fmt, n, m, *state.fpcr, state.fpsr)
                 }
-                (0b11110, 0) => fminmax(fmt, a, b, true, *state.fpcr, state.fpsr),    // FMAXP
-                (0b11110, 1) => fminmax(fmt, a, b, false, *state.fpcr, state.fpsr),   // FMINP
+                (0b11110, 0) => fminmax(fmt, a, b, true, *state.fpcr, state.fpsr), // FMAXP
+                (0b11110, 1) => fminmax(fmt, a, b, false, *state.fpcr, state.fpsr), // FMINP
                 _ => 0,
             };
             write_lane(&mut res, es, e, v);
@@ -528,9 +520,9 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
             };
             let v = match (u, opcode) {
                 (false, 0b10111) => au.wrapping_add(bu), // ADDP (handled via u=false below? No, ADDP is u=0, op=10111!)
-                (false, 0b10100) => as_.max(bs) as u64, // SMAXP
+                (false, 0b10100) => as_.max(bs) as u64,  // SMAXP
                 (true, 0b10100) => au.max(bu),           // UMAXP
-                (false, 0b10101) => as_.min(bs) as u64, // SMINP
+                (false, 0b10101) => as_.min(bs) as u64,  // SMINP
                 (true, 0b10101) => au.min(bu),           // UMINP
                 (true, 0b10111) => {
                     // ADDP? Check: ARMv8 ADDP is U=0, opcode=10111!
@@ -572,14 +564,14 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
             let m = read_lane_u(vm, es, e);
             let d = read_lane_u(vd, es, e);
             let v: u64 = match (u, sz_hi, opcode) {
-                (false, 0, 0b11000) => fminmaxnm(fmt, n, m, true, *state.fpcr, state.fpsr),  // FMAXNM
+                (false, 0, 0b11000) => fminmaxnm(fmt, n, m, true, *state.fpcr, state.fpsr), // FMAXNM
                 (false, 1, 0b11000) => fminmaxnm(fmt, n, m, false, *state.fpcr, state.fpsr), // FMINNM
-                (false, 0, 0b11001) => ffma(fmt, d, n, m, *state.fpcr, state.fpsr),          // FMLA
+                (false, 0, 0b11001) => ffma(fmt, d, n, m, *state.fpcr, state.fpsr),         // FMLA
                 (false, 1, 0b11001) => ffma(fmt, d, n ^ fmt.sign_mask(), m, *state.fpcr, state.fpsr), // FMLS
-                (false, 0, 0b11010) => fadd(fmt, n, m, *state.fpcr, state.fpsr),             // FADD
-                (false, 1, 0b11010) => fsub(fmt, n, m, *state.fpcr, state.fpsr),             // FSUB
-                (false, 0, 0b11011) => fmulx(fmt, n, m, *state.fpcr, state.fpsr),            // FMULX
-                (true, 0, 0b11011) => fmul(fmt, n, m, *state.fpcr, state.fpsr),              // FMUL
+                (false, 0, 0b11010) => fadd(fmt, n, m, *state.fpcr, state.fpsr),            // FADD
+                (false, 1, 0b11010) => fsub(fmt, n, m, *state.fpcr, state.fpsr),            // FSUB
+                (false, 0, 0b11011) => fmulx(fmt, n, m, *state.fpcr, state.fpsr),           // FMULX
+                (true, 0, 0b11011) => fmul(fmt, n, m, *state.fpcr, state.fpsr),             // FMUL
                 (false, 0, 0b11100) => {
                     let mut tmp = 0u32;
                     let c = fcmp(fmt, n, m, false, *state.fpcr, &mut tmp);
@@ -599,21 +591,35 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
                     if c == 0b0010 { lane_mask(es) } else { 0 } // FCMGT
                 }
                 (true, 0, 0b11101) => {
-                    let c = fcmp(fmt, n & !fmt.sign_mask(), m & !fmt.sign_mask(), true, *state.fpcr, state.fpsr);
+                    let c = fcmp(
+                        fmt,
+                        n & !fmt.sign_mask(),
+                        m & !fmt.sign_mask(),
+                        true,
+                        *state.fpcr,
+                        state.fpsr,
+                    );
                     if c == 0b0110 || c == 0b0010 { lane_mask(es) } else { 0 } // FACGE
                 }
                 (true, 1, 0b11101) => {
-                    let c = fcmp(fmt, n & !fmt.sign_mask(), m & !fmt.sign_mask(), true, *state.fpcr, state.fpsr);
+                    let c = fcmp(
+                        fmt,
+                        n & !fmt.sign_mask(),
+                        m & !fmt.sign_mask(),
+                        true,
+                        *state.fpcr,
+                        state.fpsr,
+                    );
                     if c == 0b0010 { lane_mask(es) } else { 0 } // FACGT
                 }
-                (false, 0, 0b11110) => fminmax(fmt, n, m, true, *state.fpcr, state.fpsr),    // FMAX
-                (false, 1, 0b11110) => fminmax(fmt, n, m, false, *state.fpcr, state.fpsr),   // FMIN
-                (false, 0, 0b11111) => frecps(fmt, n, m, *state.fpcr, state.fpsr),           // FRECPS
-                (false, 1, 0b11111) => frsqrts(fmt, n, m, *state.fpcr, state.fpsr),          // FRSQRTS
-                (true, 0, 0b11111) => fdiv(fmt, n, m, *state.fpcr, state.fpsr),              // FDIV
-                (true, 1, 0b11010) => fabd(fmt, n, m, *state.fpcr, state.fpsr),              // FABD (scalar)
-                (true, 0, 0b11001) => fminmaxnm(fmt, n, m, true, *state.fpcr, state.fpsr),   // FMAXNM (vec/scalar)
-                (true, 1, 0b11001) => fminmaxnm(fmt, n, m, false, *state.fpcr, state.fpsr),  // FMINNM
+                (false, 0, 0b11110) => fminmax(fmt, n, m, true, *state.fpcr, state.fpsr), // FMAX
+                (false, 1, 0b11110) => fminmax(fmt, n, m, false, *state.fpcr, state.fpsr), // FMIN
+                (false, 0, 0b11111) => frecps(fmt, n, m, *state.fpcr, state.fpsr),        // FRECPS
+                (false, 1, 0b11111) => frsqrts(fmt, n, m, *state.fpcr, state.fpsr),       // FRSQRTS
+                (true, 0, 0b11111) => fdiv(fmt, n, m, *state.fpcr, state.fpsr),           // FDIV
+                (true, 1, 0b11010) => fabd(fmt, n, m, *state.fpcr, state.fpsr),           // FABD (scalar)
+                (true, 0, 0b11001) => fminmaxnm(fmt, n, m, true, *state.fpcr, state.fpsr), // FMAXNM (vec/scalar)
+                (true, 1, 0b11001) => fminmaxnm(fmt, n, m, false, *state.fpcr, state.fpsr), // FMINNM
                 _ => {
                     // Integer `SUB`/`ADD`? Never reaches here since opcode >= 0b11000.
                     0
@@ -662,16 +668,44 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
             (false, 0b00101) => signed_sat(ns as i128 - ms as i128, esize, state.fpsr),
             (true, 0b00101) => unsigned_sat(nu as i128 - mu as i128, esize, state.fpsr),
             // CMGT / CMHI
-            (false, 0b00110) => if ns > ms { lane_mask(esize) } else { 0 },
-            (true, 0b00110) => if nu > mu { lane_mask(esize) } else { 0 },
+            (false, 0b00110) => {
+                if ns > ms {
+                    lane_mask(esize)
+                } else {
+                    0
+                }
+            }
+            (true, 0b00110) => {
+                if nu > mu {
+                    lane_mask(esize)
+                } else {
+                    0
+                }
+            }
             // CMGE / CMHS
-            (false, 0b00111) => if ns >= ms { lane_mask(esize) } else { 0 },
-            (true, 0b00111) => if nu >= mu { lane_mask(esize) } else { 0 },
+            (false, 0b00111) => {
+                if ns >= ms {
+                    lane_mask(esize)
+                } else {
+                    0
+                }
+            }
+            (true, 0b00111) => {
+                if nu >= mu {
+                    lane_mask(esize)
+                } else {
+                    0
+                }
+            }
             // SSHL / USHL
             (false, 0b01000) => {
                 let sh = (ms as i8) as i32;
                 if sh >= 0 {
-                    if sh as u32 >= esize { 0 } else { (nu << sh) & lane_mask(esize) }
+                    if sh as u32 >= esize {
+                        0
+                    } else {
+                        (nu << sh) & lane_mask(esize)
+                    }
                 } else {
                     s_shift_right(ns, (-sh) as u32, false) as u64
                 }
@@ -679,7 +713,11 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
             (true, 0b01000) => {
                 let sh = (ms as i8) as i32;
                 if sh >= 0 {
-                    if sh as u32 >= esize { 0 } else { (nu << sh) & lane_mask(esize) }
+                    if sh as u32 >= esize {
+                        0
+                    } else {
+                        (nu << sh) & lane_mask(esize)
+                    }
                 } else {
                     u_shift_right(nu, (-sh) as u32, false)
                 }
@@ -705,7 +743,11 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
             (false, 0b01010) => {
                 let sh = (ms as i8) as i32;
                 if sh >= 0 {
-                    if sh as u32 >= esize { 0 } else { (nu << sh) & lane_mask(esize) }
+                    if sh as u32 >= esize {
+                        0
+                    } else {
+                        (nu << sh) & lane_mask(esize)
+                    }
                 } else {
                     s_shift_right(ns, (-sh) as u32, true) as u64
                 }
@@ -713,7 +755,11 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
             (true, 0b01010) => {
                 let sh = (ms as i8) as i32;
                 if sh >= 0 {
-                    if sh as u32 >= esize { 0 } else { (nu << sh) & lane_mask(esize) }
+                    if sh as u32 >= esize {
+                        0
+                    } else {
+                        (nu << sh) & lane_mask(esize)
+                    }
                 } else {
                     u_shift_right(nu, (-sh) as u32, true)
                 }
@@ -751,8 +797,20 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
             (false, 0b10000) => nu.wrapping_add(mu),
             (true, 0b10000) => nu.wrapping_sub(mu),
             // CMTST / CMEQ
-            (false, 0b10001) => if (nu & mu) != 0 { lane_mask(esize) } else { 0 },
-            (true, 0b10001) => if nu == mu { lane_mask(esize) } else { 0 },
+            (false, 0b10001) => {
+                if (nu & mu) != 0 {
+                    lane_mask(esize)
+                } else {
+                    0
+                }
+            }
+            (true, 0b10001) => {
+                if nu == mu {
+                    lane_mask(esize)
+                } else {
+                    0
+                }
+            }
             // MLA / MLS
             (false, 0b10010) => du.wrapping_add(nu.wrapping_mul(mu)),
             (true, 0b10010) => du.wrapping_sub(nu.wrapping_mul(mu)),
@@ -919,7 +977,14 @@ fn two_reg_misc_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 
                 // FCVTN/2: 4x f32 -> 4x f16
                 let mut out = if q { vd } else { 0 };
                 for e in 0..4 {
-                    let v = fcvt_float(Fmt::F32, Fmt::F16, read_lane_u(vn, 32, e), None, *state.fpcr, state.fpsr);
+                    let v = fcvt_float(
+                        Fmt::F32,
+                        Fmt::F16,
+                        read_lane_u(vn, 32, e),
+                        None,
+                        *state.fpcr,
+                        state.fpsr,
+                    );
                     write_lane(&mut out, 16, if q { 4 + e } else { e }, v);
                 }
                 state.write_v(rd, out);
@@ -929,7 +994,14 @@ fn two_reg_misc_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 
                 // FCVTN/2: 2x f64 -> 2x f32
                 let mut out = if q { vd } else { 0 };
                 for e in 0..2 {
-                    let v = fcvt_float(Fmt::F64, Fmt::F32, read_lane_u(vn, 64, e), None, *state.fpcr, state.fpsr);
+                    let v = fcvt_float(
+                        Fmt::F64,
+                        Fmt::F32,
+                        read_lane_u(vn, 64, e),
+                        None,
+                        *state.fpcr,
+                        state.fpsr,
+                    );
                     write_lane(&mut out, 32, if q { 2 + e } else { e }, v);
                 }
                 state.write_v(rd, out);
@@ -1016,7 +1088,7 @@ fn two_reg_misc_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 
             let r = match (u, opcode) {
                 (false, 0b10010) => read_lane_u(vn, wide, e) & lane_mask(esize), // XTN/2
                 (true, 0b10010) => unsigned_sat(read_lane_s(vn, wide, e) as i128, esize, state.fpsr), // SQXTUN/2
-                (false, 0b10100) => signed_sat(read_lane_s(vn, wide, e) as i128, esize, state.fpsr),  // SQXTN/2
+                (false, 0b10100) => signed_sat(read_lane_s(vn, wide, e) as i128, esize, state.fpsr), // SQXTN/2
                 (true, 0b10100) => unsigned_sat_u128(read_lane_u(vn, wide, e) as u128, esize, state.fpsr), // UQXTN/2
                 _ => 0,
             };
@@ -1140,12 +1212,12 @@ fn two_reg_misc_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 
         | (true, 1, 0b11111)                        // FSQRT
         | (false, 1, 0b11111)                       // FRECPX (scalar)
         | (false, 0, 0b01100) // FCMGT #0 (size>>1 == 1)
-    ) || (matches!(opcode, 0b01100 | 0b01101 | 0b01110) && (size & 2) != 0);
+    ) || (matches!(opcode, 0b01100..=0b01110) && (size & 2) != 0);
 
     if is_fp_misc && matches!(opcode, 0b01111 | 0b11000..=0b11111 | 0b01100 | 0b01101 | 0b01110) {
         let is_vec_fp_misc = match opcode {
             0b01111 => (size & 2) != 0,
-            0b01100 | 0b01101 | 0b01110 => (size & 2) != 0,
+            0b01100..=0b01110 => (size & 2) != 0,
             0b11100 => false, // URECPE / URSQRTE (integer)
             0b11000..=0b11111 => true,
             _ => false,
@@ -1153,7 +1225,13 @@ fn two_reg_misc_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 
         if is_vec_fp_misc {
             let fmt = simd_fp_fmt((size & 1) != 0);
             let es = fmt.bits();
-            let elems = if scalar { 1 } else if q { (128 / es) as usize } else { (64 / es) as usize };
+            let elems = if scalar {
+                1
+            } else if q {
+                (128 / es) as usize
+            } else {
+                (64 / es) as usize
+            };
             let sz_hi = (size >> 1) & 1;
             for e in 0..elems {
                 let n = read_lane_u(vn, es, e);
@@ -1214,7 +1292,13 @@ fn two_reg_misc_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 
     }
 
     // Integer two-reg-misc ops.
-    let datasize = if scalar { esize } else if q { 128 } else { 64 };
+    let datasize = if scalar {
+        esize
+    } else if q {
+        128
+    } else {
+        64
+    };
     let elems = (datasize / esize) as usize;
     for e in 0..elems {
         let nu = read_lane_u(vn, esize, e);
@@ -1243,11 +1327,41 @@ fn two_reg_misc_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 
             (false, 0b00111) => signed_sat((ns as i128).abs(), esize, state.fpsr),
             (true, 0b00111) => signed_sat(-(ns as i128), esize, state.fpsr),
             // CMGT #0 / CMGE #0 / CMEQ #0 / CMLE #0 / CMLT #0
-            (false, 0b01000) => if ns > 0 { lane_mask(esize) } else { 0 },
-            (true, 0b01000) => if ns >= 0 { lane_mask(esize) } else { 0 },
-            (false, 0b01001) => if nu == 0 { lane_mask(esize) } else { 0 },
-            (true, 0b01001) => if ns <= 0 { lane_mask(esize) } else { 0 },
-            (false, 0b01010) => if ns < 0 { lane_mask(esize) } else { 0 },
+            (false, 0b01000) => {
+                if ns > 0 {
+                    lane_mask(esize)
+                } else {
+                    0
+                }
+            }
+            (true, 0b01000) => {
+                if ns >= 0 {
+                    lane_mask(esize)
+                } else {
+                    0
+                }
+            }
+            (false, 0b01001) => {
+                if nu == 0 {
+                    lane_mask(esize)
+                } else {
+                    0
+                }
+            }
+            (true, 0b01001) => {
+                if ns <= 0 {
+                    lane_mask(esize)
+                } else {
+                    0
+                }
+            }
+            (false, 0b01010) => {
+                if ns < 0 {
+                    lane_mask(esize)
+                } else {
+                    0
+                }
+            }
             // ABS / NEG
             (false, 0b01011) => ns.wrapping_abs() as u64,
             (true, 0b01011) => ns.wrapping_neg() as u64,
@@ -1286,7 +1400,9 @@ fn indexed_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     let vd = state.read_v(rd);
 
     // FP indexed ops (opcode in {0b0001 FMLA, 0b0101 FMLS, 0b1001 FMUL, 0b1101 FMULX}? Check: opcode bit 3 = mul, bit 2 = sub, bit 0 = 1).
-    let is_fp = (opcode & 0b0011) == 0b0001 && matches!(opcode, 0b0001 | 0b0101 | 0b1001) && (u || scalar || matches!(opcode, 0b0001 | 0b0101 | 0b1001));
+    let is_fp = (opcode & 0b0011) == 0b0001
+        && matches!(opcode, 0b0001 | 0b0101 | 0b1001)
+        && (u || scalar || matches!(opcode, 0b0001 | 0b0101 | 0b1001));
     let _ = is_fp;
     let is_fp_idx = (!u && matches!(opcode, 0b0001 | 0b0101 | 0b1001)) || (u && opcode == 0b1001);
     if is_fp_idx {
@@ -1298,7 +1414,13 @@ fn indexed_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
             ((rm_lo | ((m as u32) << 4)) as usize, ((h as usize) << 1) | (l as usize))
         };
         let elem = read_lane_u(state.read_v(rm), es, idx);
-        let elems = if scalar { 1 } else if q { (128 / es) as usize } else { (64 / es) as usize };
+        let elems = if scalar {
+            1
+        } else if q {
+            (128 / es) as usize
+        } else {
+            (64 / es) as usize
+        };
         let mut res = 0u128;
         for e in 0..elems {
             let n = read_lane_u(vn, es, e);
@@ -1340,13 +1462,13 @@ fn indexed_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
             let ds = read_lane_s(vd, wide, e);
             let v = match (u, opcode) {
                 (false, 0b0010) => ds.wrapping_add(ns * ms) as u64, // SMLAL
-                (true, 0b0010) => du.wrapping_add(nu * mu),           // UMLAL
+                (true, 0b0010) => du.wrapping_add(nu * mu),         // UMLAL
                 (false, 0b0011) => signed_sat(ds as i128 + (ns as i128) * (ms as i128) * 2, wide, state.fpsr), // SQDMLAL
-                (false, 0b0110) => ds.wrapping_sub(ns * ms) as u64, // SMLSL
-                (true, 0b0110) => du.wrapping_sub(nu * mu),           // UMLSL
+                (false, 0b0110) => ds.wrapping_sub(ns * ms) as u64,                                            // SMLSL
+                (true, 0b0110) => du.wrapping_sub(nu * mu),                                                    // UMLSL
                 (false, 0b0111) => signed_sat(ds as i128 - (ns as i128) * (ms as i128) * 2, wide, state.fpsr), // SQDMLSL
-                (false, 0b1010) => (ns * ms) as u64,                  // SMULL
-                (true, 0b1010) => nu * mu,                            // UMULL
+                (false, 0b1010) => (ns * ms) as u64,                                                           // SMULL
+                (true, 0b1010) => nu * mu,                                                                     // UMULL
                 (false, 0b1011) => signed_sat((ns as i128) * (ms as i128) * 2, wide, state.fpsr), // SQDMULL
                 _ => 0,
             };
@@ -1357,7 +1479,13 @@ fn indexed_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     }
 
     // Same-width ops (MLA, MLS, MUL, SQDMULH, SQRDMULH).
-    let elems = if scalar { 1 } else if q { (128 / esize) as usize } else { (64 / esize) as usize };
+    let elems = if scalar {
+        1
+    } else if q {
+        (128 / esize) as usize
+    } else {
+        (64 / esize) as usize
+    };
     for e in 0..elems {
         let nu = read_lane_u(vn, esize, e);
         let ns = read_lane_s(vn, esize, e);
@@ -1365,9 +1493,9 @@ fn indexed_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
         let v = match (u, opcode) {
             (true, 0b0000) => du.wrapping_add(nu.wrapping_mul(mu)), // MLA
             (true, 0b0100) => du.wrapping_sub(nu.wrapping_mul(mu)), // MLS
-            (false, 0b1000) => nu.wrapping_mul(mu),                  // MUL
+            (false, 0b1000) => nu.wrapping_mul(mu),                 // MUL
             (false, 0b1100) => sqdmul_helper(ns, ms, esize, false, state.fpsr) as u64, // SQDMULH
-            (false, 0b1101) => sqdmul_helper(ns, ms, esize, true, state.fpsr) as u64,  // SQRDMULH
+            (false, 0b1101) => sqdmul_helper(ns, ms, esize, true, state.fpsr) as u64, // SQRDMULH
             _ => 0,
         };
         write_lane(&mut res, esize, e, v);
@@ -1549,9 +1677,9 @@ pub fn exec_ext(state: &mut FpState<'_>, insn: u32) -> u64 {
     let nbytes = state.read_v(rn).to_le_bytes();
     let mbytes = state.read_v(rm).to_le_bytes();
     let mut out = [0u8; 16];
-    for i in 0..datasize {
+    for (i, slot) in out.iter_mut().enumerate().take(datasize) {
         let src_i = i + imm4;
-        out[i] = if src_i < datasize {
+        *slot = if src_i < datasize {
             nbytes[src_i]
         } else {
             mbytes[src_i - datasize]
@@ -1617,11 +1745,11 @@ pub fn exec_scalar_pairwise(state: &mut FpState<'_>, insn: u32) -> u64 {
     let b = read_lane_u(vn, es, 1);
     let sz_hi = (size >> 1) & 1;
     let v = match (u, sz_hi, opcode) {
-        (true, 0, 0b01100) => fminmaxnm(fmt, a, b, true, *state.fpcr, state.fpsr),  // FMAXNMP
+        (true, 0, 0b01100) => fminmaxnm(fmt, a, b, true, *state.fpcr, state.fpsr), // FMAXNMP
         (true, 1, 0b01100) => fminmaxnm(fmt, a, b, false, *state.fpcr, state.fpsr), // FMINNMP
-        (true, 0, 0b01101) => fadd(fmt, a, b, *state.fpcr, state.fpsr),              // FADDP
-        (true, 0, 0b01111) => fminmax(fmt, a, b, true, *state.fpcr, state.fpsr),    // FMAXP
-        (true, 1, 0b01111) => fminmax(fmt, a, b, false, *state.fpcr, state.fpsr),   // FMINP
+        (true, 0, 0b01101) => fadd(fmt, a, b, *state.fpcr, state.fpsr),            // FADDP
+        (true, 0, 0b01111) => fminmax(fmt, a, b, true, *state.fpcr, state.fpsr),   // FMAXP
+        (true, 1, 0b01111) => fminmax(fmt, a, b, false, *state.fpcr, state.fpsr),  // FMINP
         _ => 0,
     };
     let _ = fp::cond_holds;

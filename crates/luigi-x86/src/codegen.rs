@@ -79,7 +79,7 @@ pub struct FaultSite {
     pub scale: u8,
     /// x86 register index `0..15` (load dest or store src), or `0xFF` for immediate store.
     pub val_reg: u8,
-    /// Access width in bytes (`1`, `2`, `4`, `8`, or `16`).
+    /// Access width in bytes: `1`, `2`, `4`, or `8`; `16` only for the atomic pair operation `CMPXCHG16B`.
     pub size: u8,
     pub is_write: bool,
     pub sign_extend: bool,
@@ -725,6 +725,16 @@ impl<'a> Emitter<'a> {
         self.r.ty(v)
     }
 
+    /// Records fault recovery metadata for one guest memory instruction.
+    fn push_fault_site(&mut self, site: FaultSite) {
+        debug_assert!(
+            site.atomic_op != 0 || site.size <= 8,
+            "non-atomic fault site with size {}",
+            site.size
+        );
+        self.fault_sites.push(site);
+    }
+
     fn size(&self, v: Value) -> Size {
         size_of_bits(self.ty(v).bits())
     }
@@ -927,7 +937,7 @@ impl<'a> Emitter<'a> {
                 let rip_offset = self.a.pos();
                 self.emit_load_at(size, d, m);
                 let next_rip_offset = self.a.pos();
-                self.fault_sites.push(FaultSite {
+                self.push_fault_site(FaultSite {
                     rip_offset,
                     next_rip_offset,
                     guest_pc,
@@ -956,7 +966,7 @@ impl<'a> Emitter<'a> {
                 let rip_offset = self.a.pos();
                 self.emit_load_at(size, d, m);
                 let next_rip_offset = self.a.pos();
-                self.fault_sites.push(FaultSite {
+                self.push_fault_site(FaultSite {
                     rip_offset,
                     next_rip_offset,
                     guest_pc,
@@ -984,7 +994,7 @@ impl<'a> Emitter<'a> {
                 let rip_offset = self.a.pos();
                 self.emit_load_at(size, d, m);
                 let next_rip_offset = self.a.pos();
-                self.fault_sites.push(FaultSite {
+                self.push_fault_site(FaultSite {
                     rip_offset,
                     next_rip_offset,
                     guest_pc,
@@ -1051,7 +1061,7 @@ impl<'a> Emitter<'a> {
                 let rip_offset = self.a.pos();
                 self.emit_store_at(size, m, val);
                 let next_rip_offset = self.a.pos();
-                self.fault_sites.push(FaultSite {
+                self.push_fault_site(FaultSite {
                     rip_offset,
                     next_rip_offset,
                     guest_pc,
@@ -1089,7 +1099,7 @@ impl<'a> Emitter<'a> {
                 let rip_offset = self.a.pos();
                 self.emit_store_at(size, m, val);
                 let next_rip_offset = self.a.pos();
-                self.fault_sites.push(FaultSite {
+                self.push_fault_site(FaultSite {
                     rip_offset,
                     next_rip_offset,
                     guest_pc,
@@ -1126,7 +1136,7 @@ impl<'a> Emitter<'a> {
                 let rip_offset = self.a.pos();
                 self.emit_store_at(size, m, val);
                 let next_rip_offset = self.a.pos();
-                self.fault_sites.push(FaultSite {
+                self.push_fault_site(FaultSite {
                     rip_offset,
                     next_rip_offset,
                     guest_pc,
@@ -1234,7 +1244,7 @@ impl<'a> Emitter<'a> {
             self.a.lock_cmpxchg16b(m);
             let next_rip_offset = self.a.pos();
             if has_fault {
-                self.fault_sites.push(FaultSite {
+                self.push_fault_site(FaultSite {
                     rip_offset,
                     next_rip_offset,
                     guest_pc,
@@ -1269,7 +1279,7 @@ impl<'a> Emitter<'a> {
             self.a.lock_cmpxchg(sz, m, Reg::R11);
             let next_rip_offset = self.a.pos();
             if has_fault {
-                self.fault_sites.push(FaultSite {
+                self.push_fault_site(FaultSite {
                     rip_offset,
                     next_rip_offset,
                     guest_pc,
@@ -1323,7 +1333,7 @@ impl<'a> Emitter<'a> {
                 }
                 let next_rip_offset = self.a.pos();
                 if has_fault {
-                    self.fault_sites.push(FaultSite {
+                    self.push_fault_site(FaultSite {
                         rip_offset,
                         next_rip_offset,
                         guest_pc,
@@ -1357,7 +1367,7 @@ impl<'a> Emitter<'a> {
                 let load_next = self.a.pos();
                 if has_fault {
                     // Initial load sets write=true so `#PF` verifies write permission upfront.
-                    self.fault_sites.push(FaultSite {
+                    self.push_fault_site(FaultSite {
                         rip_offset: load_rip,
                         next_rip_offset: load_next,
                         guest_pc,
@@ -1427,7 +1437,7 @@ impl<'a> Emitter<'a> {
                 self.a.lock_cmpxchg(sz, m, Reg::R11);
                 let next_rip_offset = self.a.pos();
                 if has_fault {
-                    self.fault_sites.push(FaultSite {
+                    self.push_fault_site(FaultSite {
                         rip_offset,
                         next_rip_offset,
                         guest_pc,
@@ -1474,7 +1484,7 @@ impl<'a> Emitter<'a> {
         self.a.lock_cmpxchg(sz, m, Reg::R11);
         let next_rip_offset = self.a.pos();
         if has_fault {
-            self.fault_sites.push(FaultSite {
+            self.push_fault_site(FaultSite {
                 rip_offset,
                 next_rip_offset,
                 guest_pc,
@@ -1533,7 +1543,7 @@ impl<'a> Emitter<'a> {
         }
         let next_rip_offset = self.a.pos();
         if has_fault {
-            self.fault_sites.push(FaultSite {
+            self.push_fault_site(FaultSite {
                 rip_offset,
                 next_rip_offset,
                 guest_pc,
@@ -1666,6 +1676,8 @@ impl<'a> Emitter<'a> {
                     self.a.mov_imm(Reg::RAX, pc, false);
                     self.a.store(Size::Q, ctx_mem(ctx::PC), Reg::RAX);
                     self.a.store_imm(Size::D, ctx_mem(ctx::EXIT_REASON), exit::CHAIN as i32);
+                    let cross_page = (pc & !0xFFF) != (self.r.entry_pc & !0xFFF);
+                    self.a.store_imm(Size::D, ctx_mem(ctx::EXIT_IMM), cross_page as i32);
                     self.a.lea_label(Reg::RAX, site);
                     self.a.store(Size::Q, ctx_mem(ctx::CHAIN_SITE), Reg::RAX);
                 }
@@ -1693,7 +1705,7 @@ impl<'a> Emitter<'a> {
                     let rip_offset = self.a.pos();
                     self.a.ud2();
                     let next_rip_offset = self.a.label_offset(done).expect("done label bound");
-                    self.fault_sites.push(FaultSite {
+                    self.push_fault_site(FaultSite {
                         rip_offset,
                         next_rip_offset,
                         guest_pc,

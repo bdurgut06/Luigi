@@ -33,6 +33,8 @@ pass before moving on.
 - Shared code-cache memslot (host RW, VM RX), `TRANSLATE` exit protocol, trace ring buffer, panic reporting
 - Host JIT serving translation requests from the VM
 - **Exit:** M2 tests pass when executed inside KVM.
+- **Status: done.** All 6,636 vectors pass inside KVM, optimized, unoptimized and with one register
+  (`cargo xtask test --kvm`).
 
 ## M4: arm64 system architecture
 - EL0/EL1, exception entry/return, `VBAR`, `ESR`/`FAR`, `SPSR`/`ELR`
@@ -42,16 +44,24 @@ pass before moving on.
 - Generic timer, `WFI`
 - `luigi-harness` with minimal PL011 UART + timer + GIC stub
 - **Exit:** `kvm-unit-tests` (arm) core tests pass; a bare-metal kernel with MMU enabled runs.
+- **Status:** implemented; exit criterion partly open. The seven bare-metal programs that
+  `crates/luigi-harness/tests/m4_system.rs` runs from `tests/baremetal/m4/` pass, four of them with the MMU on.
+  `kvm-unit-tests` has never been run: there is no xtask or test for it, so that half of the criterion is not checked.
 
 ## M5: FP and AdvSIMD
 - Scalar FP, AdvSIMD integer and FP, FPCR/FPSR semantics, NaN fixups
 - Crypto and CRC32 instructions
 - **Exit:** FP/SIMD test vectors pass bit-exactly against hardware/QEMU reference.
+- **Status: done for the vector set.** The FP/AdvSIMD/crypto vectors, generated with `qemu-aarch64`, pass
+  bit-exactly in the interpreter, the hosted JIT and KVM.
 
 ## M6: QEMU integration and Linux boot
 - `accel/luigi` patch series, C ABI, memory listener, MMIO exits
 - GICv3 via QEMU (CPU interface exits), PSCI, reset, state sync
 - **Exit:** unmodified arm64 Linux boots to a shell on `-M virt -accel luigi` with virtio-blk/net, single vCPU.
+- **Status: done.** `cargo xtask linux-boot` boots Alpine's unmodified 6.12 kernel with virtio-blk and virtio-net,
+  single vCPU, once with `rdinit=/bin/sh` and once through Alpine's own `/init`; it checks every step's exit status,
+  a disk write/readback, fork/exec stress and poweroff. Network traffic is not tested, only that `eth0` appears.
 
 ## M7: SMP
 - Multiple vCPUs, shared code cache with safe invalidation, IPIs, TLB shootdown (ADR-011: checkpoint polling,
@@ -88,3 +98,10 @@ These are aspirational and will be revised after M2/M3 measurements.
 | Linux boot to shell vs TCG | ≥ 2× faster |
 | Steady-state integer code vs native x86 equivalent | within 2–3× |
 | Translation speed | < 20 µs per average block |
+
+**Measured (2026-12-22, Ryzen 7 8845HS, QEMU 10.2.0, 1 vCPU, 512 MiB, same machine config):** Alpine boot to
+shell takes 2.7 s with Luigi against 1.3 s with TCG, so the "≥ 2× faster" boot target is **not met**; before the
+fixes for issue #8 it took 39.6 s. Profiling ruled out the FP/SIMD/crypto helpers: the time went to re-sorting the
+fault table on every translation, chaining that stopped after 2048 links, JIT flushes caused by a VIPT `CTR_EL0`,
+and exits for already translated blocks. What remains (profiled build, approximate): 1.15 s translating about
+73,000 blocks (16 µs each), 0.9 s guest code, 0.2 s MMIO exits. 50 fork+exec: Luigi 1.0 s, TCG 0.2 s.

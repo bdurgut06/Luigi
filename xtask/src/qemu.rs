@@ -22,8 +22,7 @@ pub fn qemu(root: &Path, target_dir: &Path, profile: Profile) -> Result {
     }
 
     if !qemu_build.join("build.ninja").is_file() {
-        fs::create_dir_all(&qemu_build)
-            .map_err(|e| format!("cannot create {}: {e}", qemu_build.display()))?;
+        fs::create_dir_all(&qemu_build).map_err(|e| format!("cannot create {}: {e}", qemu_build.display()))?;
         let mut cfg = Command::new(qemu_src.join("configure"));
         cfg.current_dir(&qemu_build)
             .arg("--target-list=aarch64-softmmu")

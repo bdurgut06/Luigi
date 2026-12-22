@@ -141,6 +141,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "luigi-mmu",
+ "luigi-testvec",
  "luigi-vmm",
 ]
 
@@ -152,6 +153,7 @@ dependencies = [
  "luigi-ir",
  "luigi-jit",
  "luigi-mmu",
+ "luigi-testvec",
  "luigi-vmm",
  "luigi-x86",
 ]

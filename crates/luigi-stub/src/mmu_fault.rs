@@ -3,12 +3,14 @@
 use core::sync::atomic::Ordering;
 
 use luigi_mmu::proto::{
-    ExitCmd, FAULT_ATOMIC_CMPXCHG, FAULT_ATOMIC_CMPXCHG8B, FAULT_ATOMIC_CMPXCHG16B, FAULT_ATOMIC_CMPXCHG_SET_ZF,
+    ExitCmd, FAULT_ATOMIC_CMPXCHG, FAULT_ATOMIC_CMPXCHG_SET_ZF, FAULT_ATOMIC_CMPXCHG8B, FAULT_ATOMIC_CMPXCHG16B,
     FAULT_ATOMIC_NONE, FAULT_ATOMIC_XADD, FAULT_ATOMIC_XCHG, FAULT_IMM, FAULT_NO_REG, FAULT_PAIR_VA_IN_SLOT,
     FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, PSTATE_PAN, SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent,
     VcpuPrivState,
 };
-use luigi_mmu::views::{in_window, kernel_va_to_x86, pa_to_physmap, user_va_to_x86};
+use luigi_mmu::views::{
+    CODE_EL0_VA_BASE, CTRL_FAULT_HALF_SIZE, in_window, kernel_va_to_x86, pa_to_physmap, user_va_to_x86,
+};
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, WalkFault, WalkFaultKind, walk};
 
 use crate::arch::{SEL_KERNEL_CS, SEL_KERNEL_DS, host_exit, rdtsc, read_cr2};
@@ -17,8 +19,10 @@ use crate::sysreg;
 use crate::trap::TrapFrame;
 
 fn find_fault_entry(priv_state: &VcpuPrivState, rip: u64) -> Option<luigi_mmu::proto::FaultEntry> {
-    let count = priv_state.fault_count.load(Ordering::Acquire) as usize;
-    let base = priv_state.fault_table_va as *const luigi_mmu::proto::FaultEntry;
+    // EL0 code lives at and above `CODE_EL0_VA_BASE`; each EL has its own sorted half.
+    let el = if rip >= CODE_EL0_VA_BASE { 0usize } else { 1usize };
+    let count = priv_state.fault_count[el].load(Ordering::Acquire) as usize;
+    let base = (priv_state.fault_table_va + (el * CTRL_FAULT_HALF_SIZE) as u64) as *const luigi_mmu::proto::FaultEntry;
     let mut lo = 0usize;
     let mut hi = count;
     while lo < hi {
@@ -169,6 +173,32 @@ fn inject_data_abort(
     frame.rflags = 0x002;
 }
 
+/// Raises an alignment fault and returns true if `entry` is an unaligned atomic access.
+fn abort_unaligned_atomic(
+    priv_state: &mut VcpuPrivState,
+    frame: &mut TrapFrame,
+    entry: &luigi_mmu::proto::FaultEntry,
+    va: u64,
+    is_write: bool,
+) -> bool {
+    if entry.atomic_op == FAULT_ATOMIC_NONE || (va & (entry.size as u64 - 1)) == 0 {
+        return false;
+    }
+    inject_data_abort(
+        priv_state,
+        frame,
+        va,
+        entry.guest_pc,
+        is_write,
+        WalkFault {
+            kind: WalkFaultKind::Alignment,
+            level: 1,
+        }
+        .fsc(),
+    );
+    true
+}
+
 /// Completes a guest memory access byte-by-byte when it crosses a page boundary or hits `#GP`/`int 0x80`.
 fn emulate_slow_access(
     priv_state: &mut VcpuPrivState,
@@ -180,6 +210,10 @@ fn emulate_slow_access(
 ) {
     let is_write = (entry.flags & FAULT_WRITE) != 0;
     let size = entry.size;
+    // Alignment faults take priority over translation faults.
+    if abort_unaligned_atomic(priv_state, frame, entry, va, is_write) {
+        return;
+    }
     let pan = (priv_state.pstate & PSTATE_PAN) != 0 && !unpriv;
     let cfg = mmu_cfg(priv_state);
     let kind = if is_write { AccessKind::Write } else { AccessKind::Read };
@@ -200,6 +234,18 @@ fn emulate_slow_access(
         };
 
         let is_writable_ram = priv_state.is_ram_writable(walk_res.pa, size as u64);
+
+        if entry.atomic_op != FAULT_ATOMIC_NONE {
+            // Aligned atomics never cross a page. Devices and read-only RAM cannot perform them.
+            if !is_writable_ram {
+                inject_data_abort(priv_state, frame, va, entry.guest_pc, is_write, FSC_UNSUPPORTED_ATOMIC);
+                return;
+            }
+            complete_atomic_physmap(frame, entry, walk_res.pa);
+            frame.rip = entry.next_rip;
+            return;
+        }
+
         let is_any_ram = priv_state.is_ram(walk_res.pa, size as u64);
 
         // Cache single-page RAM translations for `LDTR`/`STTR` in the software TLB.
@@ -210,34 +256,6 @@ fn emulate_slow_access(
             let host_page = pa_to_physmap(walk_res.pa & !0xFFF);
             // SAFETY: `idx < 256` inside the dedicated 4 KiB `CTRL_OFF_SOFT_TLB` page.
             unsafe { table.add(idx).write(SoftTlbEntry { tag, host_page }) };
-        }
-
-        if entry.atomic_op != FAULT_ATOMIC_NONE && is_writable_ram {
-            if (entry.atomic_op == FAULT_ATOMIC_CMPXCHG16B && (walk_res.pa & 15) != 0)
-                || (entry.atomic_op == FAULT_ATOMIC_CMPXCHG8B && (walk_res.pa & 7) != 0)
-            {
-                inject_data_abort(
-                    priv_state,
-                    frame,
-                    va,
-                    entry.guest_pc,
-                    true,
-                    WalkFault {
-                        kind: WalkFaultKind::Alignment,
-                        level: 1,
-                    }
-                    .fsc(),
-                );
-                return;
-            }
-            complete_atomic_physmap(frame, entry, walk_res.pa);
-            frame.rip = entry.next_rip;
-            return;
-        }
-        if entry.atomic_op != FAULT_ATOMIC_NONE && !is_any_ram {
-            // Devices cannot do atomics, and this path would turn one into a plain (up to 16-byte) store.
-            inject_data_abort(priv_state, frame, va, entry.guest_pc, true, FSC_UNSUPPORTED_ATOMIC);
-            return;
         }
 
         if if is_write { is_writable_ram } else { is_any_ram } {
@@ -268,6 +286,7 @@ fn emulate_slow_access(
     }
 
     // Cross-page access: walk and transfer byte-by-byte.
+    debug_assert_eq!(entry.atomic_op, FAULT_ATOMIC_NONE);
     let val_out = if is_write {
         store_value_from_frame(frame, entry)
     } else {
@@ -326,6 +345,9 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
 
     let va = reconstruct_va(frame, &entry);
     let is_write = (entry.flags & FAULT_WRITE) != 0;
+    if abort_unaligned_atomic(priv_state, frame, &entry, va, is_write) {
+        return;
+    }
     let mmu_on = priv_state.active_mmu != 0;
     let el = priv_state.active_el;
     let cfg = mmu_cfg(priv_state);
@@ -340,7 +362,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
             };
             // SAFETY: single-vCPU stub with IF=0.
             let shadow = unsafe { shadow::get() };
-            let (root, pcid) = shadow.active_root(false, 1, 0, 0);
+            let (root, pcid) = shadow.active_root(false, 1, 0, 0, 0);
             shadow.map_leaf(root, va, gpa, !ro, false, false, false);
             shadow.load_cr3(root, pcid);
             return; // Retry the faulting instruction natively!
@@ -372,9 +394,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
 
     // If not RAM (MMIO), write to ROM, or crosses a 4 KiB page boundary, emulate on the slow path.
     let ro = priv_state.is_ram_readonly(walk_res.pa);
-    if !priv_state.is_ram(walk_res.pa, entry.size as u64)
-        || (is_write && ro)
-        || (va & 0xFFF) + entry.size as u64 > 4096
+    if !priv_state.is_ram(walk_res.pa, entry.size as u64) || (is_write && ro) || (va & 0xFFF) + entry.size as u64 > 4096
     {
         emulate_slow_access(priv_state, frame, &entry, va, el, false);
         return;
@@ -411,8 +431,12 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
 
     // SAFETY: single-vCPU stub with IF=0.
     let shadow = unsafe { shadow::get() };
-    let (root, pcid) = shadow.active_root(true, el, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
+    let (root, pcid) = shadow.active_root(true, el, priv_state.tcr_el1, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
     shadow.map_leaf(root, x86_va, gpa, writable, el == 0, use_2m, el0_acc_in_kernel);
+    if el == 1 && (va & (1u64 << 55)) == 0 {
+        // EL1 mapped a TTBR0 low-half address through the kernel root; TTBR0/ASID changes must flush it.
+        shadow.kernel_low_used = true;
+    }
     // A flush earlier in this block invalidates user root slots, so `active_root` may pick a different slot than the
     // one that is loaded. Load it, or the retried access would keep faulting on the old root.
     shadow.load_cr3(root, pcid);
@@ -475,11 +499,13 @@ fn complete_atomic_physmap(frame: &mut TrapFrame, entry: &luigi_mmu::proto::Faul
             }
             FAULT_ATOMIC_CMPXCHG | FAULT_ATOMIC_CMPXCHG_SET_ZF => {
                 let (old, ok) = match entry.size {
-                    1 => match (*(va as *const AtomicU8)).compare_exchange(exp as u8, src as u8, AO::SeqCst, AO::SeqCst)
-                    {
-                        Ok(v) => (v as u64, true),
-                        Err(v) => (v as u64, false),
-                    },
+                    1 => {
+                        match (*(va as *const AtomicU8)).compare_exchange(exp as u8, src as u8, AO::SeqCst, AO::SeqCst)
+                        {
+                            Ok(v) => (v as u64, true),
+                            Err(v) => (v as u64, false),
+                        }
+                    }
                     2 => match (*(va as *const AtomicU16)).compare_exchange(
                         exp as u16,
                         src as u16,
@@ -513,15 +539,11 @@ fn complete_atomic_physmap(frame: &mut TrapFrame, entry: &luigi_mmu::proto::Faul
             FAULT_ATOMIC_CMPXCHG8B => {
                 let expected = (frame.rax as u32 as u64) | ((frame.rdx as u32 as u64) << 32);
                 let desired = (frame.rbx as u32 as u64) | ((frame.rcx as u32 as u64) << 32);
-                let (old, ok) = match (*(va as *const AtomicU64)).compare_exchange(
-                    expected,
-                    desired,
-                    AO::SeqCst,
-                    AO::SeqCst,
-                ) {
-                    Ok(v) => (v, true),
-                    Err(v) => (v, false),
-                };
+                let (old, ok) =
+                    match (*(va as *const AtomicU64)).compare_exchange(expected, desired, AO::SeqCst, AO::SeqCst) {
+                        Ok(v) => (v, true),
+                        Err(v) => (v, false),
+                    };
                 frame.rax = old as u32 as u64;
                 frame.rdx = old >> 32;
                 if ok {

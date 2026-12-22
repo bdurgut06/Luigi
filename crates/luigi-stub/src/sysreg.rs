@@ -7,7 +7,7 @@ use luigi_mmu::proto::{
     sysreg,
 };
 use luigi_mmu::views::pa_to_physmap;
-use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, SCTLR_M, SCTLR_SPAN, par_el1, walk};
+use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, SCTLR_M, SCTLR_SPAN, TCR_A1, par_el1, walk};
 
 use crate::arch::{host_exit, rdtsc};
 use crate::shadow::{self, PhysmapReader};
@@ -195,6 +195,30 @@ pub fn take_exception(priv_state: &mut VcpuPrivState, vec_offset: u64, esr: u64,
         a: esr,
         b: ret_pc,
     });
+}
+
+/// Takes an Instruction Abort at `pc`, or reports an exception whose handler vector is itself `pc`.
+pub fn take_insn_abort(priv_state: &mut VcpuPrivState, pc: u64, el: u8, fsc: u64) {
+    let ec: u64 = if el == 0 { 0x20 } else { 0x21 };
+    let esr = (ec << 26) | (1 << 25) | (fsc & 0x3F);
+    let off = sync_vec_offset(priv_state);
+    if off == 0x200 && priv_state.vbar_el1.wrapping_add(off) == pc {
+        // The original exception's vector fetch aborts to the same vector: report it before overwriting
+        // `esr_el1`/`elr_el1` with this abort.
+        let orig_esr = priv_state.esr_el1;
+        let orig_elr = priv_state.elr_el1;
+        let orig_pc = match (orig_esr >> 26) & 0x3F {
+            0x15..=0x17 => orig_elr.wrapping_sub(4),
+            _ => orig_elr,
+        };
+        priv_state.exit_arg[0] = orig_pc;
+        priv_state.exit_arg[1] = orig_esr;
+        priv_state.exit_arg[2] = orig_elr;
+        host_exit(priv_state, ExitCmd::Undeliverable);
+        return;
+    }
+    priv_state.far_el1 = pc;
+    take_exception(priv_state, off, esr, pc);
 }
 
 /// Takes an Undefined Instruction exception on the instruction at `pc`.
@@ -483,17 +507,34 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 let shadow = unsafe { shadow::get() };
                 shadow.unpatch_all_chains();
                 shadow::clear_lookup(priv_state.el0_lookup_va);
+                if shadow.kernel_low_used {
+                    shadow.flush_kernel();
+                }
             }
         }
         sysreg::TTBR1_EL1 => {
             let old = priv_state.ttbr1_el1;
             priv_state.ttbr1_el1 = val;
             if old != val {
+                // Compare the base (bits 47:1), ignoring the ASID field (bits 63:48) and the CnP bit (bit 0).
+                let old_base = old & 0x0000_FFFF_FFFF_FFFE;
+                let new_base = val & 0x0000_FFFF_FFFF_FFFE;
                 // SAFETY: single-vCPU stub with IF=0.
                 let shadow = unsafe { shadow::get() };
-                shadow.unpatch_all_chains();
-                shadow.flush_kernel();
-                shadow::clear_lookup(priv_state.el1_lookup_va);
+                if old_base != new_base {
+                    shadow.unpatch_all_chains();
+                    shadow.flush_kernel();
+                    shadow::clear_lookup(priv_state.el1_lookup_va);
+                } else if (priv_state.tcr_el1 & TCR_A1) != 0 && ((old ^ val) >> 48) != 0 {
+                    // Linux writes TTBR1 on every context switch just to change the ASID when TCR_EL1.A1=1;
+                    // treat an ASID-only change like a TTBR0 change.
+                    shadow::clear_soft_tlb(priv_state.soft_tlb_va);
+                    shadow.unpatch_all_chains();
+                    shadow::clear_lookup(priv_state.el0_lookup_va);
+                    if shadow.kernel_low_used {
+                        shadow.flush_kernel();
+                    }
+                }
             }
         }
         sysreg::TCR_EL1 => {

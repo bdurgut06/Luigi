@@ -11,10 +11,13 @@ use core::sync::atomic::Ordering;
 
 use luigi_helpers as _;
 use luigi_mmu::proto::{
-    CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, TRACE_TRANSLATE, TRANSLATE_INSN_ABORT,
-    TRANSLATE_OK, TraceEvent, VcpuPrivState,
+    BlockMapEntry, CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, TRACE_TRANSLATE,
+    TRANSLATE_INSN_ABORT, TRANSLATE_OK, TraceEvent, VcpuPrivState, block_map_index, block_pa_key, fp_enabled,
 };
-use luigi_mmu::views::{EL0_HELPER_VA, KERNEL_GS_BASE, PRIV_VA, USER_GS_BASE, USER_TBI_MASK};
+use luigi_mmu::views::{
+    BLOCK_MAP_VA, EL0_HELPER_VA, EL0_LOOKUP_RW_VA, EL0_LOOKUP_VA, KERNEL_GS_BASE, PRIV_VA, USER_GS_BASE, USER_TBI_MASK,
+};
+use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, walk};
 
 mod arch;
 mod mmu_fault;
@@ -131,6 +134,25 @@ fn lookup_pc(lookup_va: u64, pc: u64) -> Option<u64> {
     if entry_pc == pc && host != 0 { Some(host) } else { None }
 }
 
+/// Writes `(pc, host)` into the lookup table, using the supervisor alias for the EL0 table.
+fn lookup_store(lookup_va: u64, pc: u64, host: u64) {
+    if !pc.is_multiple_of(4) {
+        return;
+    }
+    let target = if lookup_va == EL0_LOOKUP_VA {
+        EL0_LOOKUP_RW_VA
+    } else {
+        lookup_va
+    };
+    let idx = ((pc >> 2) & 4095) as usize;
+    let ptr = target as *mut u64;
+    // SAFETY: `target` is the supervisor-writable alias of a lookup table holding 4096 16-byte entries.
+    unsafe {
+        ptr.add(idx * 2).write(pc);
+        ptr.add(idx * 2 + 1).write(host);
+    }
+}
+
 /// Looks up `pc`, requesting a translation from the host JIT on miss.
 ///
 /// Returns `Some(code_va)` to execute, or `None` if an Instruction Abort was injected (caller should re-loop).
@@ -138,6 +160,44 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
     let lookup_va = if el == 0 { ps.el0_lookup_va } else { ps.el1_lookup_va };
     if let Some(host) = lookup_pc(lookup_va, pc) {
         return Some(host);
+    }
+
+    // Before exiting, try the shared block map. The walk runs on every hit so execute-permission checks
+    // (P-1) are still enforced against the current page tables, exactly as the host translate path does.
+    if pc.is_multiple_of(4) {
+        let cfg = MmuConfig {
+            sctlr: ps.sctlr_el1,
+            tcr: ps.tcr_el1,
+            ttbr0: ps.ttbr0_el1,
+            ttbr1: ps.ttbr1_el1,
+            mair: ps.mair_el1,
+        };
+        let mmu_on = cfg.mmu_enabled();
+        let tbi = cfg.tbi0();
+        let pa = if mmu_on {
+            let ctx = AccessCtx {
+                el,
+                unpriv: false,
+                pan: false,
+                kind: AccessKind::Fetch,
+            };
+            let reader = shadow::PhysmapReader { priv_state: ps };
+            walk(&cfg, pc, ctx, &reader).ok().map(|w| w.pa)
+        } else {
+            Some(pc & 0x0000_FFFF_FFFF_FFFF)
+        };
+        if let Some(pa) = pa {
+            let fp_en = fp_enabled(ps.cpacr_el1, el);
+            let pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en);
+            let idx = block_map_index(pc, pa_key);
+            // SAFETY: `BLOCK_MAP_VA` is a page-aligned supervisor-mapped control region with
+            // `BLOCK_MAP_ENTRIES` entries.
+            let entry = unsafe { (BLOCK_MAP_VA as *const BlockMapEntry).add(idx).read() };
+            if entry.host != 0 && entry.pc == pc && entry.pa_key == pa_key {
+                lookup_store(lookup_va, pc, entry.host);
+                return Some(entry.host);
+            }
+        }
     }
 
     ps.exit_arg[0] = pc;
@@ -159,11 +219,7 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
         }
         TRANSLATE_INSN_ABORT => {
             let fsc = ps.exit_res[1];
-            let ec: u64 = if el == 0 { 0x20 } else { 0x21 };
-            let esr = (ec << 26) | (1 << 25) | (fsc & 0x3F);
-            ps.far_el1 = pc;
-            let off = sysreg::sync_vec_offset(ps);
-            sysreg::take_exception(ps, off, esr, pc);
+            sysreg::take_insn_abort(ps, pc, el, fsc);
             None
         }
         _ => {
@@ -255,7 +311,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         // Switch CR3 and GS.base for the active address-space view.
         // SAFETY: single-vCPU stub with IF=0.
         let shadow = unsafe { shadow::get() };
-        let (root_pa, pcid) = shadow.active_root(mmu_on, el, ps.ttbr0_el1, ps.ttbr1_el1);
+        let (root_pa, pcid) = shadow.active_root(mmu_on, el, ps.tcr_el1, ps.ttbr0_el1, ps.ttbr1_el1);
         shadow.load_cr3(root_pa, pcid);
 
         if mmu_on && el == 0 {
@@ -304,11 +360,12 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 let epoch = shadow::jit_epoch();
                 if let Some(target_va) = resolve_block(ps, exit_pc, el) {
                     // Only patch chains when the target stays in the same EL/view, and when translating it did not
-                    // reset the code cache (`site` would then point into new code).
+                    // reset the code cache (`site` would then point into new code). `imm != 0` marks cross-page
+                    // chains, the only ones that need recording for later unlinking.
                     if shadow::jit_epoch() == epoch {
                         // SAFETY: single-vCPU stub with IF=0.
                         let shadow = unsafe { shadow::get() };
-                        shadow.patch_chain(site, target_va);
+                        shadow.patch_chain(site, target_va, imm != 0);
                     }
                     next_code_va = Some(target_va);
                 }
@@ -377,11 +434,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                     }
                 }
                 EXC_INSN_ABORT => {
-                    let ec: u64 = if el == 0 { 0x20 } else { 0x21 };
-                    let esr = (ec << 26) | (1 << 25) | 0x07;
-                    ps.far_el1 = exit_pc;
-                    let off = sysreg::sync_vec_offset(ps);
-                    sysreg::take_exception(ps, off, esr, exit_pc);
+                    sysreg::take_insn_abort(ps, exit_pc, el, 0x07);
                 }
                 EXC_ERET => sysreg::handle_eret(ps, exit_pc),
                 EXC_MRS => sysreg::handle_mrs(ps, exit_pc, imm),

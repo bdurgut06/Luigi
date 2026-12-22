@@ -64,6 +64,7 @@ impl Drop for PageBuf {
 #[test]
 #[ignore = "requires /dev/kvm"]
 fn c_abi_lifecycle_mmio_sysreg_irq_psci() {
+    let _watchdog = luigi_testvec::watchdog::Watchdog::new("c_abi_kvm");
     assert_eq!(luigi_abi_version(), LUIGI_ABI_VERSION);
 
     let cfg = LuigiVmConfig {
@@ -116,15 +117,15 @@ fn c_abi_lifecycle_mmio_sysreg_irq_psci() {
         irq_handler,
     );
 
-    // SAFETY: `ram` and `rom` outlive `vm` mappings.
     assert_eq!(
+        // SAFETY: `vm` is live, and `ram.ptr` points to `ram.len` mapped bytes that outlive the VM.
         unsafe { luigi_mem_map(vm, ram_base, ram.ptr, ram.len as u64, 0) },
         0,
         "mem_map ram failed: {}",
         last_err()
     );
-    // SAFETY: `rom` is mapped read-only and outlives `vm`.
     assert_eq!(
+        // SAFETY: `vm` is live, and `rom.ptr` points to `rom.len` mapped bytes that outlive the VM.
         unsafe { luigi_mem_map(vm, rom_base, rom.ptr, rom.len as u64, LUIGI_MEM_READONLY) },
         0,
         "mem_map rom failed: {}",
@@ -167,8 +168,8 @@ fn c_abi_lifecycle_mmio_sysreg_irq_psci() {
 
     let mut exit = LuigiExit::default();
     for _ in 0..16 {
-        // SAFETY: valid pointers.
         assert_eq!(
+            // SAFETY: `vcpu` and `exit` are valid pointers that outlive the call.
             unsafe { luigi_vcpu_run(vcpu, &mut exit) },
             0,
             "luigi_vcpu_run failed: {}",

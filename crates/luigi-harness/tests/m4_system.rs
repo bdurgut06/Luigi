@@ -8,6 +8,7 @@ use std::process::Command;
 
 use luigi_harness::devices::HarnessDevices;
 use luigi_harness::elf;
+use luigi_testvec::watchdog::Watchdog;
 use luigi_vmm::{Machine, MachineConfig, StopReason};
 
 const RAM_BASE: u64 = 0x4000_0000;
@@ -58,6 +59,7 @@ fn build_kernel(name: &str) -> PathBuf {
 }
 
 fn run_kernel(name: &str, expected_banner: &str) -> String {
+    let _watchdog = Watchdog::new(name);
     let elf_path = build_kernel(name);
     let bytes = std::fs::read(&elf_path).expect("cannot read compiled kernel ELF");
     let image = elf::parse(&bytes).expect("invalid ELF");
@@ -94,6 +96,12 @@ fn run_kernel(name: &str, expected_banner: &str) -> String {
         "{name} missing `{expected_banner}`; UART:\n{uart}"
     );
     uart
+}
+
+#[test]
+#[ignore = "requires /dev/kvm and clang+lld"]
+fn m4_asid_a1_cow() {
+    run_kernel("asid_a1_cow", "ASID_A1_COW_PASS");
 }
 
 #[test]

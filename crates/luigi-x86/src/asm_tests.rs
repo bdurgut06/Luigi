@@ -257,8 +257,12 @@ fn instruction_forms() {
         ("lock xadd [rcx], edx", &|a| {
             a.lock_xadd(Size::D, Mem::base(Reg::RCX, 0), Reg::RDX)
         }),
-        ("xchg [rcx], rdx", &|a| a.xchg_mr(Size::Q, Mem::base(Reg::RCX, 0), Reg::RDX)),
-        ("xchg [rcx], dil", &|a| a.xchg_mr(Size::B, Mem::base(Reg::RCX, 0), Reg::RDI)),
+        ("xchg [rcx], rdx", &|a| {
+            a.xchg_mr(Size::Q, Mem::base(Reg::RCX, 0), Reg::RDX)
+        }),
+        ("xchg [rcx], dil", &|a| {
+            a.xchg_mr(Size::B, Mem::base(Reg::RCX, 0), Reg::RDI)
+        }),
         ("push r12", &|a| a.push(Reg::R12)),
         ("pop rbx", &|a| a.pop(Reg::RBX)),
         ("mfence", &|a| a.mfence()),

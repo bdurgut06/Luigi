@@ -17,6 +17,7 @@ luigi-vmm.workspace = true
 [dev-dependencies]
 libc.workspace = true
 luigi-mmu.workspace = true
+luigi-testvec.workspace = true
 
 [lints]
 workspace = true

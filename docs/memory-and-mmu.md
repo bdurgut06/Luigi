@@ -39,9 +39,10 @@ Useful facts about Linux arm64 (48-bit VA, 4 KiB pages):
 ## 3. Solution: two address-space views + a reserved window
 
 Luigi builds **two kinds of x86 address spaces** (separate CR3 roots, PCID-tagged) and uses the **GS segment base**
-to relocate guest addresses. In 64-bit mode, `gs:[ea]` accesses linear address `GS.base + ea (mod 2^64)`. The
-canonical check applies to the final address, so a GS base can shift a guest range into or out of the canonical
-area.
+to relocate guest addresses. In 64-bit mode, `gs:[ea]` accesses linear address `GS.base + ea (mod 2^64)`. On the
+tested Zen 4 host (Ryzen 7 8845HS), the canonical check applies to the offset `ea` as well as the final address: a
+GS-relative access raises `#GP` when `ea` is non-canonical, even if `GS.base + ea` is canonical. Other CPUs were
+not tested. A GS base can still shift a guest range into or out of the canonical area.
 
 ```
 x86 linear address space (both views)
@@ -95,7 +96,7 @@ x86 = t + Bu        Bu = W - 2^47 = 0xFFFF_8020_0000_0000   (in GS.base)
 | arm64 VA | x86 result |
 |---|---|
 | TTBR0 `[2^47, 2^48)` (PIE binaries, heap, mmap, stack) | canonical: upper half above the window, wrapping into the first 128 GiB of the lower half |
-| TTBR0 `[0, 2^47 − W)` (low binaries, Go, …) | canonical lower half |
+| TTBR0 `[0, 2^47 − W)` (low binaries, Go, …) | final address canonical lower half, but offset non-canonical → `#GP` slow path on Zen 4 (correct, slow) |
 | TTBR0 `[0x0000_7FE0_0000_0000, 0x0000_8000_0000_0000)` (128 GiB just below 128 TiB) | non-canonical → slow path (the **user hole**) |
 | Any address with bits 55:48 ≠ 0 (TTBR1 addresses, garbage) | non-canonical → slow path |
 
@@ -190,13 +191,15 @@ When the vCPU needs a translation for `(view, ASID, EL, PC)`, the host:
    for EL0-writable pages, and `WXN`.
 3. On failure, it installs a lookup entry that raises an **Instruction Abort** (with the right fault status) at
    that PC instead of running code.
-4. On success, it reuses an existing translation for that **physical** page if one exists, and otherwise
+4. On success, it reuses an existing translation for that PC and **physical** address if one exists, and otherwise
    translates.
 
-Translations are keyed by physical address + translation-relevant state. **Lookup entries** (VA → translation) are
-per `(view, ASID, EL)` and are dropped by `TLBI`, so the next execution re-walks and re-checks permissions. Blocks
-never cross a guest page, so one check covers a block. Direct chains are only kept between blocks whose VA→PA
-assumptions are both still valid: a TLBI on either page unlinks the chain.
+Translations are keyed by `(guest PC, guest PA, EL, MMU enabled, TBI0, FPEN)`. **Lookup entries** (VA →
+translation) are per `(view, ASID, EL)` and are dropped by `TLBI`, so the next execution re-walks and re-checks
+permissions. Blocks never cross a guest page, so one check covers a block. Same-page direct chains are never
+unlinked; cross-page chains are recorded and unlinked on `TLBI`, `TTBR` and other translation-state changes. On a
+lookup miss the stub walks the guest page tables and probes the shared direct-mapped block map (`BlockMapEntry` in
+`crates/luigi-mmu/src/proto.rs`) before taking a `TRANSLATE` exit.
 
 ### 4.6 Rings and hardware protection
 
@@ -217,10 +220,12 @@ EL changes:
 
 ## 5. Fault handling paths (all inside the VM, no host exit)
 
+Fault metadata is appended per EL (each EL half is sorted by host RIP, and the stub binary-searches it).
+
 | x86 fault | Meaning | Handling |
 |---|---|---|
 | `#PF`, not present, guest area | Shadow entry missing | Walk the arm64 tables of the view's regime → install the x86 PTE (4 KiB, or 2 MiB/1 GiB when an arm64 block maps contiguous RAM) and retry, or inject a Data Abort |
-| `#PF`, write to RO | Guest write to RO page, **or** write to a page that has translations (SMC, §8) | Permission fault, or invalidate and retry |
+| `#PF`, write to RO | Guest write to RO page | Permission fault |
 | `#GP` in translated code | Non-canonical: cross-half, user hole, guard hole, tagged | Decode via **fault metadata** (host RIP → access descriptor written by the JIT), compute the real VA, walk the correct regime with the correct EL permissions, access via physmap, write back the register, resume |
 | `#PF` in the window from guest code | Should be impossible | Luigi bug: dump state, stop the VM |
 
@@ -230,7 +235,8 @@ address must be the arm64 VA.
 ## 6. TLB maintenance & ASIDs
 
 - Luigi advertises **8-bit ASIDs** (`ID_AA64MMFR0_EL1.ASIDBits = 0`). Each active ASID gets a user-view root with
-  its own **PCID**, so `TTBR0` writes are a no-flush CR3 switch. Roots are recycled LRU.
+  its own **PCID**, so `TTBR0` writes are a no-flush CR3 switch. Roots are recycled LRU. The ASID comes from the TTBR
+  selected by `TCR_EL1.A1`: the top byte of `TTBR1_EL1` when `A1 = 1` (as Linux uses), otherwise of `TTBR0_EL1`.
 - One kernel-view root per distinct `TTBR1` value (Linux uses one).
 - `ID_AA64PFR0_EL1.CSV3 = 1` is advertised, so the guest kernel does not enable KPTI, which would double its
   address-space switches.
@@ -279,14 +285,13 @@ yielding. `DMB` does not wait, because the architecture does not require it to.
 
 ## 8. Self-modifying code and DMA
 
-- Pages with translations are **write-protected in every shadow view where they appear**. The stub keeps a
-  reverse map PA → shadow PTEs, so aliases are covered, and software-TLB entries carry a "code page" bit. A write
-  faults, the host invalidates the affected translations, the page is unprotected, and the store retries.
-- Pages that are written and executed constantly (guest JITs, for example JavaScript engines) are marked
-  *volatile*. Their translations check a content hash at entry instead of relying on write protection.
+- Guest code changes are invalidated only through `IC IVAU`/`IC IALLU`, which the stub sends to the host as an
+  `INVALIDATE` exit. Code pages are not write-protected yet; write protection, a reverse PA → shadow map and a
+  content-hash path for frequently rewritten code are planned.
 - **DMA by QEMU devices** writes guest RAM from the host and is invisible to the VM's page tables. Luigi
-  advertises `CTR_EL0.DIC = 0`, so guests must issue `IC IVAU`/`IC IALLU`, which Luigi uses to invalidate. As a
-  second line of defense, QEMU's DMA write notifications for code pages will be checked during M6.
+  advertises `CTR_EL0` with `DIC = 0`, `IminLine = 10` (4 KiB) and PIPT (`L1Ip = 3`), so guests must issue
+  `IC IVAU`/`IC IALLU`, which Luigi uses to invalidate. QEMU's DMA write notifications for code pages are not
+  handled yet.
 
 ## 9. Unaligned and special accesses
 

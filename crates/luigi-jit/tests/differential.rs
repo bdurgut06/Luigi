@@ -64,6 +64,24 @@ fn loop_with_calls_chains() {
 }
 
 #[test]
+fn chain_exit_imm_marks_page_crossing() {
+    let mem = FlatMemory::new().unwrap();
+    let mut jit = Jit::new(Options::default()).unwrap();
+    for (word, target, imm) in [
+        (0x14000001u32, CODE_BASE + 4, 0u32),      // b +4: same page
+        (0x14000400u32, CODE_BASE + 0x1000, 1u32), // b +0x1000: next page
+    ] {
+        jit.flush();
+        load_code(&mem, CODE_BASE, &[word]);
+        let mut ctx = Context::new();
+        ctx.pc = CODE_BASE;
+        assert_eq!(jit.run_once(&mut ctx, &mem).unwrap(), Exit::Direct, "b to {target:#x}");
+        assert_eq!(ctx.pc, target);
+        assert_eq!(ctx.exit_imm, imm, "b to {target:#x}");
+    }
+}
+
+#[test]
 fn stop_request_returns_at_block_entry() {
     let mem = FlatMemory::new().unwrap();
     load_code(&mem, CODE_BASE, &[0x14000000]); // b .

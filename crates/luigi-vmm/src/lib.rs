@@ -57,6 +57,8 @@ pub struct MachineConfig {
     pub cntfrq_hz: u64,
     /// Disable `CR4.PCIDE` even when supported (for A/B benchmarking; also honored via `LUIGI_NO_PCID=1`).
     pub disable_pcid: bool,
+    /// Initial `CPACR_EL1` value.
+    pub cpacr_el1: u64,
 }
 
 impl Default for MachineConfig {
@@ -71,6 +73,7 @@ impl Default for MachineConfig {
             trap_hvc_to_host: true,
             cntfrq_hz: DEFAULT_CNTFRQ_HZ,
             disable_pcid: false,
+            cpacr_el1: 0,
         }
     }
 }
@@ -109,8 +112,20 @@ impl From<io::Error> for VmmError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopReason {
     Stop,
-    Brk { imm: u16, pc: u64 },
-    Hlt { imm: u16, pc: u64 },
+    Brk {
+        imm: u16,
+        pc: u64,
+    },
+    Hlt {
+        imm: u16,
+        pc: u64,
+    },
+    /// An exception could not be delivered: fetching its vector aborted to that same vector.
+    Undeliverable {
+        pc: u64,
+        esr: u64,
+        elr: u64,
+    },
 }
 
 /// Host device callback interface invoked by [`Machine::run`].
@@ -489,6 +504,7 @@ impl Machine {
         let trap_brk = machine.config.trap_brk_to_host as u8;
         let trap_hvc = machine.config.trap_hvc_to_host as u8;
         let cntfrq = machine.config.cntfrq_hz;
+        let cpacr_el1 = machine.config.cpacr_el1;
         let ps = machine.priv_state_mut();
         ps.ctx_va = CTX_VA;
         ps.el0_stack_top = EL0_STACK_TOP_VA;
@@ -522,6 +538,7 @@ impl Machine {
         ps.midr_el1 = sysreg::VAL_MIDR_EL1;
         ps.mpidr_el1 = 0x8000_0000;
         ps.cntfrq_el0 = cntfrq;
+        ps.cpacr_el1 = cpacr_el1;
 
         Ok(machine)
     }
@@ -622,9 +639,8 @@ impl Machine {
                                 ram: self.ram_mem.as_slice(),
                                 ram_base: self.config.ram_base,
                             };
-                            let (status, val) = self
-                                .jit
-                                .translate(pc, el, self.code_mem.as_slice_mut(), ctrl, &mem, ps);
+                            let (status, val) =
+                                self.jit.translate(pc, el, self.code_mem.as_slice_mut(), ctrl, &mem, ps);
                             ps.exit_res[0] = status;
                             ps.exit_res[1] = val;
                         }
@@ -740,6 +756,14 @@ impl Machine {
                             return Err(VmmError::StubPanic(msg));
                         }
                         ExitCmd::Stop => return Ok(StopReason::Stop),
+                        ExitCmd::Undeliverable => {
+                            let ps = self.priv_state();
+                            return Ok(StopReason::Undeliverable {
+                                pc: ps.exit_arg[0],
+                                esr: ps.exit_arg[1],
+                                elr: ps.exit_arg[2],
+                            });
+                        }
                     }
                 }
                 other => return Err(VmmError::UnexpectedExit(other)),

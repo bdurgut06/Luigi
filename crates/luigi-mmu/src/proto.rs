@@ -41,6 +41,9 @@ pub enum ExitCmd {
     Stop = 12,
     /// Timer register write: `arg[0]` = earliest wait in ns (`u64::MAX` if disarmed), `arg[2]` = timer PPI mask.
     TimerSync = 13,
+    /// Undeliverable exception: an instruction abort on an exception vector whose target is itself.
+    /// `arg[0]` = original pc, `arg[1]` = original `ESR_EL1`, `arg[2]` = original `ELR_EL1`.
+    Undeliverable = 14,
 }
 
 impl ExitCmd {
@@ -59,6 +62,7 @@ impl ExitCmd {
             11 => Some(ExitCmd::Panic),
             12 => Some(ExitCmd::Stop),
             13 => Some(ExitCmd::TimerSync),
+            14 => Some(ExitCmd::Undeliverable),
             _ => None,
         }
     }
@@ -120,7 +124,9 @@ pub const SOFT_TLB_ENTRIES: usize = 256;
 
 /// Fault recovery metadata record emitted by the host JIT for every guest memory instruction.
 ///
-/// The table at `FAULT_TABLE_VA` is kept sorted by `host_rip` for O(log n) lookup in `#PF`/`#GP`.
+/// The table at `FAULT_TABLE_VA` is split into EL0 and EL1 halves. Each half is appended in increasing
+/// `host_rip` order (code is bump-allocated per EL until a flush) and binary-searched for O(log n) lookup in
+/// `#PF`/`#GP`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FaultEntry {
@@ -137,7 +143,7 @@ pub struct FaultEntry {
     pub scale: u8,
     /// Destination register (load) or source register (store), or `NO_REG` if immediate store.
     pub val_reg: u8,
-    /// Access width in bytes: `1`, `2`, `4`, `8`, or `16`.
+    /// Access width in bytes: `1`, `2`, `4`, or `8`; `16` only for the atomic pair operation `CMPXCHG16B`.
     pub size: u8,
     pub flags: u8,
     /// `FAULT_ATOMIC_*` kind (`0` = plain load/store).
@@ -162,7 +168,44 @@ pub const FAULT_ATOMIC_CMPXCHG_SET_ZF: u8 = 4;
 pub const FAULT_ATOMIC_CMPXCHG8B: u8 = 5;
 pub const FAULT_ATOMIC_CMPXCHG16B: u8 = 6;
 
-pub const MAX_FAULT_ENTRIES: usize = crate::views::CTRL_FAULT_TABLE_SIZE / core::mem::size_of::<FaultEntry>();
+pub const MAX_FAULT_ENTRIES: usize = crate::views::CTRL_FAULT_HALF_SIZE / core::mem::size_of::<FaultEntry>();
+
+/// Direct-mapped shared block map entry: a guest block's PC, packed view/PA key, and host address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockMapEntry {
+    pub pc: u64,
+    pub pa_key: u64,
+    /// Host entry address; `0` means empty.
+    pub host: u64,
+}
+
+pub const BLOCK_MAP_ENTRIES: usize = 1 << 17;
+pub const BLOCK_MAP_SIZE: usize = BLOCK_MAP_ENTRIES * core::mem::size_of::<BlockMapEntry>();
+
+/// Packs the full guest physical address (`pa < 2^48`) with the translation view fields in the free high bits.
+#[inline]
+pub const fn block_pa_key(pa: u64, el: u8, mmu_on: bool, tbi: bool, fp_en: bool) -> u64 {
+    (pa & 0x0000_FFFF_FFFF_FFFF)
+        | ((el as u64) << 48)
+        | ((mmu_on as u64) << 56)
+        | ((tbi as u64) << 57)
+        | ((fp_en as u64) << 58)
+}
+
+/// Direct-mapped slot index: cheap multiplicative hash of `pc >> 2` mixed with `pa_key`.
+#[inline]
+pub const fn block_map_index(pc: u64, pa_key: u64) -> usize {
+    let h = ((pc >> 2) ^ pa_key).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> (64 - 17)) as usize
+}
+
+/// Whether FP/SIMD is enabled at `el` by `CPACR_EL1.FPEN` (`0b11` for EL0; `0b01`/`0b11` for EL1).
+#[inline]
+pub const fn fp_enabled(cpacr_el1: u64, el: u8) -> bool {
+    let fpen = (cpacr_el1 >> 20) & 3;
+    if el == 0 { fpen == 3 } else { fpen == 1 || fpen == 3 }
+}
 
 /// Trace event kinds recorded in [`TraceRing`].
 pub const TRACE_TRANSLATE: u32 = 1;
@@ -245,7 +288,8 @@ pub struct VcpuPrivState {
     pub el0_lookup_va: u64,
     pub soft_tlb_va: u64,
     pub fault_table_va: u64,
-    pub fault_count: AtomicU32,
+    /// Sorted entry count per EL half, indexed by EL (0 = EL0, 1 = EL1).
+    pub fault_count: [AtomicU32; 2],
     pub num_ram_regions: u32,
     pub pt_pool_va: u64,
     pub pt_pool_pa: u64,
@@ -334,6 +378,9 @@ const _: () = {
     assert!(core::mem::size_of::<VcpuPrivState>() <= crate::views::CTRL_PRIV_SIZE);
     assert!(core::mem::size_of::<FaultEntry>() == 40);
     assert!(core::mem::size_of::<SoftTlbEntry>() == 16);
+    assert!(core::mem::size_of::<BlockMapEntry>() == 24);
+    assert!(crate::views::CTRL_OFF_BLOCK_MAP.is_multiple_of(4096));
+    assert!(crate::views::CTRL_OFF_BLOCK_MAP + BLOCK_MAP_SIZE <= crate::views::CTRL_SIZE);
 };
 
 impl VcpuPrivState {
@@ -506,8 +553,9 @@ pub mod sysreg {
     pub const VAL_MVFR0: u64 = 0x1011_0222;
     pub const VAL_MVFR1: u64 = 0x1211_1111;
     pub const VAL_MVFR2: u64 = 0x0000_0043;
-    /// `CTR_EL0`: DIC=0 (bit 29), IDC=0 (bit 28), DminLine=4, IminLine=4 (64B lines).
-    pub const VAL_CTR_EL0: u64 = 0x0000_0000_8444_8004;
+    /// `CTR_EL0`: IminLine=10 (4 KiB pages, since `IC IVAU` invalidates a whole page), L1Ip=3 (PIPT; the JIT
+    /// cache is keyed by physical address), DminLine=4 (64B), DIC=0, IDC=0.
+    pub const VAL_CTR_EL0: u64 = 0x0000_0000_8444_C00A;
     /// `DCZID_EL0`: BS=4 (64B), DZP=0 (DC ZVA enabled).
     pub const VAL_DCZID_EL0: u64 = 4;
     /// `MIDR_EL1`: ARM Cortex-A53 style dummy implementer/part.

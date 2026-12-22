@@ -15,6 +15,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod watchdog;
+
 use std::fmt::Write as _;
 
 use luigi_ir::GuestState;
@@ -469,6 +471,10 @@ pub fn shipped_vectors() -> Vec<Vector> {
 }
 
 /// Computes the [`Expect`] for a final state, given the input it started from.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "diff needs input, all architectural outputs, and memory snapshot"
+)]
 pub fn diff(
     input: &Input,
     regs: &[u64; 32],

@@ -3,7 +3,7 @@
 
 use luigi_jit::{Context, Exit, FlatMemory, Jit, Options};
 use luigi_testvec::{CODE_BASE, DATA_BASE, DATA_SIZE, SLOT, shipped_vectors};
-use luigi_x86::Config;
+use luigi_x86::{Config, MemMode};
 
 fn run_vectors(options: Options) {
     let vectors = shipped_vectors();
@@ -53,6 +53,36 @@ fn vectors_unoptimized() {
         optimize: false,
         ..Options::default()
     });
+}
+
+#[test]
+fn non_atomic_fault_sites_are_at_most_8_bytes() {
+    let configs = [
+        Config {
+            mem_mode: MemMode::KernelView,
+            max_regs: luigi_x86::ALLOCATABLE.len(),
+        },
+        Config {
+            mem_mode: MemMode::UserView { tbi: true },
+            max_regs: luigi_x86::ALLOCATABLE.len(),
+        },
+    ];
+    for v in shipped_vectors() {
+        let mem = v.memory();
+        let region = luigi_a64::lift_block(SLOT, 1, &mut |pc| mem.fetch(pc));
+        for cfg in &configs {
+            let compiled = luigi_x86::compile(&region, cfg).unwrap_or_else(|e| panic!("{}: {e}", v.asm));
+            for site in &compiled.fault_sites {
+                assert!(
+                    site.atomic_op != 0 || site.size <= 8,
+                    "{}: {:?} has a non-atomic fault site of {} bytes",
+                    v.asm,
+                    cfg.mem_mode,
+                    site.size
+                );
+            }
+        }
+    }
 }
 
 #[test]

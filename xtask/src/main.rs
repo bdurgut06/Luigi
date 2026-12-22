@@ -20,7 +20,8 @@ commands:
   ci                  run every CI check: fmt, clippy, tests, build
   test --kvm          run host unit tests plus M3/M4/M6 KVM integration tests
   qemu [--release]    build qemu-system-aarch64 with accel/luigi
-  linux-boot          boot unmodified Alpine arm64 Linux under -accel luigi
+  linux-boot [--accel <luigi|tcg>]
+                      boot unmodified Alpine arm64 Linux (default accel: luigi)
   gen-vectors         regenerate tests/a64/vectors.txt (needs llvm-mc, clang, qemu-aarch64)
   fuzz-decoder [N]    compare the A64 decoder with llvm-mc on N random words (default 200000)
   coremark [--iterations N] [-- HARNESS-OPTIONS]
@@ -70,9 +71,9 @@ fn main() -> ExitCode {
             let root = workspace_root();
             qemu::qemu(&root, &target_dir(&root), profile)
         }),
-        "linux-boot" => no_options(rest).and_then(|()| {
+        "linux-boot" => parse_linux_boot(rest).and_then(|accel| {
             let root = workspace_root();
-            linux::linux_boot(&target_dir(&root))
+            linux::linux_boot(&target_dir(&root), accel)
         }),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
@@ -128,6 +129,14 @@ fn no_options(args: &[String]) -> Result {
     }
 }
 
+fn parse_linux_boot(args: &[String]) -> Result<&str> {
+    match args {
+        [] => Ok("luigi"),
+        [flag, value] if flag == "--accel" && matches!(value.as_str(), "luigi" | "tcg") => Ok(value),
+        _ => Err("usage: cargo xtask linux-boot [--accel <luigi|tcg>]".into()),
+    }
+}
+
 /// `cargo xtask build`: host crates, stub image and C header.
 ///
 /// Outputs, besides Cargo's own:
@@ -160,7 +169,7 @@ fn build(profile: Profile) -> Result {
     Ok(())
 }
 
-/// `cargo xtask test --kvm`: host tests plus M3 and M4 KVM integration suites.
+/// `cargo xtask test --kvm`: host tests plus every KVM integration suite.
 fn test_kvm() -> Result {
     let root = workspace_root();
     cargo(&root, ["test", "--workspace", "--exclude", STUB_CRATE], &[])?;
@@ -184,15 +193,7 @@ fn test_kvm() -> Result {
     )?;
     cargo(
         &root,
-        [
-            "test",
-            "--package",
-            "luigi-ffi",
-            "--test",
-            "c_abi_kvm",
-            "--",
-            "--ignored",
-        ],
+        ["test", "--package", "luigi-ffi", "--tests", "--", "--ignored"],
         &[],
     )
 }

@@ -89,7 +89,7 @@ device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
                      ▼                                         ▼
      VMCALL TRANSLATE ─► KVM exit ─► host JIT (on this vCPU's host thread)
                                     ├─ walk guest page tables (luigi-mmu), check execute permission
-                                    ├─ reuse translation of same PA, or decode → IR → opt → x86-64
+                                    ├─ reuse translation of same (PC, PA), or decode → IR → opt → x86-64
                                     └─ publish into code cache + lookup table ─► KVM_RUN resumes
 ```
 
@@ -99,9 +99,12 @@ device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
   them atomically. vCPUs keep running the old version meanwhile.
 - **Blocks** end at branches, exception-generating instructions, system register writes that change translation
   state, and guest page boundaries.
+- **Lookup:** on a miss in the per-EL lookup table, the stub walks the guest page tables and probes the shared
+  direct-mapped block map (`BlockMapEntry` in `luigi-mmu`) before taking a `TRANSLATE` exit.
 - **Chaining:** direct branches to translated blocks are patched to jump directly. The stub patches chain slots
-  through a supervisor-only RW alias, so no exit is needed. Indirect branches (`BR`, `RET`) use an inline hash
-  lookup plus a return-address prediction stack.
+  through a supervisor-only RW alias, so no exit is needed; same-page chains are never unlinked, while cross-page
+  chains are recorded and unlinked on `TLBI`, `TTBR` and other translation-state changes. Indirect branches (`BR`,
+  `RET`) use an inline hash lookup plus a return-address prediction stack.
 - **Interrupt checks:** a single flag test at block entry. QEMU (via the host) sets the flag in the shared
   context block. A pending IRQ makes the stub perform arm64 exception entry to `VBAR_EL1`. The same flag also
   signals other pending work, such as TLB shootdown requests from other vCPUs, so they add no cost to the test.
@@ -117,7 +120,7 @@ hot guest registers in x86 registers within a block and writes them back at exit
 | Exit | Handled by |
 |---|---|
 | `TRANSLATE` (lookup miss) | Host JIT |
-| `INVALIDATE` (write to a code page, `IC IVAU`/`IALLU`) | Host JIT invalidates translations by PA |
+| `INVALIDATE` (`IC IVAU`/`IC IALLU`) | Host JIT invalidates translations by PA |
 | MMIO access to a non-RAM physical address | QEMU memory dispatch (`address_space_rw`) |
 | GIC CPU interface sysregs (`ICC_*`) | QEMU GICv3 CPU interface (fast paths: Q6, decided later) |
 | `WFI` / `WFE` | Host thread sleeps until an interrupt or event |

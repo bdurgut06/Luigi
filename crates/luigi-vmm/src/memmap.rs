@@ -108,11 +108,7 @@ impl MemMap {
     }
 
     fn alloc_x86_gpa(&self, size: u64) -> Result<u64, &'static str> {
-        let mut spans: Vec<(u64, u64)> = self
-            .regions
-            .iter()
-            .map(|r| (r.x86_gpa, r.x86_gpa + r.size))
-            .collect();
+        let mut spans: Vec<(u64, u64)> = self.regions.iter().map(|r| (r.x86_gpa, r.x86_gpa + r.size)).collect();
         spans.sort_unstable_by_key(|s| s.0);
 
         let align = if size >= TWO_MIB { TWO_MIB } else { 4096 };

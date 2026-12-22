@@ -19,7 +19,7 @@ Luigi/
 │   ├── luigi-ffi/          # C ABI for QEMU               (std)
 │   ├── luigi-harness/      # standalone test runner       (std)
 │   └── luigi-testvec/      # test-vector format and shared test fixtures (host, tests only)
-├── qemu/                   # (planned) accel/luigi patch series + pinned QEMU version file
+├── qemu/                   # accel/luigi patch series + pinned QEMU version file
 ├── tests/
 │   ├── a64/                # per-instruction test vectors: templates, generated vectors, qemu-aarch64 runner
 │   ├── baremetal/          # small arm64 test programs (asm/C): CoreMark port, crt0, linker script
@@ -33,8 +33,12 @@ Luigi/
 ```sh
 rustup toolchain install          # installs the toolchain from rust-toolchain.toml
 cargo xtask build [--release]     # builds host crates, stub image and luigi.h
+cargo xtask qemu [--release]      # builds qemu-system-aarch64 from target/qemu-src with accel/luigi
 cargo test                        # unit tests (host only, no KVM needed)
+cargo xtask test --kvm            # host tests + KVM integration suites (needs /dev/kvm, clang, lld)
 cargo xtask ci                    # everything CI runs: fmt, clippy, tests, build
+cargo xtask linux-boot [--accel <luigi|tcg>]
+                                  # boots Alpine arm64 Linux on -accel luigi (default) or TCG; checks M6 steps
 cargo xtask gen-vectors           # regenerate tests/a64/vectors.txt (llvm-mc, clang, qemu-aarch64)
 cargo xtask fuzz-decoder [N]      # compare the decoder with llvm-mc on N random words
 cargo xtask coremark [--iterations N] [-- HARNESS-OPTIONS]
@@ -50,12 +54,16 @@ assembles them, runs each instruction with seeded random inputs under `qemu-aarc
 executes one instruction between `BRK` traps and reports registers, flags and memory), and writes the results to
 `tests/a64/vectors.txt`, which is checked in. Vectors are regenerated only when templates change.
 
-Planned, not implemented yet:
+`cargo xtask qemu` builds `qemu-system-aarch64` with `accel/luigi` into `target/qemu-build`; it needs QEMU
+10.2.0 extracted into `target/qemu-src` with `qemu/patches/*.patch` applied by hand (see `qemu/VERSION`).
+`cargo xtask test --kvm` runs the host tests plus the ignored KVM suites (`m3_kvm`, `m4_system` and the
+`luigi-ffi` tests); it needs `/dev/kvm` and clang/lld. `cargo xtask linux-boot [--accel <luigi|tcg>]` boots
+unmodified Alpine arm64 Linux on `-accel luigi` by default or TCG and checks the M6 steps; it needs
+`target/qemu-build/qemu-system-aarch64` and Alpine's `vmlinuz-virt` and `initramfs-virt` in `target/linux` (not
+downloaded automatically).
 
-```sh
-cargo xtask qemu                  # fetches pinned QEMU, applies patches, builds qemu-system-aarch64
-cargo xtask test --kvm            # tests that need /dev/kvm
-```
+`.github/workflows/ci.yml` has a `kvm` job that runs `cargo xtask test --kvm`; `cargo xtask qemu` and
+`cargo xtask linux-boot` are not run in CI, only by hand.
 
 `cargo xtask build` writes the stub image to `target/luigi/<profile>/luigi-stub.elf` and the C header to
 `target/luigi/include/luigi.h`; `libluigi.so` / `libluigi.a` are in Cargo's usual `target/<profile>/`.
@@ -88,21 +96,22 @@ Correctness is the hardest part of an emulator, so testing is layered:
 | Differential | Random instruction streams, compare full register state after each block | QEMU TCG (`qemu-aarch64`), arm64 hardware runners in CI |
 | System | `kvm-unit-tests` (arm), custom bare-metal tests via `luigi-harness` | Expected output |
 | Integration | Boot Linux (buildroot, Debian, Alpine) on `-M virt`, run LTP subsets | Boot to shell, test pass rates |
-| Tiers | Whole suite with `LUIGI_HOST_TIER=v3` and `v4` | Bit-identical results |
+| Tiers (planned) | Whole suite with `LUIGI_HOST_TIER=v3` and `v4` | Bit-identical results |
 | Fuzzing | `cargo fuzz` on decoder, IR verifier, optimization passes (optimized ≡ unoptimized) | Interpreter equivalence |
 
 ## 4. Debugging aids
 
 - Available now: `LUIGI_DUMP=region.ir [LUIGI_REGS=n] cargo test -p luigi-x86 --test dump -- --nocapture` prints
   the x86 code generated for an IR text file. The JIT differential test shrinks a failing instruction sequence
-  and prints its IR. `luigi-harness --interp/--no-opt/--no-chain/--regs` isolate a stage.
-  Under QEMU, use `-accel luigi,max-insns=1,opt=off,max-regs=N`.
-- `LUIGI_LOG=trace` with per-subsystem filters (`jit`, `mmu`, `exit`, `exc`).
-- `LUIGI_DUMP=ir,opt,asm`: dump guest code, IR before and after passes, and generated x86 for each block.
-- In-VM **trace ring buffer** flushed to the host on exit or crash (the stub has no direct I/O).
-- `LUIGI_NO_CHAIN=1`, `LUIGI_OPT=0`, `LUIGI_SINGLE_STEP=1` to isolate bugs.
-- Lockstep mode: run Luigi and QEMU TCG side by side and stop at the first state divergence.
-- Debugging the stub: KVM guest debug (`KVM_SET_GUEST_DEBUG`) and a gdb stub for the x86 view.
+  and prints its IR. `luigi-harness run --interp/--no-opt/--no-chain/--regs` isolate a stage. Under QEMU, use
+  `-accel luigi,max-insns=1,opt=off,max-regs=N`.
+- In-VM **trace ring buffer** in `VcpuPrivState`, drained by the host (`luigi-harness run --kvm --trace`); the
+  stub has no direct I/O. Automatic flush on exit or crash is planned.
+- Planned: `LUIGI_LOG=trace` with per-subsystem filters (`jit`, `mmu`, `exit`, `exc`); `LUIGI_DUMP=ir,opt,asm`
+  to dump guest code, IR before and after passes, and generated x86 for each block; `LUIGI_NO_CHAIN=1`,
+  `LUIGI_OPT=0`, `LUIGI_SINGLE_STEP=1` (use `--no-chain`/`--no-opt` or QEMU `opt=off` today); lockstep mode
+  against QEMU TCG; and stub debugging via KVM guest debug (`KVM_SET_GUEST_DEBUG`) and a gdb stub for the x86
+  view.
 
 ## 5. Coding rules
 
