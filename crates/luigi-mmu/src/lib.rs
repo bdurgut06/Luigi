@@ -1,5 +1,14 @@
-//! arm64 stage-1 page-table walker and permission computation.
+//! arm64 stage-1 page-table walker, ADR-009 address-space views, and the shared VM↔host protocol.
 //!
 //! `no_std`: shared by the host and the in-VM stub, so both agree exactly.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+pub mod proto;
+pub mod views;
+pub mod walk;
+
+pub use proto::*;
+pub use views::*;
+pub use walk::*;

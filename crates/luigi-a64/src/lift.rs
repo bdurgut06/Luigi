@@ -1,7 +1,9 @@
 //! Lifter: decoded A64 instructions to Luigi IR.
 
+use luigi_helpers::HelperId;
 use luigi_ir::{
-    BinaryOp, Builder, Cond, ExceptionKind, FenceKind, GuestReg, IntCC, Ordering, Region, Type, UnaryOp, Value,
+    AtomicOp, BinaryOp, Builder, Cond, ExceptionKind, FenceKind, GuestReg, IntCC, Ordering, Region, Type, UnaryOp,
+    Value,
 };
 
 use crate::decode::decode;
@@ -16,17 +18,34 @@ pub const PAGE_SIZE: u64 = 4096;
 /// page boundary, or after `max_insns` instructions. `fetch` returns the instruction word at a guest address, or
 /// `None` if it cannot be fetched (the region then ends with an `insn_abort` exit at that address).
 pub fn lift_block(pc: u64, max_insns: usize, fetch: &mut dyn FnMut(u64) -> Option<u32>) -> Region {
+    lift_block_with_fp(pc, max_insns, true, fetch)
+}
+
+/// Lifts the guest block starting at `pc`, emitting `ExceptionKind::FpTrap` when `!fp_enabled` and an
+/// FP/AdvSIMD instruction is encountered (per `CPACR_EL1.FPEN`).
+pub fn lift_block_with_fp(
+    pc: u64,
+    max_insns: usize,
+    fp_enabled: bool,
+    fetch: &mut dyn FnMut(u64) -> Option<u32>,
+) -> Region {
     let mut lifter = Lifter { b: Builder::new(pc) };
     let mut pc = pc;
     for i in 0..max_insns.max(1) {
         if i > 0 && pc.is_multiple_of(PAGE_SIZE) {
             break;
         }
+        lifter.b.set_current_pc(pc);
         let Some(word) = fetch(pc) else {
             lifter.b.exit_exception(ExceptionKind::InsnAbort, pc, 0);
             return lifter.b.finish();
         };
-        if lifter.insn(decode(word), word, pc) {
+        let insn = decode(word);
+        if !fp_enabled && insn.is_fp_simd() {
+            lifter.b.exit_exception(ExceptionKind::FpTrap, pc, 0);
+            return lifter.b.finish();
+        }
+        if lifter.insn(insn, word, pc) {
             return lifter.b.finish();
         }
         pc = pc.wrapping_add(4);
@@ -266,7 +285,7 @@ impl Lifter {
                 }
             }
             Insn::Barrier { op, crm } => match op {
-                BarrierOp::Clrex => {}
+                BarrierOp::Clrex => self.b.clrex(),
                 BarrierOp::Dmb => self.b.fence(match crm & 3 {
                     1 => FenceKind::Load,
                     2 => FenceKind::Store,
@@ -288,6 +307,62 @@ impl Lifter {
                 let v = self.x(rt, false);
                 let f = self.b.flags_unpack(v);
                 self.b.set_flags(f);
+            }
+            Insn::Mrs { rt, reg } if reg == SysReg::FPCR => {
+                let v = self.b.get_fpcr();
+                self.set(rt, v, false);
+            }
+            Insn::Msr { reg, rt } if reg == SysReg::FPCR => {
+                let v = self.x(rt, false);
+                let m = self.b.i64(luigi_helpers::FPCR_WRITABLE_MASK as u64);
+                let v = self.b.and(v, m);
+                self.b.set_fpcr(v);
+            }
+            Insn::Mrs { rt, reg } if reg == SysReg::FPSR => {
+                let v = self.b.get_fpsr();
+                self.set(rt, v, false);
+            }
+            Insn::Msr { reg, rt } if reg == SysReg::FPSR => {
+                let v = self.x(rt, false);
+                let m = self.b.i64(luigi_helpers::FPSR_WRITABLE_MASK as u64);
+                let v = self.b.and(v, m);
+                self.b.set_fpsr(v);
+            }
+            Insn::Mrs { rt, reg } => {
+                let imm = ((reg.0 as u32) << 5) | rt as u32;
+                self.b.exit_exception(ExceptionKind::Mrs, pc, imm);
+                return true;
+            }
+            Insn::Msr { reg, rt } => {
+                let imm = ((reg.0 as u32) << 5) | rt as u32;
+                self.b.exit_exception(ExceptionKind::Msr, pc, imm);
+                return true;
+            }
+            Insn::MsrImm { op1, crm, op2 } => {
+                let imm = ((op1 as u32) << 7) | ((crm as u32) << 3) | op2 as u32;
+                self.b.exit_exception(ExceptionKind::MsrImm, pc, imm);
+                return true;
+            }
+            Insn::Sys {
+                l,
+                op1,
+                crn,
+                crm,
+                op2,
+                rt,
+            } => {
+                let imm = ((l as u32) << 19)
+                    | ((op1 as u32) << 16)
+                    | ((crn as u32) << 12)
+                    | ((crm as u32) << 8)
+                    | ((op2 as u32) << 5)
+                    | rt as u32;
+                self.b.exit_exception(ExceptionKind::Sys, pc, imm);
+                return true;
+            }
+            Insn::Eret => {
+                self.b.exit_exception(ExceptionKind::Eret, pc, 0);
+                return true;
             }
             Insn::AddSubShifted {
                 sf,
@@ -435,6 +510,40 @@ impl Lifter {
                 self.set(rd, v, false);
             }
             Insn::LoadStore { size, op, rt, rn, addr } => self.load_store(size, op, rt, rn, addr),
+            Insn::LoadStoreUnpriv {
+                size,
+                op,
+                rt,
+                rn,
+                offset,
+            } => {
+                let base = self.x(rn, true);
+                let off = self.b.i64(offset as u64);
+                let addr = self.b.add(base, off);
+                let t = mem_type(size);
+                match op {
+                    MemOp::Prefetch => {}
+                    MemOp::Store => {
+                        let v = self.x(rt, false);
+                        let v = self.b.trunc(v, t);
+                        self.b.store_unpriv(addr, v);
+                    }
+                    MemOp::Load => {
+                        let v = self.b.load_unpriv(t, addr);
+                        self.set(rt, v, false);
+                    }
+                    MemOp::LoadSigned64 => {
+                        let v = self.b.load_unpriv(t, addr);
+                        let v = self.b.sext(v, Type::I64);
+                        self.set(rt, v, false);
+                    }
+                    MemOp::LoadSigned32 => {
+                        let v = self.b.load_unpriv(t, addr);
+                        let v = self.b.sext(v, Type::I32);
+                        self.set(rt, v, false);
+                    }
+                }
+            }
             Insn::LoadStorePair {
                 kind,
                 load,
@@ -498,7 +607,191 @@ impl Lifter {
                     self.b.store(addr, v, Ordering::Release);
                 }
             }
-            Insn::Udf { .. } | Insn::Undefined | Insn::Unsupported | Insn::Mrs { .. } | Insn::Msr { .. } => {
+            Insn::LoadStoreExclusive {
+                size,
+                load,
+                acquire,
+                release,
+                pair,
+                rs,
+                rt,
+                rt2,
+                rn,
+            } => {
+                let addr = self.x(rn, true);
+                let ord = if acquire && release {
+                    Ordering::Release
+                } else if acquire {
+                    Ordering::Acquire
+                } else if release {
+                    Ordering::Release
+                } else {
+                    Ordering::Plain
+                };
+                if pair {
+                    let sf = size == 3;
+                    let elem = if sf { Type::I64 } else { Type::I32 };
+                    let bytes = if sf { 16u8 } else { 8u8 };
+                    if load {
+                        let lo = self.b.load(elem, addr, ord);
+                        let step = self.b.i64(if sf { 8 } else { 4 });
+                        let addr2 = self.b.add(addr, step);
+                        let hi = self.b.load(elem, addr2, ord);
+                        let (mon_lo, mon_hi) = if sf {
+                            (lo, hi)
+                        } else {
+                            let lo64 = self.b.zext(lo, Type::I64);
+                            let hi64 = self.b.zext(hi, Type::I64);
+                            let sh = self.b.i64(32);
+                            let hi_sh = self.b.shl(hi64, sh);
+                            (self.b.or(lo64, hi_sh), self.b.i64(0))
+                        };
+                        self.b.set_excl(addr, mon_lo, mon_hi, bytes);
+                        self.set(rt, lo, false);
+                        self.set(rt2, hi, false);
+                    } else {
+                        let lo = self.x(rt, false);
+                        let hi = self.x(rt2, false);
+                        let (v_lo, v_hi) = if sf {
+                            (lo, hi)
+                        } else {
+                            let lo32 = self.b.trunc(lo, Type::I32);
+                            let lo64 = self.b.zext(lo32, Type::I64);
+                            let sh = self.b.i64(32);
+                            let hi_sh = self.b.shl(hi, sh);
+                            (self.b.or(lo64, hi_sh), self.b.i64(0))
+                        };
+                        let status = self.b.store_excl(addr, v_lo, v_hi, bytes, ord);
+                        self.set(rs, status, false);
+                    }
+                } else {
+                    let t = mem_type(size);
+                    let bytes = 1u8 << size;
+                    if load {
+                        let v = self.b.load(t, addr, ord);
+                        let v64 = self.b.zext(v, Type::I64);
+                        let zero = self.b.i64(0);
+                        self.b.set_excl(addr, v64, zero, bytes);
+                        self.set(rt, v, false);
+                    } else {
+                        let v = self.x(rt, false);
+                        let v = self.b.trunc(v, t);
+                        let v64 = self.b.zext(v, Type::I64);
+                        let zero = self.b.i64(0);
+                        let status = self.b.store_excl(addr, v64, zero, bytes, ord);
+                        self.set(rs, status, false);
+                    }
+                }
+            }
+            Insn::Cas {
+                size,
+                acquire: _,
+                release,
+                rs,
+                rt,
+                rn,
+            } => {
+                let addr = self.x(rn, true);
+                let t = mem_type(size);
+                let exp_x = self.x(rs, false);
+                let des_x = self.x(rt, false);
+                let exp = self.b.trunc(exp_x, t);
+                let des = self.b.trunc(des_x, t);
+                let ord = if release { Ordering::Release } else { Ordering::Plain };
+                let old = self.b.cmpxchg(addr, exp, des, ord);
+                self.set(rs, old, false);
+            }
+            Insn::CasPair {
+                sf,
+                acquire: _,
+                release,
+                rs,
+                rt,
+                rn,
+            } => {
+                let addr = self.x(rn, true);
+                let exp_lo = self.x(rs, false);
+                let exp_hi = self.x((rs + 1).min(31), false);
+                let des_lo = self.x(rt, false);
+                let des_hi = self.x((rt + 1).min(31), false);
+                let size = if sf { 16 } else { 8 };
+                let ord = if release { Ordering::Release } else { Ordering::Plain };
+                let _ok = self.b.cas_pair(addr, exp_lo, exp_hi, des_lo, des_hi, size, ord);
+                let old_lo = self.b.get_cas_old(false);
+                let old_hi = self.b.get_cas_old(true);
+                let (old_lo, old_hi) = if sf {
+                    (old_lo, old_hi)
+                } else {
+                    (self.b.trunc(old_lo, Type::I32), self.b.trunc(old_hi, Type::I32))
+                };
+                self.set(rs, old_lo, false);
+                self.set((rs + 1).min(31), old_hi, false);
+            }
+            Insn::AtomicMem {
+                size,
+                op,
+                acquire: _,
+                release,
+                rs,
+                rt,
+                rn,
+            } => {
+                let addr = self.x(rn, true);
+                let t = mem_type(size);
+                let val_x = self.x(rs, false);
+                let val = self.b.trunc(val_x, t);
+                let ord = if release { Ordering::Release } else { Ordering::Plain };
+                let ir_op = match op {
+                    AtomicMemOp::Add => AtomicOp::Add,
+                    AtomicMemOp::Clr => AtomicOp::Clr,
+                    AtomicMemOp::Eor => AtomicOp::Eor,
+                    AtomicMemOp::Set => AtomicOp::Set,
+                    AtomicMemOp::Smax => AtomicOp::Smax,
+                    AtomicMemOp::Smin => AtomicOp::Smin,
+                    AtomicMemOp::Umax => AtomicOp::Umax,
+                    AtomicMemOp::Umin => AtomicOp::Umin,
+                    AtomicMemOp::Swp => AtomicOp::Swp,
+                };
+                let old = self.b.atomic_rmw(ir_op, addr, val, ord);
+                self.set(rt, old, false);
+            }
+            Insn::Crc32 {
+                size,
+                castagnoli,
+                rd,
+                rn,
+                rm,
+            } => {
+                let a = self.x(rn, false);
+                let b = self.x(rm, false);
+                let imm = (size as u32) | ((castagnoli as u32) << 2);
+                let res = self.b.call_helper(HelperId::Crc32 as u16, imm, a, b);
+                let res32 = self.b.trunc(res, Type::I32);
+                self.set(rd, res32, false);
+            }
+            Insn::LoadStoreFp {
+                size,
+                load,
+                rt,
+                rn,
+                addr,
+            } => self.load_store_fp(size, load, rt, rn, addr),
+            Insn::LoadStorePairFp {
+                size,
+                load,
+                rt,
+                rt2,
+                rn,
+                mode,
+                offset,
+            } => self.load_store_pair_fp(size, load, rt, rt2, rn, mode, offset),
+            Insn::LoadLiteralFp { size, rt, offset } => {
+                let addr = self.b.i64(pc.wrapping_add(offset as u64));
+                self.load_fp_at(size, rt, addr);
+            }
+            Insn::SimdLoadStoreStruct { word } => self.lift_simd_struct_ls(word),
+            Insn::FpSimd { kind, word } => self.lift_fp_simd(kind, word),
+            Insn::Udf { .. } | Insn::Undefined | Insn::Unsupported => {
                 self.undef(pc, word);
                 return true;
             }
@@ -687,6 +980,807 @@ impl Lifter {
         }
         if let Some(a) = writeback {
             self.set(rn, a, true);
+        }
+    }
+
+    /// Expands an 8-bit FP immediate (`FMOV Sd/Dd, #imm8`) to IEEE-754 bits.
+    fn fp_expand_imm(imm8: u8, double: bool) -> u64 {
+        let sign = ((imm8 >> 7) & 1) as u64;
+        let b6 = ((imm8 >> 6) & 1) as u64;
+        let b5_4 = ((imm8 >> 4) & 3) as u64;
+        let b3_0 = (imm8 & 0xF) as u64;
+        if double {
+            let exp = if b6 == 0 { 0x400u64 } else { 0x3FCu64 } | b5_4;
+            (sign << 63) | (exp << 52) | (b3_0 << 48)
+        } else {
+            let exp = if b6 == 0 { 0x80u64 } else { 0x7Cu64 } | b5_4;
+            (sign << 31) | (exp << 23) | (b3_0 << 19)
+        }
+    }
+
+    /// Reads an element of width `1 << size` bytes (1, 2, 4, 8) at `idx` from vector reg `r`.
+    fn get_v_elem(&mut self, r: u8, size: u8, idx: u8) -> Value {
+        let ebits = 8u8 << size;
+        let per_half = 8u8 >> size;
+        let hi = idx >= per_half;
+        let sub_idx = if hi { idx - per_half } else { idx };
+        let half = self.b.get_vreg_half(r, hi);
+        if size == 3 {
+            half
+        } else {
+            self.b.extract(half, sub_idx * ebits, ebits, false)
+        }
+    }
+
+    /// Writes an element of width `1 << size` bytes (1, 2, 4, 8) at `idx` in vector reg `r`.
+    fn set_v_elem(&mut self, r: u8, size: u8, idx: u8, val: Value) {
+        let ebits = 8u8 << size;
+        let per_half = 8u8 >> size;
+        let hi = idx >= per_half;
+        let sub_idx = if hi { idx - per_half } else { idx };
+        let val64 = self.b.zext(val, Type::I64);
+        let new_half = if size == 3 {
+            val64
+        } else {
+            let old_half = self.b.get_vreg_half(r, hi);
+            self.b.deposit(old_half, val64, sub_idx * ebits, ebits)
+        };
+        self.b.set_vreg_half(r, hi, new_half);
+    }
+
+    fn load_fp_at(&mut self, size: u8, rt: u8, addr: Value) {
+        match size {
+            0 => {
+                // S (4 bytes)
+                let v = self.b.load(Type::I32, addr, Ordering::Plain);
+                let v64 = self.b.zext(v, Type::I64);
+                let z = self.b.i64(0);
+                self.b.set_vreg_half(rt, false, v64);
+                self.b.set_vreg_half(rt, true, z);
+            }
+            1 => {
+                // D (8 bytes)
+                let v = self.b.load(Type::I64, addr, Ordering::Plain);
+                let z = self.b.i64(0);
+                self.b.set_vreg_half(rt, false, v);
+                self.b.set_vreg_half(rt, true, z);
+            }
+            _ => {
+                // Q (16 bytes)
+                let lo = self.b.load(Type::I64, addr, Ordering::Plain);
+                let eight = self.b.i64(8);
+                let addr_hi = self.b.add(addr, eight);
+                let hi = self.b.load(Type::I64, addr_hi, Ordering::Plain);
+                self.b.set_vreg_half(rt, false, lo);
+                self.b.set_vreg_half(rt, true, hi);
+            }
+        }
+    }
+
+    fn load_store_fp(&mut self, size: u8, load: bool, rt: u8, rn: u8, mode: AddrMode) {
+        let base = self.x(rn, true);
+        let (addr, writeback) = match mode {
+            AddrMode::Offset(off) => {
+                let off = self.b.i64(off as u64);
+                (self.b.add(base, off), None)
+            }
+            AddrMode::PreIndex(off) => {
+                let off = self.b.i64(off as u64);
+                let a = self.b.add(base, off);
+                (a, Some(a))
+            }
+            AddrMode::PostIndex(off) => {
+                let off = self.b.i64(off as u64);
+                let a = self.b.add(base, off);
+                (base, Some(a))
+            }
+            AddrMode::Register { rm, extend, shift } => {
+                let off = self.extended(true, rm, extend, shift);
+                (self.b.add(base, off), None)
+            }
+        };
+        if load {
+            if size == 4 {
+                self.load_fp_at(2, rt, addr);
+            } else {
+                let t = mem_type(size);
+                let v = self.b.load(t, addr, Ordering::Plain);
+                let v64 = self.b.zext(v, Type::I64);
+                let z = self.b.i64(0);
+                self.b.set_vreg_half(rt, false, v64);
+                self.b.set_vreg_half(rt, true, z);
+            }
+        } else if size == 4 {
+            let lo = self.b.get_vreg_half(rt, false);
+            let hi = self.b.get_vreg_half(rt, true);
+            self.b.store(addr, lo, Ordering::Plain);
+            let eight = self.b.i64(8);
+            let addr_hi = self.b.add(addr, eight);
+            self.b.store(addr_hi, hi, Ordering::Plain);
+        } else {
+            let t = mem_type(size);
+            let lo = self.b.get_vreg_half(rt, false);
+            let v = self.b.trunc(lo, t);
+            self.b.store(addr, v, Ordering::Plain);
+        }
+        if let Some(a) = writeback {
+            self.set(rn, a, true);
+        }
+    }
+
+    fn load_store_pair_fp(&mut self, size: u8, load: bool, rt: u8, rt2: u8, rn: u8, mode: PairMode, offset: i64) {
+        let base = self.x(rn, true);
+        let off = self.b.i64(offset as u64);
+        let (addr, writeback) = match mode {
+            PairMode::Offset => (self.b.add(base, off), None),
+            PairMode::PreIndex => {
+                let a = self.b.add(base, off);
+                (a, Some(a))
+            }
+            PairMode::PostIndex => (base, Some(self.b.add(base, off))),
+        };
+        let step = 4u64 << size;
+        let step_v = self.b.i64(step);
+        let addr2 = self.b.add(addr, step_v);
+        if load {
+            self.load_fp_at(size, rt, addr);
+            self.load_fp_at(size, rt2, addr2);
+        } else {
+            match size {
+                0 => {
+                    let h1 = self.b.get_vreg_half(rt, false);
+                    let h2 = self.b.get_vreg_half(rt2, false);
+                    let v1 = self.b.trunc(h1, Type::I32);
+                    let v2 = self.b.trunc(h2, Type::I32);
+                    self.b.store(addr, v1, Ordering::Plain);
+                    self.b.store(addr2, v2, Ordering::Plain);
+                }
+                1 => {
+                    let v1 = self.b.get_vreg_half(rt, false);
+                    let v2 = self.b.get_vreg_half(rt2, false);
+                    self.b.store(addr, v1, Ordering::Plain);
+                    self.b.store(addr2, v2, Ordering::Plain);
+                }
+                _ => {
+                    let eight = self.b.i64(8);
+                    let lo1 = self.b.get_vreg_half(rt, false);
+                    let hi1 = self.b.get_vreg_half(rt, true);
+                    let addr_hi1 = self.b.add(addr, eight);
+                    self.b.store(addr, lo1, Ordering::Plain);
+                    self.b.store(addr_hi1, hi1, Ordering::Plain);
+                    let lo2 = self.b.get_vreg_half(rt2, false);
+                    let hi2 = self.b.get_vreg_half(rt2, true);
+                    let addr_hi2 = self.b.add(addr2, eight);
+                    self.b.store(addr2, lo2, Ordering::Plain);
+                    self.b.store(addr_hi2, hi2, Ordering::Plain);
+                }
+            }
+        }
+        if let Some(a) = writeback {
+            self.set(rn, a, true);
+        }
+    }
+
+    fn lift_simd_struct_ls(&mut self, word: u32) {
+        let q = (word >> 30) & 1 != 0;
+        let is_single = ((word >> 24) & 0x3F) == 0b001101;
+        let post = (word >> 23) & 1 != 0;
+        let load = (word >> 22) & 1 != 0;
+        let r_bit = ((word >> 21) & 1) as usize;
+        let rm = ((word >> 16) & 31) as u8;
+        let size = ((word >> 10) & 3) as u8;
+        let rn = ((word >> 5) & 31) as u8;
+        let rt = (word & 31) as u8;
+        let datasize = if q { 16usize } else { 8usize };
+        let base = self.x(rn, true);
+        let mut cur_addr = base;
+        let mut total_bytes = 0u64;
+
+        if !is_single {
+            // Multiple structures (`LD1..4`/`ST1..4`).
+            let opcode = (word >> 12) & 0xF;
+            let (rpt, selem): (usize, usize) = match opcode {
+                0b0000 => (1, 4), // LD4/ST4
+                0b0010 => (4, 1), // LD1/ST1 (4 regs)
+                0b0100 => (1, 3), // LD3/ST3
+                0b0110 => (3, 1), // LD1/ST1 (3 regs)
+                0b0111 => (1, 1), // LD1/ST1 (1 reg)
+                0b1000 => (1, 2), // LD2/ST2
+                0b1010 => (2, 1), // LD1/ST1 (2 regs)
+                _ => (1, 1),
+            };
+            let ebytes = 1usize << size;
+            let elems = datasize / ebytes;
+            let t = mem_type(size);
+            if load {
+                for r_idx in 0..rpt {
+                    for e in 0..elems {
+                        for s_idx in 0..selem {
+                            let tt = (rt + (r_idx + s_idx) as u8) & 31;
+                            let v = self.b.load(t, cur_addr, Ordering::Plain);
+                            self.set_v_elem(tt, size, e as u8, v);
+                            let step = self.b.i64(ebytes as u64);
+                            cur_addr = self.b.add(cur_addr, step);
+                            total_bytes += ebytes as u64;
+                        }
+                    }
+                }
+                if !q {
+                    let z = self.b.i64(0);
+                    for k in 0..(rpt * selem) {
+                        let tt = (rt + k as u8) & 31;
+                        self.b.set_vreg_half(tt, true, z);
+                    }
+                }
+            } else {
+                for r_idx in 0..rpt {
+                    for e in 0..elems {
+                        for s_idx in 0..selem {
+                            let tt = (rt + (r_idx + s_idx) as u8) & 31;
+                            let v = self.get_v_elem(tt, size, e as u8);
+                            let vt = self.b.trunc(v, t);
+                            self.b.store(cur_addr, vt, Ordering::Plain);
+                            let step = self.b.i64(ebytes as u64);
+                            cur_addr = self.b.add(cur_addr, step);
+                            total_bytes += ebytes as u64;
+                        }
+                    }
+                }
+            }
+        } else {
+            let opcode = (word >> 13) & 7;
+            let s = ((word >> 12) & 1) as u8;
+            let selem = (((opcode as usize & 1) << 1) | r_bit) + 1;
+            if (opcode >> 1) == 0b11 {
+                // LD1R..4R: load and replicate
+                let ebytes = 1usize << size;
+                let t = mem_type(size);
+                for k in 0..selem {
+                    let tt = (rt + k as u8) & 31;
+                    let v = self.b.load(t, cur_addr, Ordering::Plain);
+                    let v64 = self.b.zext(v, Type::I64);
+                    // Replicate v64 across 64 bits (and optionally upper 64 bits).
+                    let mut rep = v64;
+                    let mut cur = 8u8 << size;
+                    while cur < 64 {
+                        let sh = self.b.i64(cur as u64);
+                        let shifted = self.b.shl(rep, sh);
+                        rep = self.b.or(rep, shifted);
+                        cur *= 2;
+                    }
+                    self.b.set_vreg_half(tt, false, rep);
+                    let hi_val = if q { rep } else { self.b.i64(0) };
+                    self.b.set_vreg_half(tt, true, hi_val);
+                    let step = self.b.i64(ebytes as u64);
+                    cur_addr = self.b.add(cur_addr, step);
+                    total_bytes += ebytes as u64;
+                }
+            } else {
+                let (esize, index) = match opcode >> 1 {
+                    0 => (0u8, (((q as u8) << 3) | (s << 2) | size)),
+                    1 => (1u8, (((q as u8) << 2) | (s << 1) | (size >> 1))),
+                    2 => {
+                        if (size & 1) == 0 {
+                            (2u8, (((q as u8) << 1) | s))
+                        } else {
+                            (3u8, q as u8)
+                        }
+                    }
+                    _ => (0u8, 0u8),
+                };
+                let ebytes = 1u64 << esize;
+                let t = mem_type(esize);
+                for k in 0..selem {
+                    let tt = (rt + k as u8) & 31;
+                    if load {
+                        let v = self.b.load(t, cur_addr, Ordering::Plain);
+                        self.set_v_elem(tt, esize, index, v);
+                    } else {
+                        let v = self.get_v_elem(tt, esize, index);
+                        let vt = self.b.trunc(v, t);
+                        self.b.store(cur_addr, vt, Ordering::Plain);
+                    }
+                    let step = self.b.i64(ebytes);
+                    cur_addr = self.b.add(cur_addr, step);
+                    total_bytes += ebytes;
+                }
+            }
+        }
+
+        if post {
+            let new_base = if rm == 31 {
+                let inc = self.b.i64(total_bytes);
+                self.b.add(base, inc)
+            } else {
+                let inc = self.x(rm, false);
+                self.b.add(base, inc)
+            };
+            self.set(rn, new_base, true);
+        }
+    }
+
+    fn lift_fp_simd(&mut self, kind: FpSimdKind, word: u32) {
+        let zero = self.b.i64(0);
+        match kind {
+            FpSimdKind::Fp1Src => {
+                let ftype = (word >> 22) & 3;
+                let opc = (word >> 15) & 0x3F;
+                let rn = ((word >> 5) & 31) as u8;
+                let rd = (word & 31) as u8;
+                let mask: u64 = match ftype {
+                    0 => 0xFFFF_FFFF,
+                    1 => u64::MAX,
+                    _ => 0xFFFF,
+                };
+                let sign_bit: u64 = match ftype {
+                    0 => 1u64 << 31,
+                    1 => 1u64 << 63,
+                    _ => 1u64 << 15,
+                };
+                match opc {
+                    0b000000 => {
+                        // FMOV
+                        let v = self.b.get_vreg_half(rn, false);
+                        let m = self.b.i64(mask);
+                        let r = self.b.and(v, m);
+                        self.b.set_vreg_half(rd, false, r);
+                        self.b.set_vreg_half(rd, true, zero);
+                    }
+                    0b000001 => {
+                        // FABS
+                        let v = self.b.get_vreg_half(rn, false);
+                        let m = self.b.i64(mask & !sign_bit);
+                        let r = self.b.and(v, m);
+                        self.b.set_vreg_half(rd, false, r);
+                        self.b.set_vreg_half(rd, true, zero);
+                    }
+                    0b000010 => {
+                        // FNEG
+                        let v = self.b.get_vreg_half(rn, false);
+                        let sb = self.b.i64(sign_bit);
+                        let m = self.b.i64(mask);
+                        let x = self.b.xor(v, sb);
+                        let r = self.b.and(x, m);
+                        self.b.set_vreg_half(rd, false, r);
+                        self.b.set_vreg_half(rd, true, zero);
+                    }
+                    0b000011 => {
+                        // FSQRT
+                        let imm = (rd as u32) | ((rn as u32) << 5) | (ftype << 10);
+                        self.b.call_helper(HelperId::FpUnop as u16, imm, zero, zero);
+                    }
+                    0b000100 | 0b000101 | 0b000111 => {
+                        let dst_fmt = match opc {
+                            0b000100 => 0u32,
+                            0b000101 => 1u32,
+                            _ => 2u32,
+                        };
+                        let imm = (rd as u32) | ((rn as u32) << 5) | (ftype << 10) | (dst_fmt << 12);
+                        self.b.call_helper(HelperId::FpCvtFloat as u16, imm, zero, zero);
+                    }
+                    _ => {
+                        let op = match opc {
+                            0b001000 => 1u32,
+                            0b001001 => 2u32,
+                            0b001010 => 3u32,
+                            0b001011 => 4u32,
+                            0b001100 => 5u32,
+                            0b001110 => 6u32,
+                            _ => 7u32,
+                        };
+                        let imm = (rd as u32) | ((rn as u32) << 5) | (ftype << 10) | (op << 12);
+                        self.b.call_helper(HelperId::FpUnop as u16, imm, zero, zero);
+                    }
+                }
+            }
+            FpSimdKind::Fp2Src => {
+                let ftype = (word >> 22) & 3;
+                let rm = (word >> 16) & 31;
+                let op = (word >> 12) & 0xF;
+                let rn = (word >> 5) & 31;
+                let rd = word & 31;
+                let imm = rd | (rn << 5) | (rm << 10) | (ftype << 15) | (op << 17);
+                self.b.call_helper(HelperId::FpBinop as u16, imm, zero, zero);
+            }
+            FpSimdKind::Fp3Src => {
+                let ftype = (word >> 22) & 3;
+                let o1 = (word >> 21) & 1;
+                let rm = (word >> 16) & 31;
+                let o0 = (word >> 15) & 1;
+                let ra = (word >> 10) & 31;
+                let rn = (word >> 5) & 31;
+                let rd = word & 31;
+                let op = (o1 << 1) | o0;
+                let imm = rd | (rn << 5) | (rm << 10) | (ra << 15) | (ftype << 20) | (op << 22);
+                self.b.call_helper(HelperId::FpFma as u16, imm, zero, zero);
+            }
+            FpSimdKind::FpCmp => {
+                let ftype = (word >> 22) & 3;
+                let rm = (word >> 16) & 31;
+                let rn = (word >> 5) & 31;
+                let signal = (word >> 4) & 1;
+                let cmp_zero = (word >> 3) & 1;
+                let imm = rn | (rm << 5) | (ftype << 10) | (cmp_zero << 12) | (signal << 13);
+                self.b.call_helper(HelperId::FpCmp as u16, imm, zero, zero);
+            }
+            FpSimdKind::FpCcmp => {
+                let ftype = (word >> 22) & 3;
+                let rm = (word >> 16) & 31;
+                let cond = (word >> 12) & 0xF;
+                let rn = (word >> 5) & 31;
+                let signal = (word >> 4) & 1;
+                let nzcv = word & 0xF;
+                let imm = rn | (rm << 5) | (ftype << 10) | (cond << 12) | (nzcv << 16) | (signal << 20);
+                self.b.call_helper(HelperId::FpCcmp as u16, imm, zero, zero);
+            }
+            FpSimdKind::FpCsel => {
+                let ftype = (word >> 22) & 3;
+                let rm = ((word >> 16) & 31) as u8;
+                let cond = ((word >> 12) & 0xF) as u8;
+                let rn = ((word >> 5) & 31) as u8;
+                let rd = (word & 31) as u8;
+                let vn = self.b.get_vreg_half(rn, false);
+                let vm = self.b.get_vreg_half(rm, false);
+                let mask: u64 = if ftype == 0 { 0xFFFF_FFFF } else { u64::MAX };
+                let res = if let Some(c) = self.nzcv_cond(cond) {
+                    self.b.select(c, vn, vm)
+                } else {
+                    vn
+                };
+                let res = if ftype == 0 {
+                    let m = self.b.i64(mask);
+                    self.b.and(res, m)
+                } else {
+                    res
+                };
+                self.b.set_vreg_half(rd, false, res);
+                self.b.set_vreg_half(rd, true, zero);
+            }
+            FpSimdKind::FpImm => {
+                let ftype = (word >> 22) & 3;
+                let imm8 = ((word >> 13) & 0xFF) as u8;
+                let rd = (word & 31) as u8;
+                let bits = Self::fp_expand_imm(imm8, ftype == 1);
+                let v = self.b.i64(bits);
+                self.b.set_vreg_half(rd, false, v);
+                self.b.set_vreg_half(rd, true, zero);
+            }
+            FpSimdKind::FpCvtInt => {
+                let sf = (word >> 31) & 1 != 0;
+                let ftype = (word >> 22) & 3;
+                let rmode = (word >> 19) & 3;
+                let opcode = (word >> 16) & 7;
+                let rn = ((word >> 5) & 31) as u8;
+                let rd = (word & 31) as u8;
+                match (rmode, opcode) {
+                    (0b00, 0b110) => {
+                        // FMOV GP <- FP
+                        let v = self.b.get_vreg_half(rn, false);
+                        let v = if sf { v } else { self.b.trunc(v, Type::I32) };
+                        self.set(rd, v, false);
+                    }
+                    (0b00, 0b111) => {
+                        // FMOV FP <- GP
+                        let v = self.r(sf, rn, false);
+                        let v64 = self.b.zext(v, Type::I64);
+                        self.b.set_vreg_half(rd, false, v64);
+                        self.b.set_vreg_half(rd, true, zero);
+                    }
+                    (0b01, 0b110) => {
+                        // FMOV Xd, Vn.D[1]
+                        let v = self.b.get_vreg_half(rn, true);
+                        self.set(rd, v, false);
+                    }
+                    (0b01, 0b111) => {
+                        // FMOV Vd.D[1], Xn
+                        let v = self.x(rn, false);
+                        self.b.set_vreg_half(rd, true, v);
+                    }
+                    (0b00, 0b010) | (0b00, 0b011) => {
+                        // SCVTF / UCVTF (int -> fp)
+                        let unsigned = (opcode & 1) as u32;
+                        let val = self.x(rn, false);
+                        let imm = (rd as u32) | (ftype << 5) | (unsigned << 7) | ((sf as u32) << 8);
+                        self.b.call_helper(HelperId::IntToFp as u16, imm, val, zero);
+                    }
+                    _ => {
+                        // FCVT{N,P,M,Z,A}{S,U} (fp -> int)
+                        let rm_enc = match (rmode, opcode >> 1) {
+                            (0b00, 0b00) => 0u32, // N
+                            (0b00, 0b10) => 4u32, // A
+                            (0b01, 0b00) => 1u32, // P
+                            (0b10, 0b00) => 2u32, // M
+                            _ => 3u32,            // Z
+                        };
+                        let unsigned = (opcode & 1) as u32;
+                        let imm = (rn as u32)
+                            | (ftype << 5)
+                            | (rm_enc << 7)
+                            | (unsigned << 10)
+                            | ((sf as u32) << 11);
+                        let res = self.b.call_helper(HelperId::FpToInt as u16, imm, zero, zero);
+                        let res = if sf { res } else { self.b.trunc(res, Type::I32) };
+                        self.set(rd, res, false);
+                    }
+                }
+            }
+            FpSimdKind::FpCvtFixed => {
+                let sf = (word >> 31) & 1 != 0;
+                let ftype = (word >> 22) & 3;
+                let opcode = (word >> 16) & 7;
+                let scale = (word >> 10) & 0x3F;
+                let fbits = 64 - scale;
+                let rn = ((word >> 5) & 31) as u8;
+                let rd = (word & 31) as u8;
+                if matches!(opcode, 0b010 | 0b011) {
+                    // SCVTF / UCVTF fixed-point
+                    let unsigned = (opcode & 1) as u32;
+                    let val = self.x(rn, false);
+                    let imm = (rd as u32) | (ftype << 5) | (unsigned << 7) | ((sf as u32) << 8) | (fbits << 9);
+                    self.b.call_helper(HelperId::IntToFp as u16, imm, val, zero);
+                } else {
+                    // FCVTZS / FCVTZU fixed-point
+                    let unsigned = (opcode & 1) as u32;
+                    let imm = (rn as u32)
+                        | (ftype << 5)
+                        | (3u32 << 7) // RZ
+                        | (unsigned << 10)
+                        | ((sf as u32) << 11)
+                        | (fbits << 12);
+                    let res = self.b.call_helper(HelperId::FpToInt as u16, imm, zero, zero);
+                    let res = if sf { res } else { self.b.trunc(res, Type::I32) };
+                    self.set(rd, res, false);
+                }
+            }
+            FpSimdKind::SimdCopy => {
+                let q = (word >> 30) & 1 != 0;
+                let op = (word >> 29) & 1 != 0;
+                let imm5 = (word >> 16) & 31;
+                let imm4 = (word >> 11) & 15;
+                let rn = ((word >> 5) & 31) as u8;
+                let rd = (word & 31) as u8;
+                let tz = imm5.trailing_zeros().min(3) as u8;
+                let idx = (imm5 >> (tz + 1)) as u8;
+                if op {
+                    // INS (element)
+                    let src_idx = (imm4 >> tz) as u8;
+                    let v = self.get_v_elem(rn, tz, src_idx);
+                    self.set_v_elem(rd, tz, idx, v);
+                } else {
+                    match imm4 {
+                        0b0000 => {
+                            // DUP (element) — scalar encoding has bit 28 == 1 (`0x5e...`).
+                            let is_scalar = (word >> 28) & 1 != 0;
+                            let v = self.get_v_elem(rn, tz, idx);
+                            if is_scalar {
+                                let v64 = self.b.zext(v, Type::I64);
+                                self.b.set_vreg_half(rd, false, v64);
+                                self.b.set_vreg_half(rd, true, zero);
+                            } else {
+                                let v64 = self.b.zext(v, Type::I64);
+                                let mut rep = v64;
+                                let mut cur = 8u8 << tz;
+                                while cur < 64 {
+                                    let sh = self.b.i64(cur as u64);
+                                    let shifted = self.b.shl(rep, sh);
+                                    rep = self.b.or(rep, shifted);
+                                    cur *= 2;
+                                }
+                                self.b.set_vreg_half(rd, false, rep);
+                                self.b.set_vreg_half(rd, true, if q { rep } else { zero });
+                            }
+                        }
+                        0b0001 => {
+                            // DUP (general)
+                            let v = self.x(rn, false);
+                            let ebits = 8u8 << tz;
+                            let mask = if tz == 3 { u64::MAX } else { (1u64 << ebits) - 1 };
+                            let m = self.b.i64(mask);
+                            let mut rep = self.b.and(v, m);
+                            let mut cur = ebits;
+                            while cur < 64 {
+                                let sh = self.b.i64(cur as u64);
+                                let shifted = self.b.shl(rep, sh);
+                                rep = self.b.or(rep, shifted);
+                                cur *= 2;
+                            }
+                            self.b.set_vreg_half(rd, false, rep);
+                            self.b.set_vreg_half(rd, true, if q { rep } else { zero });
+                        }
+                        0b0011 => {
+                            // INS (general)
+                            let v = self.x(rn, false);
+                            self.set_v_elem(rd, tz, idx, v);
+                        }
+                        0b0101 => {
+                            // SMOV: sign-extend element from lane width to 32 or 64 bits.
+                            let ebits = 8u8 << tz;
+                            let per_half = 8u8 >> tz;
+                            let hi = idx >= per_half;
+                            let sub_idx = if hi { idx - per_half } else { idx };
+                            let half = self.b.get_vreg_half(rn, hi);
+                            let sv64 = self.b.extract(half, sub_idx * ebits, ebits, true);
+                            let sv = if q { sv64 } else { self.b.trunc(sv64, Type::I32) };
+                            self.set(rd, sv, false);
+                        }
+                        0b0111 => {
+                            // UMOV
+                            let v = self.get_v_elem(rn, tz, idx);
+                            self.set(rd, v, false);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            FpSimdKind::SimdModImm => {
+                let q = (word >> 30) & 1 != 0;
+                let op = (word >> 29) & 1 != 0;
+                let abc = (word >> 16) & 7;
+                let cmode = (word >> 12) & 0xF;
+                let defgh = (word >> 5) & 0x1F;
+                let rd = (word & 31) as u8;
+                let imm8 = ((abc << 5) | defgh) as u8;
+                let pattern: u64 = match cmode {
+                    0b0000 | 0b0001 => {
+                        let w = imm8 as u32;
+                        ((w as u64) << 32) | (w as u64)
+                    }
+                    0b0010 | 0b0011 => {
+                        let w = (imm8 as u32) << 8;
+                        ((w as u64) << 32) | (w as u64)
+                    }
+                    0b0100 | 0b0101 => {
+                        let w = (imm8 as u32) << 16;
+                        ((w as u64) << 32) | (w as u64)
+                    }
+                    0b0110 | 0b0111 => {
+                        let w = (imm8 as u32) << 24;
+                        ((w as u64) << 32) | (w as u64)
+                    }
+                    0b1000 | 0b1001 => {
+                        let h = imm8 as u64;
+                        h | (h << 16) | (h << 32) | (h << 48)
+                    }
+                    0b1010 | 0b1011 => {
+                        let h = (imm8 as u64) << 8;
+                        h | (h << 16) | (h << 32) | (h << 48)
+                    }
+                    0b1100 => {
+                        let w = ((imm8 as u32) << 8) | 0xFF;
+                        ((w as u64) << 32) | (w as u64)
+                    }
+                    0b1101 => {
+                        let w = ((imm8 as u32) << 16) | 0xFFFF;
+                        ((w as u64) << 32) | (w as u64)
+                    }
+                    0b1110 => {
+                        if !op {
+                            let b = imm8 as u64;
+                            b * 0x0101_0101_0101_0101
+                        } else {
+                            let mut r = 0u64;
+                            for i in 0..8 {
+                                if ((imm8 >> i) & 1) != 0 {
+                                    r |= 0xFFu64 << (i * 8);
+                                }
+                            }
+                            r
+                        }
+                    }
+                    _ => {
+                        // cmode == 1111: FMOV
+                        if !op {
+                            let f = Self::fp_expand_imm(imm8, false);
+                            f | (f << 32)
+                        } else {
+                            Self::fp_expand_imm(imm8, true)
+                        }
+                    }
+                };
+                let is_orr_bic = cmode <= 0b1011 && (cmode & 1) == 1;
+                let final_pat = if op && cmode != 0b1110 && cmode != 0b1111 && !is_orr_bic {
+                    !pattern
+                } else {
+                    pattern
+                };
+                let pv = self.b.i64(final_pat);
+                if is_orr_bic {
+                    let lo = self.b.get_vreg_half(rd, false);
+                    let hi = self.b.get_vreg_half(rd, true);
+                    let (nlo, nhi) = if op {
+                        // BIC
+                        let np = self.b.i64(!pattern);
+                        (self.b.and(lo, np), self.b.and(hi, np))
+                    } else {
+                        // ORR
+                        (self.b.or(lo, pv), self.b.or(hi, pv))
+                    };
+                    self.b.set_vreg_half(rd, false, nlo);
+                    self.b.set_vreg_half(rd, true, if q { nhi } else { zero });
+                } else {
+                    self.b.set_vreg_half(rd, false, pv);
+                    self.b.set_vreg_half(rd, true, if q { pv } else { zero });
+                }
+            }
+            FpSimdKind::SimdShiftImm => {
+                self.b.call_helper(HelperId::SimdShiftImm as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdThreeSame => {
+                self.b.call_helper(HelperId::SimdThreeSame as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdThreeDiff => {
+                self.b.call_helper(HelperId::SimdThreeDiff as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdTwoRegMisc => {
+                self.b.call_helper(HelperId::SimdTwoRegMisc as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdIndexed => {
+                self.b.call_helper(HelperId::SimdIndexed as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdAcrossLanes => {
+                self.b.call_helper(HelperId::SimdAcrossLanes as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdPermute => {
+                self.b.call_helper(HelperId::SimdPermute as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdExt => {
+                self.b.call_helper(HelperId::SimdExt as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdTbl => {
+                self.b.call_helper(HelperId::SimdTbl as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdScalarPairwise => {
+                self.b.call_helper(HelperId::SimdScalarPairwise as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdScalarThreeSame => {
+                self.b.call_helper(HelperId::SimdScalarThreeSame as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdScalarTwoRegMisc => {
+                self.b.call_helper(HelperId::SimdScalarTwoRegMisc as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdScalarShiftImm => {
+                self.b.call_helper(HelperId::SimdScalarShiftImm as u16, word, zero, zero);
+            }
+            FpSimdKind::SimdScalarIndexed => {
+                self.b.call_helper(HelperId::SimdScalarIndexed as u16, word, zero, zero);
+            }
+            FpSimdKind::Aes => {
+                let rd = word & 31;
+                let rn = (word >> 5) & 31;
+                let op = ((word >> 12) & 0x1F) - 0b00100;
+                let imm = rd | (rn << 5) | (op << 10);
+                self.b.call_helper(HelperId::Aes as u16, imm, zero, zero);
+            }
+            FpSimdKind::Sha1 => {
+                let rd = word & 31;
+                let rn = (word >> 5) & 31;
+                let rm = (word >> 16) & 31;
+                let op = if ((word >> 21) & 1) == 0 {
+                    // SHA1C=0, SHA1P=1, SHA1M=2, SHA1SU0=3
+                    (word >> 12) & 3
+                } else {
+                    // SHA1H=4, SHA1SU1=5
+                    4 + ((word >> 12) & 1)
+                };
+                let imm = rd | (rn << 5) | (rm << 10) | (op << 15);
+                self.b.call_helper(HelperId::Sha1 as u16, imm, zero, zero);
+            }
+            FpSimdKind::Sha256 => {
+                let rd = word & 31;
+                let rn = (word >> 5) & 31;
+                let rm = (word >> 16) & 31;
+                let op = if ((word >> 21) & 1) == 0 {
+                    match (word >> 12) & 0xF {
+                        0b0100 => 0u32, // SHA256H
+                        0b0101 => 1u32, // SHA256H2
+                        _ => 3u32,      // SHA256SU1
+                    }
+                } else {
+                    2u32 // SHA256SU0
+                };
+                let imm = rd | (rn << 5) | (rm << 10) | (op << 15);
+                self.b.call_helper(HelperId::Sha256 as u16, imm, zero, zero);
+            }
         }
     }
 }

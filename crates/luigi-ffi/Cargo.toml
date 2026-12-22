@@ -11,5 +11,12 @@ publish.workspace = true
 name = "luigi"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
+[dependencies]
+luigi-vmm.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+luigi-mmu.workspace = true
+
 [lints]
 workspace = true

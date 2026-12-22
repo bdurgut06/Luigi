@@ -1,0 +1,574 @@
+//! KVM regression tests for how an external VMM (QEMU) drives the C ABI: vCPU reset, refused exits, memory-map changes
+//! during an exit, pausing the clock, dirty logging, and the synchronized register state.
+
+use std::ffi::CStr;
+use std::ptr;
+use std::thread;
+use std::time::Duration;
+
+use luigi::*;
+use luigi_mmu::proto::{PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H};
+
+/// Main RAM: code at the start, exception vectors at `VBAR`, data from `DATA` on.
+const RAM: u64 = 0x4000_0000;
+const VBAR: u64 = RAM + 0x1_0000;
+const DATA: u64 = RAM + 0x10_0000;
+/// Second RAM region, in another 1 GiB so that it needs its own page tables.
+const RAM2: u64 = 0x8000_0000;
+const REGION_SIZE: usize = 4 << 20;
+const MMIO: u64 = 0x0900_0000;
+
+const TWO_MIB: usize = 2 << 20;
+/// `HVC #7` in the exception handler reports a taken exception.
+const HANDLER_IMM: u64 = 7;
+
+const HVC0: u32 = 0xD400_0002;
+const EXCEPTION_HANDLER: &[u32] = &[
+    0xD538_520A, // mrs x10, esr_el1
+    0xD538_600B, // mrs x11, far_el1
+    0xD538_402C, // mrs x12, elr_el1
+    0xD400_00E2, // hvc #7
+    0x1400_0000, // b .
+];
+
+const EC_DATA_ABORT_EL1: u64 = 0x25;
+const ESR_IL: u64 = 1 << 25;
+const ESR_WNR: u64 = 1 << 6;
+
+/// A 2 MiB aligned anonymous mapping that stays alive for the whole test process.
+fn alloc_region() -> *mut u8 {
+    // SAFETY: fresh anonymous RW mapping, checked below.
+    let p = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            REGION_SIZE + TWO_MIB,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(p, libc::MAP_FAILED, "mmap failed");
+    (p as usize).next_multiple_of(TWO_MIB) as *mut u8
+}
+
+struct TestVm {
+    vm: *mut LuigiVm,
+    vcpu: *mut LuigiVcpu,
+    ram: *mut u8,
+    ram2: *mut u8,
+}
+
+impl TestVm {
+    fn new() -> TestVm {
+        let cfg = LuigiVmConfig {
+            max_insns: 32,
+            optimize: 1,
+            max_regs: 0,
+            trap_brk: 0,
+            trap_hvc: 1,
+            cntfrq_hz: 62_500_000,
+        };
+        // SAFETY: valid config pointer.
+        let vm = unsafe { luigi_vm_create(&cfg) };
+        assert!(!vm.is_null(), "luigi_vm_create: {}", last_err());
+        // SAFETY: valid `vm`.
+        let vcpu = unsafe { luigi_vcpu_create(vm, 0) };
+        assert!(!vcpu.is_null(), "luigi_vcpu_create: {}", last_err());
+        let t = TestVm {
+            vm,
+            vcpu,
+            ram: alloc_region(),
+            ram2: alloc_region(),
+        };
+        t.map(RAM, t.ram);
+        t.map(RAM2, t.ram2);
+        for vector in (0..0x800).step_by(0x80) {
+            t.code(VBAR + vector, EXCEPTION_HANDLER);
+        }
+        t
+    }
+
+    fn map(&self, pa: u64, host: *mut u8) {
+        // SAFETY: `host` points to `REGION_SIZE` bytes that are never unmapped.
+        check(unsafe { luigi_mem_map(self.vm, pa, host, REGION_SIZE as u64, 0) });
+    }
+
+    fn unmap(&self, pa: u64) {
+        // SAFETY: valid `vm`.
+        check(unsafe { luigi_mem_unmap(self.vm, pa, REGION_SIZE as u64) });
+    }
+
+    fn host_ptr(&self, pa: u64) -> *mut u8 {
+        let (base, start) = if pa >= RAM2 { (self.ram2, RAM2) } else { (self.ram, RAM) };
+        let off = (pa - start) as usize;
+        assert!(off < REGION_SIZE);
+        // SAFETY: `off` is inside the region.
+        unsafe { base.add(off) }
+    }
+
+    fn write64(&self, pa: u64, val: u64) {
+        // SAFETY: inside guest RAM, and the vCPU is not running.
+        unsafe { self.host_ptr(pa).cast::<u64>().write_volatile(val) };
+    }
+
+    fn code(&self, pa: u64, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            // SAFETY: inside guest RAM, and the vCPU is not running.
+            unsafe { self.host_ptr(pa + i as u64 * 4).cast::<u32>().write_volatile(*w) };
+        }
+    }
+
+    fn state(&self) -> LuigiVcpuState {
+        let mut st = LuigiVcpuState::default();
+        // SAFETY: valid pointers.
+        check(unsafe { luigi_vcpu_get_state(self.vcpu, &mut st) });
+        st
+    }
+
+    fn set_state(&self, st: &LuigiVcpuState) {
+        // SAFETY: valid pointers.
+        check(unsafe { luigi_vcpu_set_state(self.vcpu, st) });
+    }
+
+    /// Points the vCPU at `pc` in EL1 with interrupts masked and `x[r] = v` for every pair in `regs`.
+    fn start_at(&self, pc: u64, regs: &[(usize, u64)]) {
+        let mut st = self.state();
+        st.pc = pc;
+        st.sp = RAM + 0x8000;
+        st.vbar_el1 = VBAR;
+        st.pstate = PSTATE_EL1H | PSTATE_DAIF_MASK;
+        for &(r, v) in regs {
+            st.x[r] = v;
+        }
+        self.set_state(&st);
+    }
+
+    fn run(&self) -> LuigiExit {
+        let mut exit = LuigiExit::default();
+        // SAFETY: valid pointers.
+        let r = unsafe { luigi_vcpu_run(self.vcpu, &mut exit) };
+        assert_eq!(r, 0, "luigi_vcpu_run: {}", last_err());
+        exit
+    }
+
+    /// Runs to the next exit, which must be `HVC #imm`, and returns the registers at that point.
+    fn run_to_hvc(&self, imm: u64) -> LuigiVcpuState {
+        let exit = self.run();
+        assert_eq!(exit.kind, LuigiExitKind::Psci, "{exit:?}");
+        let st = self.state();
+        assert_eq!(
+            exit.addr_or_reg, imm,
+            "esr={:#x} far={:#x} elr={:#x}",
+            st.x[10], st.x[11], st.x[12]
+        );
+        st
+    }
+
+    fn complete(&self, value: u64) {
+        // SAFETY: valid handle.
+        check(unsafe { luigi_vcpu_complete_exit(self.vcpu, value) });
+    }
+
+    /// Resumes after an `HVC` exit and stops again right behind the instruction, where the state may be replaced.
+    fn finish_hvc(&self) {
+        self.complete(0);
+        // SAFETY: valid handle.
+        unsafe { luigi_vcpu_kick(self.vcpu) };
+        assert_eq!(self.run().kind, LuigiExitKind::Kick);
+    }
+
+    fn fail(&self, esr: u64) {
+        // SAFETY: valid handle.
+        check(unsafe { luigi_vcpu_fail_exit(self.vcpu, esr) });
+    }
+
+    fn reset(&self) {
+        // SAFETY: valid handle.
+        check(unsafe { luigi_vcpu_reset(self.vcpu) });
+    }
+
+    /// Runs the single instruction `insn` until its exit, refuses that exit, and returns `(ESR, FAR)` as seen by the
+    /// guest's exception handler.
+    fn refuse(&self, insn: u32, regs: &[(usize, u64)], kind: LuigiExitKind, esr: u64) -> (u64, u64) {
+        self.reset();
+        self.code(RAM, &[insn, HVC0]);
+        self.start_at(RAM, regs);
+        let exit = self.run();
+        assert_eq!(exit.kind, kind, "{exit:?}");
+        self.fail(esr);
+        let st = self.run_to_hvc(HANDLER_IMM);
+        assert_eq!(st.x[12], RAM, "ELR must point at the refused instruction");
+        (st.x[10], st.x[11])
+    }
+}
+
+impl Drop for TestVm {
+    fn drop(&mut self) {
+        // SAFETY: valid handles, transferred back to Rust exactly once.
+        unsafe {
+            luigi_vcpu_destroy(self.vcpu);
+            luigi_vm_destroy(self.vm);
+        }
+    }
+}
+
+fn last_err() -> String {
+    // SAFETY: `luigi_last_error` returns a valid thread-local NUL-terminated string.
+    unsafe { CStr::from_ptr(luigi_last_error()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[track_caller]
+fn check(r: i32) {
+    assert_eq!(r, 0, "{}", last_err());
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn reset_with_mmu_off_drops_old_page_tables() {
+    let t = TestVm::new();
+    t.code(RAM, &[0xF940_0045, HVC0]); // ldr x5, [x2]
+    t.code(
+        RAM + 0x100,
+        &[
+            0xF940_0024, // ldr x4, [x1]
+            0xF940_0045, // ldr x5, [x2]
+            0xF940_0066, // ldr x6, [x3]
+            0xF940_00E7, // ldr x7, [x7]
+            0xF940_0108, // ldr x8, [x8]
+            HVC0,
+        ],
+    );
+    let (a, b) = (DATA, DATA + 0x1000);
+    let (c, d) = (RAM2, RAM2 + 0x20_0000);
+    for (pa, v) in [(a, 0xAAAA), (b, 0xBBBB), (c, 0xCCCC), (d, 0xDDDD)] {
+        t.write64(pa, v);
+    }
+
+    t.start_at(RAM, &[(2, a)]);
+    assert_eq!(t.run_to_hvc(0).x[5], 0xAAAA);
+
+    for _ in 0..3 {
+        t.reset();
+        // The last load is just past the second region, so it must reach the VMM as MMIO.
+        t.start_at(
+            RAM + 0x100,
+            &[(1, c), (2, a), (3, d), (7, b), (8, RAM2 + REGION_SIZE as u64)],
+        );
+        let exit = t.run();
+        assert_eq!(exit.kind, LuigiExitKind::Mmio, "{exit:?}");
+        assert_eq!(exit.addr_or_reg, RAM2 + REGION_SIZE as u64);
+        t.complete(0xEEEE);
+        let st = t.run_to_hvc(0);
+        assert_eq!(st.x[4..9], [0xCCCC, 0xAAAA, 0xDDDD, 0xBBBB, 0xEEEE]);
+    }
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn reset_forgets_chained_blocks() {
+    let t = TestVm::new();
+    // Counts even and odd values of x0 down to 0, through enough small blocks to get them chained.
+    let count_loop = [
+        0xF100_0400, // loop: subs x0, x0, #1
+        0x5400_00C0, // b.eq done
+        0x3600_0060, // tbz w0, #0, even
+        0x9100_0484, // add x4, x4, #1
+        0x17FF_FFFC, // b loop
+        0x9100_04A5, // even: add x5, x5, #1
+        0x17FF_FFFA, // b loop
+    ];
+    let mut first = count_loop.to_vec();
+    first.push(HVC0);
+    t.code(RAM, &first);
+
+    // Same loop three times with a TLBI in between, which makes the stub undo its chain patches.
+    let mut second = vec![
+        0xD280_0074, // mov x20, #3
+        0xD280_1900, // again: mov x0, #200
+        0x9400_0007, // bl loop
+        0xD508_871F, // tlbi vmalle1
+        0xD503_3F9F, // dsb sy
+        0xD503_3FDF, // isb
+        0xF100_0694, // subs x20, x20, #1
+        0x54FF_FF41, // b.ne again
+        HVC0,
+    ];
+    second.extend_from_slice(&count_loop);
+    second.push(0xD65F_03C0); // done: ret
+    t.code(RAM + 0x1000, &second);
+
+    t.start_at(RAM, &[(0, 200), (4, 0), (5, 0)]);
+    let st = t.run_to_hvc(0);
+    assert_eq!((st.x[4], st.x[5]), (100, 99));
+    for _ in 0..3 {
+        t.reset();
+        t.start_at(RAM + 0x1000, &[(4, 0), (5, 0)]);
+        let st = t.run_to_hvc(0);
+        assert_eq!((st.x[4], st.x[5]), (300, 297));
+    }
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn refused_mmio_raises_external_abort() {
+    let t = TestVm::new();
+    let abort = EC_DATA_ABORT_EL1 << 26 | ESR_IL | 0x10;
+    let load = t.refuse(0xF940_0024, &[(1, MMIO + 8)], LuigiExitKind::Mmio, 0); // ldr x4, [x1]
+    assert_eq!(load, (abort, MMIO + 8));
+    let store = t.refuse(0xB900_0024, &[(1, MMIO)], LuigiExitKind::Mmio, 0); // str w4, [x1]
+    assert_eq!(store, (abort | ESR_WNR, MMIO));
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn refused_sysreg_and_calls_raise_exceptions() {
+    let t = TestVm::new();
+    let undef = ESR_IL;
+    let trap = 0x18 << 26 | ESR_IL | 0x1234;
+
+    let mrs = 0xD538_CCA9; // mrs x9, icc_sre_el1
+    assert_eq!(t.refuse(mrs, &[], LuigiExitKind::Sysreg, 0).0, undef);
+    assert_eq!(t.refuse(mrs, &[], LuigiExitKind::Sysreg, trap).0, trap);
+    let msr = 0xD518_4609; // msr icc_pmr_el1, x9
+    assert_eq!(t.refuse(msr, &[], LuigiExitKind::Sysreg, 0).0, undef);
+    assert_eq!(t.refuse(HVC0, &[], LuigiExitKind::Psci, 0).0, undef);
+    let smc = 0xD400_0003; // smc #0
+    assert_eq!(t.refuse(smc, &[], LuigiExitKind::Psci, 0).0, undef);
+
+    // The exit names the transfer register, so the VMM can build a full syndrome.
+    t.reset();
+    t.code(RAM, &[mrs, HVC0]);
+    t.start_at(RAM, &[]);
+    assert_eq!(t.run().extra, 9);
+    t.complete(0x55);
+    assert_eq!(t.run_to_hvc(0).x[9], 0x55);
+
+    // With nothing pending there is nothing to refuse.
+    t.complete(0);
+    // SAFETY: valid handle.
+    assert_ne!(unsafe { luigi_vcpu_fail_exit(t.vcpu, 0) }, 0);
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn el0_cannot_reach_the_vmm_with_hvc_or_smc() {
+    let t = TestVm::new();
+    for insn in [HVC0, 0xD400_0003] {
+        t.reset();
+        t.code(RAM, &[insn]);
+        t.start_at(RAM, &[]);
+        let mut st = t.state();
+        st.pstate = PSTATE_EL0T | PSTATE_DAIF_MASK;
+        t.set_state(&st);
+        let st = t.run_to_hvc(HANDLER_IMM);
+        assert_eq!((st.x[10], st.x[12]), (ESR_IL, RAM));
+    }
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn atomics_on_mmio_abort_instead_of_storing() {
+    let t = TestVm::new();
+    let ldadd = 0xF824_0025; // ldadd x4, x5, [x1]
+    let casp = 0x4824_7C26; // casp x4, x5, x6, x7, [x1]
+    for insn in [ldadd, casp] {
+        t.reset();
+        t.code(RAM, &[insn, HVC0]);
+        t.start_at(RAM, &[(1, MMIO)]);
+        let st = t.run_to_hvc(HANDLER_IMM);
+        assert_eq!(st.x[10] & 0x3F, 0x35, "esr={:#x}", st.x[10]);
+        assert_eq!((st.x[11], st.x[12]), (MMIO, RAM));
+    }
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn unmap_during_mmio_exit() {
+    let t = TestVm::new();
+    t.write64(DATA, 0x1111);
+    t.write64(RAM2, 0x2222);
+    t.code(
+        RAM,
+        &[
+            0xF940_0066, // ldr x6, [x3]
+            0xF900_0024, // str x4, [x1]
+            0xF940_0045, // ldr x5, [x2]
+            0xF940_0066, // ldr x6, [x3]
+            HVC0,
+        ],
+    );
+    // The store unmaps the second region (as switching flash to command mode does). The rest of the block still has
+    // to run, and must see the region as MMIO although it was mapped a moment ago.
+    t.start_at(RAM, &[(1, MMIO), (2, DATA), (3, RAM2)]);
+    assert_eq!(t.run().addr_or_reg, MMIO);
+    assert_eq!(t.state().pc, RAM);
+    t.unmap(RAM2);
+    t.complete(0);
+    let exit = t.run();
+    assert_eq!((exit.kind, exit.addr_or_reg), (LuigiExitKind::Mmio, RAM2));
+    t.complete(0x3333);
+    let st = t.run_to_hvc(0);
+    assert_eq!((st.x[5], st.x[6]), (0x1111, 0x3333));
+
+    // Mapping it again brings the RAM back.
+    t.finish_hvc();
+    t.map(RAM2, t.ram2);
+    t.code(RAM + 0x100, &[0xF940_0066, HVC0]);
+    t.start_at(RAM + 0x100, &[]);
+    assert_eq!(t.run_to_hvc(0).x[6], 0x2222);
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn paused_clock_stands_still() {
+    let t = TestVm::new();
+    t.code(RAM, &[0xD53B_E024, HVC0]); // mrs x4, cntpct_el0
+    let read = || {
+        t.start_at(RAM, &[]);
+        let v = t.run_to_hvc(0).x[4];
+        t.finish_hvc();
+        v
+    };
+    let set_running = |running| {
+        // SAFETY: valid handle, and the vCPU is not running.
+        check(unsafe { luigi_vm_set_clock_running(t.vm, running) });
+    };
+    // 62.5 MHz: 200 ms are 12.5 M ticks.
+    let before = read();
+    set_running(false);
+    set_running(false);
+    thread::sleep(Duration::from_millis(200));
+    set_running(true);
+    set_running(true);
+    let after = read();
+    assert!(after > before);
+    assert!(
+        after - before < 6_250_000,
+        "guest time ran while paused: {}",
+        after - before
+    );
+    thread::sleep(Duration::from_millis(200));
+    assert!(read() - after >= 12_000_000, "guest time must run again after resuming");
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn dirty_log_reports_guest_writes() {
+    let t = TestVm::new();
+    let pages = REGION_SIZE / 4096;
+    let set = |enable| {
+        // SAFETY: valid handle.
+        unsafe { luigi_mem_set_dirty_log(t.vm, RAM2, REGION_SIZE as u64, enable) }
+    };
+    let get = |words: usize| {
+        let mut bits = vec![0u64; words];
+        // SAFETY: valid handle and `words` writable words.
+        let r = unsafe { luigi_mem_get_dirty_log(t.vm, RAM2, REGION_SIZE as u64, bits.as_mut_ptr(), words) };
+        let dirty: Vec<usize> = (0..words * 64).filter(|p| bits[p / 64] >> (p % 64) & 1 != 0).collect();
+        (r, dirty)
+    };
+    let words = pages.div_ceil(64);
+    let write = |a: u64, b: u64| {
+        t.start_at(RAM, &[(1, a), (2, b), (4, 1)]);
+        t.run_to_hvc(0);
+        t.finish_hvc();
+    };
+    t.code(RAM, &[0xF900_0024, 0xF900_0044, HVC0]); // str x4, [x1]; str x4, [x2]
+
+    assert_ne!(get(words).0, 0, "tracking is off");
+    // Map both pages writable first: tracking must also catch writes through existing mappings.
+    write(RAM2 + 0x3000, RAM2 + 0x20_5000);
+    check(set(true));
+    assert_ne!(get(words - 1).0, 0, "bitmap too small");
+    assert_eq!(get(words), (0, vec![]));
+    write(RAM2 + 0x3000, RAM2 + 0x20_5000);
+    assert_eq!(get(words), (0, vec![3, 0x205]));
+    assert_eq!(get(words), (0, vec![]), "fetching clears the log");
+    write(RAM2 + 0x3000, DATA);
+    assert_eq!(get(words), (0, vec![3]));
+    check(set(false));
+    assert_ne!(get(words).0, 0);
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn el1_registers_reach_the_guest_and_back() {
+    let t = TestVm::new();
+    t.code(
+        RAM,
+        &[
+            0xD538_D020, // mrs x0, contextidr_el1
+            0xD538_7401, // mrs x1, par_el1
+            0xD538_A302, // mrs x2, amair_el1
+            0xD53A_0003, // mrs x3, csselr_el1
+            0xD538_E104, // mrs x4, cntkctl_el1
+            0xD530_0245, // mrs x5, mdscr_el1
+            0xD530_1186, // mrs x6, oslsr_el1
+            0xD538_5107, // mrs x7, afsr0_el1
+            0xD538_5128, // mrs x8, afsr1_el1
+            HVC0,
+        ],
+    );
+    t.start_at(RAM, &[]);
+    let mut st = t.state();
+    st.contextidr_el1 = 0x101;
+    st.par_el1 = 0x102;
+    st.amair_el1 = 0x103;
+    st.csselr_el1 = 0x2;
+    st.cntkctl_el1 = 0x105;
+    st.mdscr_el1 = 0x1000;
+    st.oslsr_el1 = 0xA;
+    st.afsr0_el1 = 0x108;
+    st.afsr1_el1 = 0x109;
+    t.set_state(&st);
+    assert_eq!(t.state(), st);
+    let st = t.run_to_hvc(0);
+    assert_eq!(st.x[..9], [0x101, 0x102, 0x103, 0x2, 0x105, 0x1000, 0xA, 0x108, 0x109]);
+
+    t.reset();
+    let st = t.state();
+    assert_eq!(
+        (st.amair_el1, st.csselr_el1, st.mdscr_el1, st.oslsr_el1),
+        (0, 0, 0, 0x8)
+    );
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn kick_stops_at_a_consistent_state() {
+    let t = TestVm::new();
+    t.code(
+        RAM,
+        &[
+            0x9100_0400, // loop: add x0, x0, #1
+            0x9100_0421, // add x1, x1, #1
+            0x9100_0442, // add x2, x2, #1
+            0x9100_0463, // add x3, x3, #1
+            0x17FF_FFFC, // b loop
+        ],
+    );
+    t.start_at(RAM, &[(0, 0), (1, 0), (2, 0), (3, 0)]);
+    let vcpu = t.vcpu as usize;
+    let mut last = 0;
+    for i in 0..200 {
+        let kicker = thread::spawn(move || {
+            thread::sleep(Duration::from_micros(100 + i * 7));
+            // SAFETY: the vCPU outlives this thread, which is joined below; kicking is allowed from any thread.
+            unsafe { luigi_vcpu_kick(vcpu as *mut LuigiVcpu) };
+        });
+        assert_eq!(t.run().kind, LuigiExitKind::Kick);
+        kicker.join().expect("kicker panicked");
+        let x = t.state().x;
+        assert!(
+            x[0] == x[1] && x[1] == x[2] && x[2] == x[3],
+            "torn state: {:?}",
+            &x[..4]
+        );
+        assert!(x[0] >= last);
+        last = x[0];
+    }
+    assert!(last > 0);
+}

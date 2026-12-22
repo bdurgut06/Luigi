@@ -221,6 +221,10 @@ fn instruction_forms() {
         ("bswap r13", &|a| a.bswap(Size::Q, Reg::R13)),
         ("bswap edi", &|a| a.bswap(Size::D, Reg::RDI)),
         ("bt rax, 0x3f", &|a| a.bt_ri(Size::Q, Reg::RAX, 63)),
+        ("btc rcx, 0x2f", &|a| a.btc_ri(Size::Q, Reg::RCX, 47)),
+        ("int 0x80", &|a| a.int(0x80)),
+        ("syscall", &|a| a.syscall()),
+        ("ud2", &|a| a.ud2()),
         ("setae sil", &|a| a.setcc(Cc::Ae, Reg::RSI)),
         ("sete [r15+0x109]", &|a| a.setcc(Cc::E, Mem::base(Reg::R15, 0x109))),
         ("cmovl r10, rbx", &|a| a.cmov(Cc::L, Size::Q, Reg::R10, Reg::RBX)),
@@ -235,6 +239,26 @@ fn instruction_forms() {
         }),
         ("jmp qword ptr [rcx+0x8]", &|a| a.jmp_indirect(Mem::base(Reg::RCX, 8))),
         ("jmp rax", &|a| a.jmp_indirect(Reg::RAX)),
+        ("call qword ptr [r15+0x138]", &|a| {
+            a.call_indirect(Mem::base(Reg::R15, 0x138))
+        }),
+        ("call rax", &|a| a.call_indirect(Reg::RAX)),
+        ("lock cmpxchg [rcx], rdx", &|a| {
+            a.lock_cmpxchg(Size::Q, Mem::base(Reg::RCX, 0), Reg::RDX)
+        }),
+        ("lock cmpxchg [rcx], sil", &|a| {
+            a.lock_cmpxchg(Size::B, Mem::base(Reg::RCX, 0), Reg::RSI)
+        }),
+        ("lock cmpxchg16b [rcx]", &|a| a.lock_cmpxchg16b(Mem::base(Reg::RCX, 0))),
+        ("lock cmpxchg8b [rcx]", &|a| a.lock_cmpxchg8b(Mem::base(Reg::RCX, 0))),
+        ("lock xadd [rcx], rdx", &|a| {
+            a.lock_xadd(Size::Q, Mem::base(Reg::RCX, 0), Reg::RDX)
+        }),
+        ("lock xadd [rcx], edx", &|a| {
+            a.lock_xadd(Size::D, Mem::base(Reg::RCX, 0), Reg::RDX)
+        }),
+        ("xchg [rcx], rdx", &|a| a.xchg_mr(Size::Q, Mem::base(Reg::RCX, 0), Reg::RDX)),
+        ("xchg [rcx], dil", &|a| a.xchg_mr(Size::B, Mem::base(Reg::RCX, 0), Reg::RDI)),
         ("push r12", &|a| a.push(Reg::R12)),
         ("pop rbx", &|a| a.pop(Reg::RBX)),
         ("mfence", &|a| a.mfence()),

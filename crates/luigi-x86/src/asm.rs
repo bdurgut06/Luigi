@@ -667,6 +667,12 @@ impl Asm {
         self.byte(bit);
     }
 
+    /// `btc r/m, imm` (bit test and complement).
+    pub fn btc_ri(&mut self, size: Size, rm: impl Into<Rm>, bit: u8) {
+        self.modrm(size, None, &[0x0F, 0xBA], 7, rm.into(), (false, false));
+        self.byte(bit);
+    }
+
     /// `setcc r8`.
     pub fn setcc(&mut self, cc: Cc, dst: impl Into<Rm>) {
         self.modrm(Size::D, None, &[0x0F, 0x90 + cc as u8], 0, dst.into(), (false, true));
@@ -743,6 +749,43 @@ impl Asm {
         self.modrm(Size::D, None, &[0xFF], 4, target.into(), (false, false));
     }
 
+    /// `call r/m64`.
+    pub fn call_indirect(&mut self, target: impl Into<Rm>) {
+        self.modrm(Size::D, None, &[0xFF], 2, target.into(), (false, false));
+    }
+
+    /// `lock cmpxchg [mem], src` (compares `[mem]` against `rax`/`eax`/`ax`/`al`).
+    pub fn lock_cmpxchg(&mut self, size: Size, mem: Mem, src: Reg) {
+        self.byte(0xF0);
+        let opcode = if size == Size::B { 0xB0 } else { 0xB1 };
+        self.modrm(size, None, &[0x0F, opcode], src.0, Rm::Mem(mem), (size == Size::B, false));
+    }
+
+    /// `lock cmpxchg16b [mem]` (compares against `rdx:rax`, stores `rcx:rbx` on match).
+    pub fn lock_cmpxchg16b(&mut self, mem: Mem) {
+        self.byte(0xF0);
+        self.modrm(Size::Q, None, &[0x0F, 0xC7], 1, Rm::Mem(mem), (false, false));
+    }
+
+    /// `lock cmpxchg8b [mem]` (compares against `edx:eax`, stores `ecx:ebx` on match).
+    pub fn lock_cmpxchg8b(&mut self, mem: Mem) {
+        self.byte(0xF0);
+        self.modrm(Size::D, None, &[0x0F, 0xC7], 1, Rm::Mem(mem), (false, false));
+    }
+
+    /// `lock xadd [mem], src` (atomically exchanges `[mem]` and `src`, storing their sum into `[mem]`).
+    pub fn lock_xadd(&mut self, size: Size, mem: Mem, src: Reg) {
+        self.byte(0xF0);
+        let opcode = if size == Size::B { 0xC0 } else { 0xC1 };
+        self.modrm(size, None, &[0x0F, opcode], src.0, Rm::Mem(mem), (size == Size::B, false));
+    }
+
+    /// `xchg [mem], reg` (implicitly locked on x86-64).
+    pub fn xchg_mr(&mut self, size: Size, mem: Mem, reg: Reg) {
+        let opcode = if size == Size::B { 0x86 } else { 0x87 };
+        self.modrm(size, None, &[opcode], reg.0, Rm::Mem(mem), (size == Size::B, false));
+    }
+
     pub fn push(&mut self, r: Reg) {
         if r.high() {
             self.byte(0x41);
@@ -767,6 +810,21 @@ impl Asm {
 
     pub fn int3(&mut self) {
         self.byte(0xCC);
+    }
+
+    /// `int imm8`.
+    pub fn int(&mut self, vector: u8) {
+        self.bytes(&[0xCD, vector]);
+    }
+
+    /// `syscall`.
+    pub fn syscall(&mut self) {
+        self.bytes(&[0x0F, 0x05]);
+    }
+
+    /// `ud2`.
+    pub fn ud2(&mut self) {
+        self.bytes(&[0x0F, 0x0B]);
     }
 
     /// Pads with single-byte `nop`s until `(pos + offset) % align == 0`.

@@ -1,7 +1,9 @@
 //! Regions (the translation unit) and the builder that creates them.
 
 use crate::inst::{Block, Inst, InstData, Value};
-use crate::types::{BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp, mask};
+use crate::types::{
+    AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp, mask,
+};
 
 /// One translation unit: basic blocks of SSA instructions with a single entry (block 0) and one or more exits.
 ///
@@ -12,6 +14,8 @@ pub struct Region {
     /// Guest address of the first instruction.
     pub entry_pc: u64,
     insts: Vec<InstData>,
+    /// Guest PC corresponding to each instruction in `insts`.
+    inst_pcs: Vec<u64>,
     blocks: Vec<Vec<Value>>,
 }
 
@@ -20,6 +24,7 @@ impl Region {
         Region {
             entry_pc,
             insts: Vec::new(),
+            inst_pcs: Vec::new(),
             blocks: vec![Vec::new()],
         }
     }
@@ -68,10 +73,21 @@ impl Region {
             .unwrap_or_else(|| panic!("{v:?} has no result"))
     }
 
+    /// Guest PC associated with instruction `v`.
+    pub fn inst_pc(&self, v: Value) -> u64 {
+        self.inst_pcs.get(v.index()).copied().unwrap_or(self.entry_pc)
+    }
+
     /// Appends an instruction to the arena without placing it in a block.
     pub fn push_inst(&mut self, inst: Inst, ty: Option<Type>) -> Value {
+        self.push_inst_at(inst, ty, self.entry_pc)
+    }
+
+    /// Appends an instruction to the arena with an explicit guest PC.
+    pub fn push_inst_at(&mut self, inst: Inst, ty: Option<Type>, pc: u64) -> Value {
         let v = Value(self.insts.len() as u32);
         self.insts.push(InstData { inst, ty });
+        self.inst_pcs.push(pc);
         v
     }
 
@@ -172,6 +188,7 @@ impl Region {
 pub struct Builder {
     region: Region,
     current: Block,
+    current_pc: u64,
 }
 
 impl Builder {
@@ -179,7 +196,13 @@ impl Builder {
         Builder {
             region: Region::new(entry_pc),
             current: Block::ENTRY,
+            current_pc: entry_pc,
         }
+    }
+
+    /// Sets the guest PC recorded for subsequent emitted instructions.
+    pub fn set_current_pc(&mut self, pc: u64) {
+        self.current_pc = pc;
     }
 
     pub fn finish(self) -> Region {
@@ -213,7 +236,7 @@ impl Builder {
 
     /// Appends `inst` with result type `ty` to the current block.
     pub fn push(&mut self, inst: Inst, ty: Option<Type>) -> Value {
-        let v = self.region.push_inst(inst, ty);
+        let v = self.region.push_inst_at(inst, ty, self.current_pc);
         self.region.blocks[self.current.index()].push(v);
         v
     }
@@ -266,6 +289,106 @@ impl Builder {
 
     pub fn set_flags(&mut self, flags: Value) {
         self.push_void(Inst::SetFlags { flags });
+    }
+
+    pub fn get_vreg_half(&mut self, reg: u8, hi: bool) -> Value {
+        self.push_value(Inst::GetVregHalf { reg, hi }, Type::I64)
+    }
+
+    pub fn set_vreg_half(&mut self, reg: u8, hi: bool, value: Value) {
+        self.push_void(Inst::SetVregHalf { reg, hi, value });
+    }
+
+    pub fn get_fpcr(&mut self) -> Value {
+        self.push_value(Inst::GetFpcr, Type::I64)
+    }
+
+    pub fn set_fpcr(&mut self, value: Value) {
+        self.push_void(Inst::SetFpcr { value });
+    }
+
+    pub fn get_fpsr(&mut self) -> Value {
+        self.push_value(Inst::GetFpsr, Type::I64)
+    }
+
+    pub fn set_fpsr(&mut self, value: Value) {
+        self.push_void(Inst::SetFpsr { value });
+    }
+
+    pub fn call_helper(&mut self, id: u16, imm: u32, arg0: Value, arg1: Value) -> Value {
+        self.push_value(Inst::CallHelper { id, imm, arg0, arg1 }, Type::I64)
+    }
+
+    pub fn set_excl(&mut self, addr: Value, val_lo: Value, val_hi: Value, size: u8) {
+        self.push_void(Inst::SetExcl {
+            addr,
+            val_lo,
+            val_hi,
+            size,
+        });
+    }
+
+    pub fn clrex(&mut self) {
+        self.push_void(Inst::Clrex);
+    }
+
+    pub fn store_excl(&mut self, addr: Value, val_lo: Value, val_hi: Value, size: u8, ord: Ordering) -> Value {
+        self.push_value(
+            Inst::StoreExcl {
+                addr,
+                val_lo,
+                val_hi,
+                size,
+                ord,
+            },
+            Type::I32,
+        )
+    }
+
+    pub fn atomic_rmw(&mut self, op: AtomicOp, addr: Value, value: Value, ord: Ordering) -> Value {
+        let ty = self.ty(value);
+        self.push_value(Inst::AtomicRmw { op, addr, value, ord }, ty)
+    }
+
+    pub fn cmpxchg(&mut self, addr: Value, expected: Value, desired: Value, ord: Ordering) -> Value {
+        let ty = self.ty(expected);
+        self.push_value(
+            Inst::CmpXchg {
+                addr,
+                expected,
+                desired,
+                ord,
+            },
+            ty,
+        )
+    }
+
+    pub fn cas_pair(
+        &mut self,
+        addr: Value,
+        exp_lo: Value,
+        exp_hi: Value,
+        des_lo: Value,
+        des_hi: Value,
+        size: u8,
+        ord: Ordering,
+    ) -> Value {
+        self.push_value(
+            Inst::CasPair {
+                addr,
+                exp_lo,
+                exp_hi,
+                des_lo,
+                des_hi,
+                size,
+                ord,
+            },
+            Type::I1,
+        )
+    }
+
+    pub fn get_cas_old(&mut self, hi: bool) -> Value {
+        self.push_value(Inst::GetCasOld { hi }, Type::I64)
     }
 
     pub fn unary(&mut self, op: UnaryOp, arg: Value) -> Value {
@@ -392,11 +515,43 @@ impl Builder {
     }
 
     pub fn load(&mut self, ty: Type, addr: Value, ord: Ordering) -> Value {
-        self.push_value(Inst::Load { addr, ord }, ty)
+        self.push_value(
+            Inst::Load {
+                addr,
+                ord,
+                unpriv: false,
+            },
+            ty,
+        )
+    }
+
+    pub fn load_unpriv(&mut self, ty: Type, addr: Value) -> Value {
+        self.push_value(
+            Inst::Load {
+                addr,
+                ord: Ordering::Plain,
+                unpriv: true,
+            },
+            ty,
+        )
     }
 
     pub fn store(&mut self, addr: Value, value: Value, ord: Ordering) {
-        self.push_void(Inst::Store { addr, value, ord });
+        self.push_void(Inst::Store {
+            addr,
+            value,
+            ord,
+            unpriv: false,
+        });
+    }
+
+    pub fn store_unpriv(&mut self, addr: Value, value: Value) {
+        self.push_void(Inst::Store {
+            addr,
+            value,
+            ord: Ordering::Plain,
+            unpriv: true,
+        });
     }
 
     pub fn fence(&mut self, kind: FenceKind) {

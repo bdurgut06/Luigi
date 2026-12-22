@@ -25,7 +25,9 @@ use std::collections::HashMap;
 
 use crate::inst::{Block, Inst, Value};
 use crate::region::Region;
-use crate::types::{BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp};
+use crate::types::{
+    AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp,
+};
 
 /// Prints `region` in the text format.
 pub fn print(region: &Region) -> String {
@@ -78,15 +80,84 @@ fn format_inst(inst: &Inst, name: &dyn Fn(Value) -> String) -> String {
             ops.extend([name(*dst), name(*src), lsb.to_string(), width.to_string()])
         }
         Inst::Cond { flags, cc } => ops.extend([name(*flags), cc.to_string()]),
-        Inst::Load { addr, ord } => {
+        Inst::Load { addr, ord, unpriv } => {
             push_ord(&mut s, *ord);
+            if *unpriv {
+                s.push_str(".unpriv");
+            }
             ops.push(name(*addr));
         }
-        Inst::Store { addr, value, ord } => {
+        Inst::Store {
+            addr,
+            value,
+            ord,
+            unpriv,
+        } => {
             push_ord(&mut s, *ord);
+            if *unpriv {
+                s.push_str(".unpriv");
+            }
             ops.extend([name(*addr), name(*value)]);
         }
         Inst::Fence { kind } => ops.push(kind.to_string()),
+        Inst::GetVregHalf { reg, hi } => ops.extend([format!("v{reg}"), if *hi { "1" } else { "0" }.into()]),
+        Inst::SetVregHalf { reg, hi, value } => ops.extend([
+            format!("v{reg}"),
+            if *hi { "1" } else { "0" }.into(),
+            name(*value),
+        ]),
+        Inst::GetCasOld { hi } => ops.push(if *hi { "1" } else { "0" }.into()),
+        Inst::CallHelper { id, imm, arg0, arg1 } => {
+            ops.extend([format!("{id}"), format!("{imm:#x}"), name(*arg0), name(*arg1)])
+        }
+        Inst::SetExcl {
+            addr,
+            val_lo,
+            val_hi,
+            size,
+        } => ops.extend([name(*addr), name(*val_lo), name(*val_hi), size.to_string()]),
+        Inst::StoreExcl {
+            addr,
+            val_lo,
+            val_hi,
+            size,
+            ord,
+        } => {
+            push_ord(&mut s, *ord);
+            ops.extend([name(*addr), name(*val_lo), name(*val_hi), size.to_string()]);
+        }
+        Inst::AtomicRmw { op, addr, value, ord } => {
+            push_ord(&mut s, *ord);
+            ops.extend([op.to_string(), name(*addr), name(*value)]);
+        }
+        Inst::CmpXchg {
+            addr,
+            expected,
+            desired,
+            ord,
+        } => {
+            push_ord(&mut s, *ord);
+            ops.extend([name(*addr), name(*expected), name(*desired)]);
+        }
+        Inst::CasPair {
+            addr,
+            exp_lo,
+            exp_hi,
+            des_lo,
+            des_hi,
+            size,
+            ord,
+        } => {
+            push_ord(&mut s, *ord);
+            ops.extend([
+                name(*addr),
+                name(*exp_lo),
+                name(*exp_hi),
+                name(*des_lo),
+                name(*des_hi),
+                size.to_string(),
+            ]);
+        }
         Inst::Br { target } => ops.push(format!("b{}", target.0)),
         Inst::CondBr { cond, then, els } => ops.extend([name(*cond), format!("b{}", then.0), format!("b{}", els.0)]),
         Inst::ExitDirect { pc } => ops.push(format!("{pc:#x}")),
@@ -276,11 +347,27 @@ fn parse_inst(body: &str, values: &HashMap<&str, Value>, blocks: &HashMap<&str, 
     let blk = |s: &str| blocks.get(s).copied().ok_or_else(|| format!("unknown block `{s}`"));
     let num_u8 = |s: &str| s.parse::<u8>().map_err(|_| format!("bad number `{s}`"));
     let reg = |s: &str| GuestReg::parse(s).ok_or_else(|| format!("bad register `{s}`"));
-    let ord = || match suffix {
-        None => Ok(Ordering::Plain),
-        Some(s) => Ordering::from_name(s).ok_or_else(|| format!("bad ordering `{s}`")),
+    let parse_mem_suffix = || -> Result<(Ordering, bool), String> {
+        let Some(mut s) = suffix else {
+            return Ok((Ordering::Plain, false));
+        };
+        let unpriv = if s == "unpriv" {
+            s = "";
+            true
+        } else if let Some(rest) = s.strip_suffix(".unpriv") {
+            s = rest;
+            true
+        } else {
+            false
+        };
+        let ord = if s.is_empty() {
+            Ordering::Plain
+        } else {
+            Ordering::from_name(s).ok_or_else(|| format!("bad ordering `{s}`"))?
+        };
+        Ok((ord, unpriv))
     };
-    if suffix.is_some() && !matches!(base, "load" | "store") {
+    if suffix.is_some() && !matches!(base, "load" | "store" | "store_excl" | "atomic_rmw" | "cmpxchg" | "cas_pair") {
         return Err(format!("unknown instruction `{mnemonic}`"));
     }
 
@@ -329,6 +416,119 @@ fn parse_inst(body: &str, values: &HashMap<&str, Value>, blocks: &HashMap<&str, 
         "set_flags" => {
             want(1)?;
             Inst::SetFlags { flags: val(ops[0])? }
+        }
+        "get_vreg_half" => {
+            want(2)?;
+            let r: u8 = ops[0]
+                .strip_prefix('v')
+                .and_then(|x| x.parse().ok())
+                .ok_or_else(|| format!("bad vreg `{}`", ops[0]))?;
+            let hi = num_u8(ops[1])? != 0;
+            Inst::GetVregHalf { reg: r, hi }
+        }
+        "set_vreg_half" => {
+            want(3)?;
+            let r: u8 = ops[0]
+                .strip_prefix('v')
+                .and_then(|x| x.parse().ok())
+                .ok_or_else(|| format!("bad vreg `{}`", ops[0]))?;
+            let hi = num_u8(ops[1])? != 0;
+            Inst::SetVregHalf {
+                reg: r,
+                hi,
+                value: val(ops[2])?,
+            }
+        }
+        "get_fpcr" => {
+            want(0)?;
+            Inst::GetFpcr
+        }
+        "set_fpcr" => {
+            want(1)?;
+            Inst::SetFpcr { value: val(ops[0])? }
+        }
+        "get_fpsr" => {
+            want(0)?;
+            Inst::GetFpsr
+        }
+        "set_fpsr" => {
+            want(1)?;
+            Inst::SetFpsr { value: val(ops[0])? }
+        }
+        "get_cas_old" => {
+            want(1)?;
+            Inst::GetCasOld {
+                hi: num_u8(ops[0])? != 0,
+            }
+        }
+        "call_helper" => {
+            want(4)?;
+            let id = parse_u64(ops[0])? as u16;
+            let imm = parse_u64(ops[1])? as u32;
+            Inst::CallHelper {
+                id,
+                imm,
+                arg0: val(ops[2])?,
+                arg1: val(ops[3])?,
+            }
+        }
+        "set_excl" => {
+            want(4)?;
+            Inst::SetExcl {
+                addr: val(ops[0])?,
+                val_lo: val(ops[1])?,
+                val_hi: val(ops[2])?,
+                size: num_u8(ops[3])?,
+            }
+        }
+        "clrex" => {
+            want(0)?;
+            Inst::Clrex
+        }
+        "store_excl" => {
+            want(4)?;
+            let (ord, _) = parse_mem_suffix()?;
+            Inst::StoreExcl {
+                addr: val(ops[0])?,
+                val_lo: val(ops[1])?,
+                val_hi: val(ops[2])?,
+                size: num_u8(ops[3])?,
+                ord,
+            }
+        }
+        "atomic_rmw" => {
+            want(3)?;
+            let (ord, _) = parse_mem_suffix()?;
+            let op = AtomicOp::from_name(ops[0]).ok_or_else(|| format!("bad atomic op `{}`", ops[0]))?;
+            Inst::AtomicRmw {
+                op,
+                addr: val(ops[1])?,
+                value: val(ops[2])?,
+                ord,
+            }
+        }
+        "cmpxchg" => {
+            want(3)?;
+            let (ord, _) = parse_mem_suffix()?;
+            Inst::CmpXchg {
+                addr: val(ops[0])?,
+                expected: val(ops[1])?,
+                desired: val(ops[2])?,
+                ord,
+            }
+        }
+        "cas_pair" => {
+            want(6)?;
+            let (ord, _) = parse_mem_suffix()?;
+            Inst::CasPair {
+                addr: val(ops[0])?,
+                exp_lo: val(ops[1])?,
+                exp_hi: val(ops[2])?,
+                des_lo: val(ops[3])?,
+                des_hi: val(ops[4])?,
+                size: num_u8(ops[5])?,
+                ord,
+            }
         }
         "icmp" => {
             want(3)?;
@@ -413,17 +613,21 @@ fn parse_inst(body: &str, values: &HashMap<&str, Value>, blocks: &HashMap<&str, 
         }
         "load" => {
             want(1)?;
+            let (ord, unpriv) = parse_mem_suffix()?;
             Inst::Load {
                 addr: val(ops[0])?,
-                ord: ord()?,
+                ord,
+                unpriv,
             }
         }
         "store" => {
             want(2)?;
+            let (ord, unpriv) = parse_mem_suffix()?;
             Inst::Store {
                 addr: val(ops[0])?,
                 value: val(ops[1])?,
-                ord: ord()?,
+                ord,
+                unpriv,
             }
         }
         "fence" => {

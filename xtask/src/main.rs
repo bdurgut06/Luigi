@@ -8,6 +8,8 @@ use std::process::{Command, ExitCode};
 
 mod coremark;
 mod fuzz_decoder;
+mod linux;
+mod qemu;
 mod vectors;
 
 const USAGE: &str = "\
@@ -16,6 +18,9 @@ usage: cargo xtask <command> [options]
 commands:
   build [--release]   build the host crates, the stub image and luigi.h
   ci                  run every CI check: fmt, clippy, tests, build
+  test --kvm          run host unit tests plus M3/M4/M6 KVM integration tests
+  qemu [--release]    build qemu-system-aarch64 with accel/luigi
+  linux-boot          boot unmodified Alpine arm64 Linux under -accel luigi
   gen-vectors         regenerate tests/a64/vectors.txt (needs llvm-mc, clang, qemu-aarch64)
   fuzz-decoder [N]    compare the A64 decoder with llvm-mc on N random words (default 200000)
   coremark [--iterations N] [-- HARNESS-OPTIONS]
@@ -41,6 +46,10 @@ fn main() -> ExitCode {
     let result = match command {
         "build" => parse_build(rest).and_then(build),
         "ci" => no_options(rest).and_then(|()| ci()),
+        "test" => match rest {
+            [flag] if flag == "--kvm" => test_kvm(),
+            _ => Err("usage: cargo xtask test --kvm".into()),
+        },
         "gen-vectors" => no_options(rest).and_then(|()| {
             let root = workspace_root();
             vectors::gen_vectors(&root, &target_dir(&root))
@@ -56,6 +65,14 @@ fn main() -> ExitCode {
         "coremark" => coremark::parse(rest).and_then(|args| {
             let root = workspace_root();
             coremark::coremark(&root, &target_dir(&root), args)
+        }),
+        "qemu" => parse_build(rest).and_then(|profile| {
+            let root = workspace_root();
+            qemu::qemu(&root, &target_dir(&root), profile)
+        }),
+        "linux-boot" => no_options(rest).and_then(|()| {
+            let root = workspace_root();
+            linux::linux_boot(&target_dir(&root))
         }),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
@@ -141,6 +158,43 @@ fn build(profile: Profile) -> Result {
     println!("stub image: {}", stub_dst.display());
     println!("C header:   {}", header.display());
     Ok(())
+}
+
+/// `cargo xtask test --kvm`: host tests plus M3 and M4 KVM integration suites.
+fn test_kvm() -> Result {
+    let root = workspace_root();
+    cargo(&root, ["test", "--workspace", "--exclude", STUB_CRATE], &[])?;
+    cargo(
+        &root,
+        ["test", "--package", "luigi-vmm", "--test", "m3_kvm", "--", "--ignored"],
+        &[],
+    )?;
+    cargo(
+        &root,
+        [
+            "test",
+            "--package",
+            "luigi-harness",
+            "--test",
+            "m4_system",
+            "--",
+            "--ignored",
+        ],
+        &[],
+    )?;
+    cargo(
+        &root,
+        [
+            "test",
+            "--package",
+            "luigi-ffi",
+            "--test",
+            "c_abi_kvm",
+            "--",
+            "--ignored",
+        ],
+        &[],
+    )
 }
 
 /// `cargo xtask ci`: the same checks as `.github/workflows/ci.yml`.

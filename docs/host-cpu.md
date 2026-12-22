@@ -17,13 +17,17 @@ feature is missing.
 | POPCNT | `CNT` scalar paths |
 | CMPXCHG16B | `LDXP/STXP`, `CASP` |
 | FSGSBASE (not formally in v3, present on every v3 CPU) | `wrgsbase` for the per-view address relocation on EL switches |
-| PCID, INVPCID | No-flush CR3 switches per arm64 ASID and per view |
+| PCID, INVPCID (optional, see below) | No-flush CR3 switches per arm64 ASID and per view |
 | SMEP | EL0 code-cache pages can never execute in ring 0 |
 
 **5-level paging (LA57) is deliberately not used** (ADR-009). Luigi works with 4-level paging on every supported
 host. See [memory §2–3](memory-and-mmu.md#2-the-address-space-problem-no-la57).
 
 Plus the **virtualization** requirement: VT-x with EPT or AMD-V with NPT, and `/dev/kvm` access.
+
+PCID is optional (`luigi-vmm/src/hostcpu.rs`): Luigi uses it only when CPUID reports it, because some v3 and v4
+processors lack it. Without PCID, Luigi keeps its static window entries in the TLB with global pages (`CR4.PGE`) and
+skips redundant `CR3` reloads. Set `LUIGI_NO_PCID=1` to force the no-PCID path for A/B benchmarking.
 
 Note: `PDEP`/`PEXT` are avoided on AMD Zen 1/2 (microcoded, slow). The backend checks the CPU vendor and family.
 

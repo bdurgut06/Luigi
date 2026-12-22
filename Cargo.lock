@@ -130,6 +130,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "luigi-a64"
 version = "0.0.0"
 dependencies = [
+ "luigi-helpers",
  "luigi-ir",
  "luigi-testvec",
 ]
@@ -137,6 +138,11 @@ dependencies = [
 [[package]]
 name = "luigi-ffi"
 version = "0.0.0"
+dependencies = [
+ "libc",
+ "luigi-mmu",
+ "luigi-vmm",
+]
 
 [[package]]
 name = "luigi-harness"
@@ -145,6 +151,8 @@ dependencies = [
  "luigi-a64",
  "luigi-ir",
  "luigi-jit",
+ "luigi-mmu",
+ "luigi-vmm",
  "luigi-x86",
 ]
 
@@ -155,6 +163,9 @@ version = "0.0.0"
 [[package]]
 name = "luigi-ir"
 version = "0.0.0"
+dependencies = [
+ "luigi-helpers",
+]
 
 [[package]]
 name = "luigi-jit"
@@ -162,6 +173,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "luigi-a64",
+ "luigi-helpers",
  "luigi-ir",
  "luigi-opt",
  "luigi-testvec",
@@ -199,6 +211,16 @@ dependencies = [
 [[package]]
 name = "luigi-vmm"
 version = "0.0.0"
+dependencies = [
+ "libc",
+ "luigi-a64",
+ "luigi-ir",
+ "luigi-jit",
+ "luigi-mmu",
+ "luigi-opt",
+ "luigi-testvec",
+ "luigi-x86",
+]
 
 [[package]]
 name = "luigi-x86"

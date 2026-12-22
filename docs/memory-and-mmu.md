@@ -72,16 +72,18 @@ The window's page-directory entries are shared by every root, so the window is m
 ### 3.2 Kernel view (EL1, TTBR1)
 
 ```
-x86 = va + Bk      Bk = 2^47 + W = 0x0000_8020_0000_0000   (in GS.base)
+x86 = va + Bk      Bk = 2^47 + W = 0x0000_8020_0000_0000   (in r14, GS.base = 0)
 ```
+
+> **Note:** On 4-level x86-64, `0x0000_8020_0000_0000` is non-canonical (bits 63:47 differ), so `WRGSBASE` and
+> `WRMSR(IA32_GS_BASE)` reject it with `#GP(0)`. The kernel view therefore keeps `GS.base = 0`, reserves `r14`
+> for `Bk`, and emits `lea t, [ea + r14]` (which does not modify `EFLAGS`).
 
 | arm64 VA | x86 result |
 |---|---|
-| TTBR1 `[0xFFFF_0000_0000_0000, 0xFFFF_FFE0_0000_0000)` | canonical, above the window: **mapped 1:1 with one `mov`** |
+| TTBR1 `[0xFFFF_0000_0000_0000, 0xFFFF_FFE0_0000_0000)` | canonical, above the window: mapped 1:1 with `lea t, [ea + r14]` + `mov` |
 | TTBR1 top 128 GiB `[0xFFFF_FFE0_0000_0000, 2^64)` (Linux guard region) | non-canonical → `#GP` → slow path |
 | TTBR0 (user addresses) | non-canonical → `#GP` → slow path |
-
-**Cost: zero extra instructions.** `ldr x0, [x1, x2, lsl #3]` becomes `mov rax, gs:[rbx + rcx*8]`.
 
 ### 3.3 User view (EL0, TTBR0)
 

@@ -17,6 +17,7 @@ typedef unsigned char u8;
 
 #define CODE_BASE 0x40000000UL
 #define CODE_SIZE 0x10000UL
+#define TRAMPOLINE (CODE_BASE + 0x100UL)
 #define SLOT (CODE_BASE + 0x8000UL)
 #define DATA_BASE 0x50000000UL
 #define DATA_SIZE 0x2000UL
@@ -28,6 +29,9 @@ struct input {
     u64 regs[31];
     u64 sp;
     u64 nzcv; // NZCV register layout (bits 31:28)
+    u64 vregs[64];
+    u32 fpcr;
+    u32 fpsr;
     u8 mem[DATA_SIZE];
 };
 
@@ -38,8 +42,26 @@ struct output {
     u64 sp;
     u64 pc;
     u64 pstate;
+    u64 vregs[64];
+    u32 fpcr;
+    u32 fpsr;
     u8 mem[DATA_SIZE];
 };
+
+// AArch64 sigcontext reserved record headers (uapi/asm/sigcontext.h).
+struct aarch64_ctx {
+    u32 magic;
+    u32 size;
+};
+
+struct fpsimd_context {
+    struct aarch64_ctx head;
+    u32 fpsr;
+    u32 fpcr;
+    u64 vregs[64];
+};
+
+#define FPSIMD_MAGIC 0x46508001U
 
 // Kernel layouts (arch/arm64/include/uapi/asm/{sigcontext,ucontext}.h).
 struct sigcontext {
@@ -50,6 +72,20 @@ struct sigcontext {
     u64 pstate;
     u8 reserved[4096] __attribute__((aligned(16)));
 };
+
+static struct fpsimd_context *find_fpsimd(struct sigcontext *mc) {
+    u8 *p = mc->reserved;
+    u8 *end = mc->reserved + sizeof(mc->reserved);
+    while (p + sizeof(struct aarch64_ctx) <= end) {
+        struct aarch64_ctx *h = (struct aarch64_ctx *)p;
+        if (h->magic == 0 && h->size == 0) break;
+        if (h->magic == FPSIMD_MAGIC && h->size >= sizeof(struct fpsimd_context))
+            return (struct fpsimd_context *)p;
+        if (h->size < sizeof(struct aarch64_ctx) || p + h->size > end) break;
+        p += h->size;
+    }
+    return 0;
+}
 
 struct stack {
     void *sp;
@@ -153,6 +189,16 @@ static void handler(int sig, void *info, void *ctx) {
         out.sp = mc->sp;
         out.pc = mc->pc;
         out.pstate = mc->pstate;
+        struct fpsimd_context *fp = find_fpsimd(mc);
+        if (fp) {
+            for (int i = 0; i < 64; i++) out.vregs[i] = fp->vregs[i];
+            out.fpcr = fp->fpcr;
+            out.fpsr = fp->fpsr;
+        } else {
+            memset(out.vregs, 0, sizeof out.vregs);
+            out.fpcr = 0;
+            out.fpsr = 0;
+        }
         memcpy(out.mem, data, DATA_SIZE);
         write_all(&out, sizeof out);
     }
@@ -164,8 +210,35 @@ static void handler(int sig, void *info, void *ctx) {
     memcpy(data, in.mem, DATA_SIZE);
     for (int i = 0; i < 31; i++) mc->regs[i] = in.regs[i];
     mc->sp = in.sp;
-    mc->pc = SLOT;
     mc->pstate = (mc->pstate & ~0xf0000000UL) | (in.nzcv & 0xf0000000UL);
+    struct fpsimd_context *fp = find_fpsimd(mc);
+    if (fp) {
+        fp->fpcr = in.fpcr;
+        fp->fpsr = in.fpsr;
+    }
+    // Work around qemu-aarch64 rt_sigreturn not restoring vregs from fpsimd_context:
+    // load v0..v31 directly in TRAMPOLINE using x0, restore x0 from tpidr_el0, and branch to SLOT.
+    __asm__ volatile("msr tpidr_el0, %0" ::"r"(in.regs[0]));
+    mc->regs[0] = (u64)in.vregs;
+    mc->pc = TRAMPOLINE;
+}
+
+static void emit_trampoline(void) {
+    u32 *p = (u32 *)TRAMPOLINE;
+    // ldp q(2i), q(2i+1), [x0, #(i*32)]  -> encoding: 0xAD400000 | (imm7 << 15) | ((2i+1) << 10) | (0 << 5) | (2i)
+    for (u32 i = 0; i < 16; i++) {
+        u32 rt = i * 2;
+        u32 rt2 = rt + 1;
+        u32 imm7 = (i * 32) / 16;
+        *p++ = 0xAD400000U | (imm7 << 15) | (rt2 << 10) | rt;
+    }
+    // mrs x0, tpidr_el0  (0xD53BD040)
+    *p++ = 0xD53BD040U;
+    // b SLOT
+    long off = ((long)SLOT - (long)p) >> 2;
+    *p++ = 0x14000000U | ((u32)off & 0x03FFFFFFU);
+    for (u64 a = TRAMPOLINE; a < (u64)p; a += 4)
+        __asm__ volatile("dc cvau, %0\n dsb ish\n ic ivau, %0\n dsb ish\n isb" ::"r"(a) : "memory");
 }
 
 __attribute__((naked)) static void restorer(void) {
@@ -178,6 +251,7 @@ void _start(void) {
     if (syscall6(SYS_mmap, DATA_BASE, DATA_SIZE, 3, 0x32, -1, 0) != (long)DATA_BASE) die(1);
     u32 *code = (u32 *)CODE_BASE;
     for (u64 i = 0; i < CODE_SIZE / 4; i++) code[i] = BRK0;
+    emit_trampoline();
 
     struct stack ss = {altstack, 0, sizeof altstack};
     if (syscall6(SYS_sigaltstack, (long)&ss, 0, 0, 0, 0, 0) != 0) die(2);

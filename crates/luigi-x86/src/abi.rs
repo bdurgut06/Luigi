@@ -33,10 +33,30 @@ pub mod ctx {
     pub const LOOKUP: i32 = 288;
     /// Address translated code jumps to when it exits.
     pub const EPILOGUE: i32 = 296;
-    pub const SIZE: usize = 304;
+    /// Base VA of the per-vCPU `LDTR`/`STTR` software TLB (supervisor-only, `U=0`).
+    pub const SOFT_TLB: i32 = 304;
+    /// Address of the helper-dispatch trampoline (`rax = (id<<32)|imm, rcx = arg0, rdx = arg1 -> rax`).
+    pub const HELPER_FN: i32 = 312;
+    /// Vector/FP registers `V0`–`V31` (16 bytes each, `[lo, hi]`, 16-byte aligned).
+    pub const VREGS: i32 = 320;
+    pub const FPCR: i32 = 832;
+    pub const FPSR: i32 = 836;
+    /// Exclusive monitor state (`EXCL_ADDR == u64::MAX` means cleared).
+    pub const EXCL_ADDR: i32 = 840;
+    pub const EXCL_VAL_LO: i32 = 848;
+    pub const EXCL_VAL_HI: i32 = 856;
+    pub const EXCL_SIZE: i32 = 864;
+    /// Old pair returned by `CASP` (`Inst::CasPair`).
+    pub const CAS_OLD_LO: i32 = 872;
+    pub const CAS_OLD_HI: i32 = 880;
+    pub const SIZE: usize = 888;
 
     pub const fn reg(index: usize) -> i32 {
         REGS + 8 * index as i32
+    }
+
+    pub const fn vreg_half(index: u8, hi: bool) -> i32 {
+        VREGS + 16 * index as i32 + if hi { 8 } else { 0 }
     }
 }
 
@@ -51,6 +71,8 @@ pub mod exit {
     pub const EXCEPTION: u32 = 3;
     /// `ctx.pending` was set at a block entry: `ctx.pc` is that block.
     pub const PENDING: u32 = 4;
+    /// Reserved for soft-TLB exits.
+    pub const SOFT_TLB_MISS: u32 = 5;
 }
 
 /// Spill slots in the frame.

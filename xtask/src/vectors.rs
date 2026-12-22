@@ -21,6 +21,10 @@ struct Template {
     count: usize,
     /// (register index, kind)
     constraints: Vec<(usize, String)>,
+    /// Optional fixed `FPCR` override.
+    fpcr: Option<u32>,
+    /// Optional fixed `vN` overrides (`[lo, hi]`).
+    v_overrides: Vec<(usize, [u64; 2])>,
 }
 
 fn parse_templates(text: &str) -> Result<Vec<Template>> {
@@ -36,6 +40,8 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
             line: i + 1,
             count: 8,
             constraints: Vec::new(),
+            fpcr: None,
+            v_overrides: Vec::new(),
         };
         for note in notes.split_whitespace() {
             let (k, v) = note
@@ -47,12 +53,37 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
                     .map_err(|_| format!("templates.txt:{}: bad count `{v}`", i + 1))?;
                 continue;
             }
+            if k == "fpcr" {
+                t.fpcr = Some(
+                    u32::from_str_radix(v.trim_start_matches("0x"), 16)
+                        .map_err(|_| format!("templates.txt:{}: bad fpcr `{v}`", i + 1))?,
+                );
+                continue;
+            }
+            if let Some(vn) = k.strip_prefix('v').and_then(|s| s.parse::<usize>().ok()).filter(|&n| n <= 31) {
+                let val = if let Some((hi, lo)) = v.split_once(':') {
+                    [
+                        u64::from_str_radix(lo.trim_start_matches("0x"), 16)
+                            .map_err(|_| format!("templates.txt:{}: bad vreg `{v}`", i + 1))?,
+                        u64::from_str_radix(hi.trim_start_matches("0x"), 16)
+                            .map_err(|_| format!("templates.txt:{}: bad vreg `{v}`", i + 1))?,
+                    ]
+                } else {
+                    [
+                        u64::from_str_radix(v.trim_start_matches("0x"), 16)
+                            .map_err(|_| format!("templates.txt:{}: bad vreg `{v}`", i + 1))?,
+                        0,
+                    ]
+                };
+                t.v_overrides.push((vn, val));
+                continue;
+            }
             let reg = v
                 .strip_prefix('x')
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|&n| n <= 30)
                 .ok_or(format!("templates.txt:{}: bad register `{v}`", i + 1))?;
-            if !matches!(k, "addr" | "uaddr" | "small" | "ssmall" | "code") {
+            if !matches!(k, "addr" | "uaddr" | "small" | "ssmall" | "code" | "fpcr_bits" | "fpsr_bits") {
                 return Err(format!("templates.txt:{}: unknown annotation `{k}`", i + 1));
             }
             t.constraints.push((reg, k.to_string()));
@@ -66,7 +97,11 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
 fn assemble(templates: &[Template]) -> Result<Vec<u32>> {
     let source: String = templates.iter().map(|t| format!("{}\n", t.asm)).collect();
     let mut child = Command::new("llvm-mc")
-        .args(["--triple=aarch64", "-show-encoding"])
+        .args([
+            "--triple=aarch64",
+            "-mattr=+v8a,+lse,+crc,+fp-armv8,+neon,+aes,+sha2",
+            "-show-encoding",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -141,6 +176,8 @@ fn constrained_value(kind: &str, rng: &mut Rng) -> u64 {
             let k = rng.below(32) as i64 - 16;
             SLOT.wrapping_add((if k == 0 { 1 } else { k } * 4) as u64)
         }
+        "fpcr_bits" => rng.next_u64() & 0x07c0_0000,
+        "fpsr_bits" => rng.next_u64() & 0x0800_009f,
         _ => unreachable!("checked when parsing"),
     }
 }
@@ -152,10 +189,16 @@ fn serialize(insn: u32, input: &Input, buf: &mut Vec<u8>) {
         buf.extend_from_slice(&r.to_le_bytes()); // x0–x30, then sp
     }
     buf.extend_from_slice(&((input.nzcv as u64) << 28).to_le_bytes());
+    for v in &input.vregs {
+        buf.extend_from_slice(&v[0].to_le_bytes());
+        buf.extend_from_slice(&v[1].to_le_bytes());
+    }
+    buf.extend_from_slice(&input.fpcr.to_le_bytes());
+    buf.extend_from_slice(&input.fpsr.to_le_bytes());
     buf.extend_from_slice(&input.mem);
 }
 
-const OUTPUT_SIZE: usize = 8 + 31 * 8 + 3 * 8 + DATA_SIZE as usize;
+const OUTPUT_SIZE: usize = 8 + 31 * 8 + 3 * 8 + 64 * 8 + 8 + DATA_SIZE as usize;
 
 /// One vector to run: template index, seed, register overrides, input.
 type Job = (usize, u64, Vec<(usize, u64)>, Input);
@@ -182,6 +225,12 @@ pub fn gen_vectors(root: &Path, target: &Path) -> Result {
                 .collect();
             for &(r, v) in &overrides {
                 input.regs[r] = v;
+            }
+            for &(vr, val) in &t.v_overrides {
+                input.vregs[vr] = val;
+            }
+            if let Some(fpcr) = t.fpcr {
+                input.fpcr = fpcr;
             }
             serialize(words[ti], &input, &mut stdin);
             jobs.push((ti, seed, overrides, input));
@@ -235,7 +284,16 @@ pub fn gen_vectors(root: &Path, target: &Path) -> Result {
         }
         let pc = u64_at(8 + 32 * 8);
         let pstate = u64_at(8 + 33 * 8);
-        let mem = &record[8 + 34 * 8..];
+        let voff = 8 + 34 * 8;
+        let mut vregs = [[0u64; 2]; 32];
+        for (i, v) in vregs.iter_mut().enumerate() {
+            v[0] = u64_at(voff + i * 16);
+            v[1] = u64_at(voff + i * 16 + 8);
+        }
+        let fp_off = voff + 64 * 8;
+        let fpcr = u32::from_le_bytes(record[fp_off..fp_off + 4].try_into().expect("4 bytes"));
+        let fpsr = u32::from_le_bytes(record[fp_off + 4..fp_off + 8].try_into().expect("4 bytes"));
+        let mem = &record[fp_off + 8..];
         if signal != SIGTRAP || !(CODE_BASE..CODE_BASE + CODE_SIZE).contains(&pc) || pc == SLOT {
             problems.push(format!(
                 "templates.txt:{}: `{}`: signal {signal} at pc {pc:#x}",
@@ -243,12 +301,14 @@ pub fn gen_vectors(root: &Path, target: &Path) -> Result {
             ));
             continue;
         }
-        let expect = diff(input, &regs, pc, ((pstate >> 28) & 0xf) as u8, mem);
+        let expect = diff(input, &regs, pc, ((pstate >> 28) & 0xf) as u8, &vregs, fpcr, fpsr, mem);
         let v = Vector {
             asm: t.asm.clone(),
             insn: words[*ti],
             seed: *seed,
             overrides: overrides.clone(),
+            v_overrides: t.v_overrides.clone(),
+            fpcr_override: t.fpcr,
             expect,
             line: 0,
         };

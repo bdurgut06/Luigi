@@ -7,7 +7,7 @@ use luigi_ir::GuestState;
 use luigi_x86::abi::ctx;
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Context {
     /// `X0`–`X30`, then `SP`.
     pub regs: [u64; 32],
@@ -22,6 +22,50 @@ pub struct Context {
     pub chain_site: u64,
     pub lookup: u64,
     pub epilogue: u64,
+    pub soft_tlb: u64,
+    pub helper_fn: u64,
+    /// Vector/FP registers `V0`–`V31` in little-endian `[lo, hi]` 64-bit halves.
+    pub vregs: [[u64; 2]; 32],
+    pub fpcr: u32,
+    pub fpsr: u32,
+    /// Exclusive monitor state (`excl_addr == u64::MAX` means cleared).
+    pub excl_addr: u64,
+    pub excl_val_lo: u64,
+    pub excl_val_hi: u64,
+    pub excl_size: u8,
+    _excl_pad: [u8; 7],
+    /// Old pair returned by `CASP` (`Inst::CasPair`).
+    pub cas_old_lo: u64,
+    pub cas_old_hi: u64,
+}
+
+impl Default for Context {
+    fn default() -> Context {
+        Context {
+            regs: [0; 32],
+            pc: 0,
+            flags: [0; 4],
+            pending: AtomicU8::new(0),
+            _pad: [0; 3],
+            exit_reason: 0,
+            exit_imm: 0,
+            chain_site: 0,
+            lookup: 0,
+            epilogue: 0,
+            soft_tlb: 0,
+            helper_fn: 0,
+            vregs: [[0; 2]; 32],
+            fpcr: 0,
+            fpsr: 0,
+            excl_addr: u64::MAX,
+            excl_val_lo: 0,
+            excl_val_hi: 0,
+            excl_size: 0,
+            _excl_pad: [0; 7],
+            cas_old_lo: 0,
+            cas_old_hi: 0,
+        }
+    }
 }
 
 const _: () = {
@@ -35,6 +79,17 @@ const _: () = {
     assert!(offset_of!(Context, chain_site) == ctx::CHAIN_SITE as usize);
     assert!(offset_of!(Context, lookup) == ctx::LOOKUP as usize);
     assert!(offset_of!(Context, epilogue) == ctx::EPILOGUE as usize);
+    assert!(offset_of!(Context, soft_tlb) == ctx::SOFT_TLB as usize);
+    assert!(offset_of!(Context, helper_fn) == ctx::HELPER_FN as usize);
+    assert!(offset_of!(Context, vregs) == ctx::VREGS as usize);
+    assert!(offset_of!(Context, fpcr) == ctx::FPCR as usize);
+    assert!(offset_of!(Context, fpsr) == ctx::FPSR as usize);
+    assert!(offset_of!(Context, excl_addr) == ctx::EXCL_ADDR as usize);
+    assert!(offset_of!(Context, excl_val_lo) == ctx::EXCL_VAL_LO as usize);
+    assert!(offset_of!(Context, excl_val_hi) == ctx::EXCL_VAL_HI as usize);
+    assert!(offset_of!(Context, excl_size) == ctx::EXCL_SIZE as usize);
+    assert!(offset_of!(Context, cas_old_lo) == ctx::CAS_OLD_LO as usize);
+    assert!(offset_of!(Context, cas_old_hi) == ctx::CAS_OLD_HI as usize);
     assert!(size_of::<Context>() == ctx::SIZE);
 };
 
@@ -53,12 +108,30 @@ impl Context {
         self.regs = state.regs;
         self.pc = state.pc;
         self.set_nzcv(state.flags());
+        self.vregs = state.vregs;
+        self.fpcr = state.fpcr;
+        self.fpsr = state.fpsr;
+        self.excl_addr = state.excl_addr;
+        self.excl_val_lo = state.excl_val_lo;
+        self.excl_val_hi = state.excl_val_hi;
+        self.excl_size = state.excl_size;
+        self.cas_old_lo = state.cas_old_lo;
+        self.cas_old_hi = state.cas_old_hi;
     }
 
     pub fn store(&self, state: &mut GuestState) {
         state.regs = self.regs;
         state.pc = self.pc;
         state.set_flags(self.nzcv());
+        state.vregs = self.vregs;
+        state.fpcr = self.fpcr;
+        state.fpsr = self.fpsr;
+        state.excl_addr = self.excl_addr;
+        state.excl_val_lo = self.excl_val_lo;
+        state.excl_val_hi = self.excl_val_hi;
+        state.excl_size = self.excl_size;
+        state.cas_old_lo = self.cas_old_lo;
+        state.cas_old_hi = self.cas_old_hi;
     }
 
     pub fn to_state(&self) -> GuestState {

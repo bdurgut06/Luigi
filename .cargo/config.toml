@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[target.x86_64-unknown-none]
+# Link at STUB_VA_BASE (0xFFFF_8000_0000_0000, -128 TiB), outside the top 2 GiB kernel model.
+rustflags = ["-C", "code-model=large", "-C", "relocation-model=static"]

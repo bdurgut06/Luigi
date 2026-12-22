@@ -34,6 +34,7 @@ luigi-jit = { path = "crates/luigi-jit" }
 luigi-mmu = { path = "crates/luigi-mmu" }
 luigi-opt = { path = "crates/luigi-opt" }
 luigi-testvec = { path = "crates/luigi-testvec" }
+luigi-vmm = { path = "crates/luigi-vmm" }
 luigi-x86 = { path = "crates/luigi-x86" }
 libc = "0.2.191"
 

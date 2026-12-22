@@ -8,3 +8,7 @@ cpp_compat = true
 
 [export]
 prefix = ""
+
+[enum]
+prefix_with_name = true
+rename_variants = "ScreamingSnakeCase"

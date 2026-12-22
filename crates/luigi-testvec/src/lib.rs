@@ -79,6 +79,57 @@ impl Rng {
             _ => self.next_u64(),
         }
     }
+    /// A 64-bit FP/SIMD lane value biased towards IEEE-754 edge cases (f32 and f64).
+    pub fn fp_edge_u64(&mut self) -> u64 {
+        const F64_EDGES: [u64; 18] = [
+            0x0000_0000_0000_0000, // +0.0
+            0x8000_0000_0000_0000, // -0.0
+            0x3ff0_0000_0000_0000, // +1.0
+            0xbff0_0000_0000_0000, // -1.0
+            0x4000_0000_0000_0000, // +2.0
+            0x3fe0_0000_0000_0000, // +0.5
+            0x3ff8_0000_0000_0000, // +1.5
+            0x4004_0000_0000_0000, // +2.5
+            0x7ff0_0000_0000_0000, // +Inf
+            0xfff0_0000_0000_0000, // -Inf
+            0x7ff8_0000_0000_0000, // default QNaN
+            0x7ff8_1234_5678_9abc, // QNaN with payload
+            0x7ff0_0000_0000_0001, // +SNaN
+            0xfff4_0000_0000_0002, // -SNaN
+            0x0000_0000_0000_0001, // min subnormal
+            0x000f_ffff_ffff_ffff, // max subnormal
+            0x0010_0000_0000_0000, // min normal
+            0x7fef_ffff_ffff_ffff, // max normal
+        ];
+        const F32_EDGES: [u32; 16] = [
+            0x0000_0000, // +0.0
+            0x8000_0000, // -0.0
+            0x3f80_0000, // +1.0
+            0xbf80_0000, // -1.0
+            0x4000_0000, // +2.0
+            0x3fc0_0000, // +1.5
+            0x4020_0000, // +2.5
+            0x7f80_0000, // +Inf
+            0xff80_0000, // -Inf
+            0x7fc0_0000, // QNaN
+            0x7f80_0001, // SNaN
+            0x0000_0001, // min subnormal
+            0x007f_ffff, // max subnormal
+            0x0080_0000, // min normal
+            0x7f7f_ffff, // max normal
+            0x4f00_0000, // 2^31
+        ];
+        match self.below(8) {
+            0..=2 => F64_EDGES[self.below(F64_EDGES.len() as u64) as usize],
+            3..=4 => {
+                let lo = F32_EDGES[self.below(F32_EDGES.len() as u64) as usize] as u64;
+                let hi = F32_EDGES[self.below(F32_EDGES.len() as u64) as usize] as u64;
+                lo | (hi << 32)
+            }
+            5 => self.edge_value(),
+            _ => self.next_u64(),
+        }
+    }
 }
 
 /// A vector's initial state.
@@ -88,6 +139,12 @@ pub struct Input {
     pub regs: [u64; 32],
     /// 4-bit NZCV (N = bit 3).
     pub nzcv: u8,
+    /// `V0`–`V31` in little-endian `[lo, hi]` 64-bit halves.
+    pub vregs: [[u64; 2]; 32],
+    /// `FPCR`.
+    pub fpcr: u32,
+    /// `FPSR`.
+    pub fpsr: u32,
     /// The data buffer, `DATA_SIZE` bytes at [`DATA_BASE`].
     pub mem: Vec<u8>,
 }
@@ -102,11 +159,25 @@ impl Input {
         }
         regs[31] = DATA_MID;
         let nzcv = (rng.next_u64() & 0xf) as u8;
+        let mut vregs = [[0u64; 2]; 32];
+        for v in &mut vregs {
+            v[0] = rng.fp_edge_u64();
+            v[1] = rng.fp_edge_u64();
+        }
+        let fpcr = 0u32;
+        let fpsr = 0u32;
         let mut mem = vec![0u8; DATA_SIZE as usize];
         for chunk in mem.chunks_mut(8) {
             chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
         }
-        Input { regs, nzcv, mem }
+        Input {
+            regs,
+            nzcv,
+            vregs,
+            fpcr,
+            fpsr,
+            mem,
+        }
     }
 
     pub fn guest_state(&self) -> GuestState {
@@ -114,6 +185,10 @@ impl Input {
             regs: self.regs,
             pc: SLOT,
             nzcv: 0,
+            vregs: self.vregs,
+            fpcr: self.fpcr,
+            fpsr: self.fpsr,
+            ..GuestState::default()
         };
         s.set_flags(self.nzcv);
         s
@@ -127,6 +202,12 @@ pub struct Expect {
     pub nzcv: u8,
     /// Registers that changed (index 31 = `SP`).
     pub regs: Vec<(usize, u64)>,
+    /// Vector registers that changed: `(index, [lo, hi])`.
+    pub vregs: Vec<(usize, [u64; 2])>,
+    /// New `FPCR` if it changed.
+    pub fpcr: Option<u32>,
+    /// New `FPSR` if it changed.
+    pub fpsr: Option<u32>,
     /// Memory that changed: (address, bytes).
     pub mem: Vec<(u64, Vec<u8>)>,
 }
@@ -139,6 +220,8 @@ pub struct Vector {
     pub insn: u32,
     pub seed: u64,
     pub overrides: Vec<(usize, u64)>,
+    pub v_overrides: Vec<(usize, [u64; 2])>,
+    pub fpcr_override: Option<u32>,
     pub expect: Expect,
     /// 1-based line in the vector file (0 if not parsed from one).
     pub line: usize,
@@ -150,6 +233,12 @@ impl Vector {
         let mut input = Input::from_seed(self.seed);
         for &(r, v) in &self.overrides {
             input.regs[r] = v;
+        }
+        for &(r, v) in &self.v_overrides {
+            input.vregs[r] = v;
+        }
+        if let Some(fpcr) = self.fpcr_override {
+            input.fpcr = fpcr;
         }
         input
     }
@@ -166,6 +255,12 @@ impl Vector {
         for &(r, v) in &self.expect.regs {
             want_regs[r] = v;
         }
+        let mut want_vregs = input.vregs;
+        for &(r, v) in &self.expect.vregs {
+            want_vregs[r] = v;
+        }
+        let want_fpcr = self.expect.fpcr.unwrap_or(input.fpcr);
+        let want_fpsr = self.expect.fpsr.unwrap_or(input.fpsr);
         let mut want_mem = input.mem.clone();
         for (addr, bytes) in &self.expect.mem {
             let off = (addr - DATA_BASE) as usize;
@@ -179,6 +274,12 @@ impl Vector {
         if state.flags() != self.expect.nzcv {
             let _ = write!(diffs, " nzcv={:#x} (want {:#x})", state.flags(), self.expect.nzcv);
         }
+        if state.fpcr != want_fpcr {
+            let _ = write!(diffs, " fpcr={:#x} (want {:#x})", state.fpcr, want_fpcr);
+        }
+        if state.fpsr != want_fpsr {
+            let _ = write!(diffs, " fpsr={:#x} (want {:#x})", state.fpsr, want_fpsr);
+        }
         for i in 0..32 {
             if state.regs[i] != want_regs[i] {
                 let _ = write!(
@@ -187,6 +288,15 @@ impl Vector {
                     reg_name(i),
                     state.regs[i],
                     want_regs[i]
+                );
+            }
+        }
+        for i in 0..32 {
+            if state.vregs[i] != want_vregs[i] {
+                let _ = write!(
+                    diffs,
+                    " v{i}={:016x}:{:016x} (want {:016x}:{:016x})",
+                    state.vregs[i][1], state.vregs[i][0], want_vregs[i][1], want_vregs[i][0]
                 );
             }
         }
@@ -219,8 +329,21 @@ fn parse_reg_name(s: &str) -> Option<usize> {
     (n <= 30).then_some(n)
 }
 
+fn parse_vreg_name(s: &str) -> Option<usize> {
+    let n: usize = s.strip_prefix('v')?.parse().ok()?;
+    (n <= 31).then_some(n)
+}
+
 fn hex(s: &str) -> Result<u64, String> {
     u64::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|_| format!("bad hex `{s}`"))
+}
+
+fn parse_v128(s: &str) -> Result<[u64; 2], String> {
+    if let Some((hi, lo)) = s.split_once(':') {
+        Ok([hex(lo)?, hex(hi)?])
+    } else {
+        Ok([hex(s)?, 0])
+    }
 }
 
 /// Formats a vector as one line (without the `# asm` comment line).
@@ -229,9 +352,24 @@ pub fn format_vector(v: &Vector) -> String {
     for &(r, val) in &v.overrides {
         let _ = write!(s, " {}={val:x}", reg_name(r));
     }
+    for &(r, val) in &v.v_overrides {
+        let _ = write!(s, " v{r}={:x}:{:x}", val[1], val[0]);
+    }
+    if let Some(fpcr) = v.fpcr_override {
+        let _ = write!(s, " fpcr={fpcr:x}");
+    }
     let _ = write!(s, " ; pc={:x} nzcv={:x}", v.expect.pc, v.expect.nzcv);
+    if let Some(fpcr) = v.expect.fpcr {
+        let _ = write!(s, " fpcr={fpcr:x}");
+    }
+    if let Some(fpsr) = v.expect.fpsr {
+        let _ = write!(s, " fpsr={fpsr:x}");
+    }
     for &(r, val) in &v.expect.regs {
         let _ = write!(s, " {}={val:x}", reg_name(r));
+    }
+    for &(r, val) in &v.expect.vregs {
+        let _ = write!(s, " v{r}={:x}:{:x}", val[1], val[0]);
     }
     for (addr, bytes) in &v.expect.mem {
         let _ = write!(s, " m{addr:x}=");
@@ -265,15 +403,20 @@ pub fn parse_vectors(text: &str) -> Result<Vec<Vector>, String> {
         let insn = u32::from_str_radix(insn, 16).map_err(|_| err(format!("bad instruction `{insn}`")))?;
         let mut seed = None;
         let mut overrides = Vec::new();
+        let mut v_overrides = Vec::new();
+        let mut fpcr_override = None;
         for w in words {
             let (k, val) = w.split_once('=').ok_or_else(|| err(format!("bad field `{w}`")))?;
-            let val = hex(val).map_err(err)?;
             if k == "seed" {
-                seed = Some(val);
+                seed = Some(hex(val).map_err(err)?);
+            } else if k == "fpcr" {
+                fpcr_override = Some(hex(val).map_err(err)? as u32);
+            } else if let Some(vr) = parse_vreg_name(k) {
+                v_overrides.push((vr, parse_v128(val).map_err(err)?));
             } else {
                 overrides.push((
                     parse_reg_name(k).ok_or_else(|| err(format!("bad register `{k}`")))?,
-                    val,
+                    hex(val).map_err(err)?,
                 ));
             }
         }
@@ -283,6 +426,8 @@ pub fn parse_vectors(text: &str) -> Result<Vec<Vector>, String> {
             match k {
                 "pc" => expect.pc = hex(val).map_err(err)?,
                 "nzcv" => expect.nzcv = hex(val).map_err(err)? as u8,
+                "fpcr" => expect.fpcr = Some(hex(val).map_err(err)? as u32),
+                "fpsr" => expect.fpsr = Some(hex(val).map_err(err)? as u32),
                 _ if k.starts_with('m') => {
                     let addr = hex(&k[1..]).map_err(err)?;
                     if val.len() % 2 != 0 {
@@ -293,6 +438,10 @@ pub fn parse_vectors(text: &str) -> Result<Vec<Vector>, String> {
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|_| err(format!("bad bytes `{val}`")))?;
                     expect.mem.push((addr, bytes));
+                }
+                _ if parse_vreg_name(k).is_some() => {
+                    let vr = parse_vreg_name(k).unwrap();
+                    expect.vregs.push((vr, parse_v128(val).map_err(err)?));
                 }
                 _ => expect.regs.push((
                     parse_reg_name(k).ok_or_else(|| err(format!("bad register `{k}`")))?,
@@ -305,6 +454,8 @@ pub fn parse_vectors(text: &str) -> Result<Vec<Vector>, String> {
             insn,
             seed: seed.ok_or_else(|| err("missing seed".into()))?,
             overrides,
+            v_overrides,
+            fpcr_override,
             expect,
             line: i + 1,
         });
@@ -318,11 +469,26 @@ pub fn shipped_vectors() -> Vec<Vector> {
 }
 
 /// Computes the [`Expect`] for a final state, given the input it started from.
-pub fn diff(input: &Input, regs: &[u64; 32], pc: u64, nzcv: u8, mem: &[u8]) -> Expect {
+pub fn diff(
+    input: &Input,
+    regs: &[u64; 32],
+    pc: u64,
+    nzcv: u8,
+    vregs: &[[u64; 2]; 32],
+    fpcr: u32,
+    fpsr: u32,
+    mem: &[u8],
+) -> Expect {
     let regs_changed = (0..32)
         .filter(|&i| regs[i] != input.regs[i])
         .map(|i| (i, regs[i]))
         .collect();
+    let vregs_changed = (0..32)
+        .filter(|&i| vregs[i] != input.vregs[i])
+        .map(|i| (i, vregs[i]))
+        .collect();
+    let fpcr_changed = (fpcr != input.fpcr).then_some(fpcr);
+    let fpsr_changed = (fpsr != input.fpsr).then_some(fpsr);
     let mut mem_changed: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut i = 0;
     while i < mem.len() {
@@ -340,6 +506,9 @@ pub fn diff(input: &Input, regs: &[u64; 32], pc: u64, nzcv: u8, mem: &[u8]) -> E
         pc,
         nzcv,
         regs: regs_changed,
+        vregs: vregs_changed,
+        fpcr: fpcr_changed,
+        fpsr: fpsr_changed,
         mem: mem_changed,
     }
 }
@@ -425,10 +594,15 @@ mod tests {
             insn: 0xf9000020,
             seed: 0x1234,
             overrides: vec![(1, DATA_MID), (31, DATA_MID + 16)],
+            v_overrides: vec![(0, [1, 2])],
+            fpcr_override: Some(0x0100_0000),
             expect: Expect {
                 pc: SLOT + 4,
                 nzcv: 6,
                 regs: vec![(0, 7)],
+                vregs: vec![(2, [3, 4])],
+                fpcr: Some(0x0200_0000),
+                fpsr: Some(0x10),
                 mem: vec![(DATA_MID, vec![1, 2, 3])],
             },
             line: 0,

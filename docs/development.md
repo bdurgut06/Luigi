@@ -96,6 +96,7 @@ Correctness is the hardest part of an emulator, so testing is layered:
 - Available now: `LUIGI_DUMP=region.ir [LUIGI_REGS=n] cargo test -p luigi-x86 --test dump -- --nocapture` prints
   the x86 code generated for an IR text file. The JIT differential test shrinks a failing instruction sequence
   and prints its IR. `luigi-harness --interp/--no-opt/--no-chain/--regs` isolate a stage.
+  Under QEMU, use `-accel luigi,max-insns=1,opt=off,max-regs=N`.
 - `LUIGI_LOG=trace` with per-subsystem filters (`jit`, `mmu`, `exit`, `exc`).
 - `LUIGI_DUMP=ir,opt,asm`: dump guest code, IR before and after passes, and generated x86 for each block.
 - In-VM **trace ring buffer** flushed to the host on exit or crash (the stub has no direct I/O).
