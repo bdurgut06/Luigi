@@ -1,6 +1,7 @@
 //! M3 exit criterion: M2 per-instruction vectors, loop+chaining, trace ring, and panic reporting execute
 //! correctly inside a KVM virtual machine via `luigi-stub` and the host JIT.
 
+use luigi_testvec::watchdog::Watchdog;
 use luigi_testvec::{CODE_BASE, DATA_BASE, DATA_SIZE, SLOT, shipped_vectors};
 use luigi_vmm::{Machine, MachineConfig, NoDevices, StopReason, VmmError};
 
@@ -8,6 +9,10 @@ const RAM_BASE: u64 = 0x4000_0000;
 const RAM_SIZE: usize = 300 << 20; // covers CODE_BASE (0x4000_0000) through DATA_BASE + DATA_SIZE (0x5000_2000)
 
 fn m3_machine(max_insns: usize, optimize: bool, max_regs: usize) -> Machine {
+    m3_machine_with_cpacr(max_insns, optimize, max_regs, 3 << 20)
+}
+
+fn m3_machine_with_cpacr(max_insns: usize, optimize: bool, max_regs: usize, cpacr_el1: u64) -> Machine {
     Machine::new(MachineConfig {
         ram_base: RAM_BASE,
         ram_size: RAM_SIZE,
@@ -16,6 +21,7 @@ fn m3_machine(max_insns: usize, optimize: bool, max_regs: usize) -> Machine {
         max_regs,
         trap_brk_to_host: true,
         trap_hvc_to_host: true,
+        cpacr_el1,
         ..MachineConfig::default()
     })
     .expect("failed to create KVM machine")
@@ -24,28 +30,30 @@ fn m3_machine(max_insns: usize, optimize: bool, max_regs: usize) -> Machine {
 #[test]
 #[ignore = "requires /dev/kvm"]
 fn m3_vectors_in_kvm_optimized() {
-    run_vectors_in_kvm(true, luigi_x86::ALLOCATABLE.len());
+    run_vectors_in_kvm("m3_vectors_in_kvm_optimized", true, luigi_x86::ALLOCATABLE.len());
 }
 
 #[test]
 #[ignore = "requires /dev/kvm"]
 fn m3_vectors_in_kvm_unoptimized() {
-    run_vectors_in_kvm(false, luigi_x86::ALLOCATABLE.len());
+    run_vectors_in_kvm("m3_vectors_in_kvm_unoptimized", false, luigi_x86::ALLOCATABLE.len());
 }
 
 #[test]
 #[ignore = "requires /dev/kvm"]
 fn m3_vectors_in_kvm_one_register() {
-    run_vectors_in_kvm(true, 1);
+    run_vectors_in_kvm("m3_vectors_in_kvm_one_register", true, 1);
 }
 
-fn run_vectors_in_kvm(optimize: bool, max_regs: usize) {
+fn run_vectors_in_kvm(name: &str, optimize: bool, max_regs: usize) {
+    let watchdog = Watchdog::new(name);
     let vectors = shipped_vectors();
     let mut vm = m3_machine(1, optimize, max_regs);
     let mut data_out = vec![0u8; DATA_SIZE as usize];
     let mut failures = Vec::new();
 
     for (idx, v) in vectors.iter().enumerate() {
+        watchdog.set_index(idx);
         let mem = v.memory();
         vm.write_ram(CODE_BASE, &mem.code);
         vm.write_ram(DATA_BASE, &mem.data);
@@ -101,6 +109,7 @@ const LOOP: [u32; 11] = [
 #[test]
 #[ignore = "requires /dev/kvm"]
 fn m3_loop_with_calls_and_trace_in_kvm() {
+    let _watchdog = Watchdog::new("m3_loop_with_calls_and_trace_in_kvm");
     let mut vm = m3_machine(64, true, luigi_x86::ALLOCATABLE.len());
     let code: Vec<u8> = LOOP.iter().flat_map(|w| w.to_le_bytes()).collect();
     vm.write_ram(CODE_BASE, &code);
@@ -128,6 +137,7 @@ fn m3_loop_with_calls_and_trace_in_kvm() {
 #[test]
 #[ignore = "requires /dev/kvm"]
 fn m3_panic_reporting_in_kvm() {
+    let _watchdog = Watchdog::new("m3_panic_reporting_in_kvm");
     // Load from an unmapped address inside the Luigi window: stub `#PF` handler detects
     // `in_window(cr2)` and panics cleanly through `ExitCmd::Panic`.
     let mut vm = m3_machine(64, true, luigi_x86::ALLOCATABLE.len());
@@ -145,4 +155,28 @@ fn m3_panic_reporting_in_kvm() {
         }
         other => panic!("expected StubPanic, got {other:?}"),
     }
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn m3_undeliverable_exception_stops_in_kvm() {
+    let _watchdog = Watchdog::new("m3_undeliverable_exception_stops_in_kvm");
+    let mut vm = m3_machine_with_cpacr(64, true, luigi_x86::ALLOCATABLE.len(), 0);
+    // `fadd s0, s1, s2` with CPACR_EL1.FPEN = 0 traps to VBAR_EL1 + 0x200 = 0x200, where no RAM is mapped.
+    let code: Vec<u8> = [0x1e22_2820u32, 0xd420_0000u32]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    vm.write_ram(CODE_BASE, &code);
+    vm.context_mut().pc = CODE_BASE;
+
+    let stop = vm.run(&mut NoDevices).expect("VM run failed");
+    assert_eq!(
+        stop,
+        StopReason::Undeliverable {
+            pc: CODE_BASE,
+            esr: (0x07u64 << 26) | (1 << 25) | 0x01E0_0000,
+            elr: CODE_BASE,
+        }
+    );
 }

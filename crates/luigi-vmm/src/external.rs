@@ -222,6 +222,7 @@ pub struct ExternalMachine {
     /// Host TSC at which the guest counter was frozen by [`ExternalMachine::set_clock_running`].
     clock_stopped_at: Option<u64>,
     kick_state: Arc<Mutex<Option<KickTargets>>>,
+    undeliverable_reported: bool,
 }
 
 impl ExternalMachine {
@@ -376,6 +377,7 @@ impl ExternalMachine {
             pending_exit: None,
             clock_stopped_at: None,
             kick_state,
+            undeliverable_reported: false,
         };
 
         let ps = machine.priv_state_mut();
@@ -846,6 +848,7 @@ impl ExternalMachine {
 
     pub fn reset_vcpu(&mut self) -> Result<(), VmmError> {
         self.pending_exit = None;
+        self.undeliverable_reported = false;
         let ctx = self.context_mut();
         ctx.regs = [0; 32];
         ctx.pc = 0;
@@ -1116,6 +1119,21 @@ impl ExternalMachine {
                                 return Ok(VmmExit::Kick);
                             }
                             return Ok(VmmExit::Shutdown);
+                        }
+                        ExitCmd::Undeliverable => {
+                            if !self.undeliverable_reported {
+                                self.undeliverable_reported = true;
+                                let ps = self.priv_state();
+                                eprintln!(
+                                    "luigi: undeliverable exception pc={:#x} esr={:#x} elr={:#x}",
+                                    ps.exit_arg[0], ps.exit_arg[1], ps.exit_arg[2]
+                                );
+                            }
+                            // Wait like WFI without a timer until a kick or reset changes the state.
+                            return Ok(VmmExit::Wfi {
+                                wait_ns: u64::MAX,
+                                timer_ppi_mask: 0,
+                            });
                         }
                     }
                 }

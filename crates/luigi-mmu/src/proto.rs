@@ -41,6 +41,9 @@ pub enum ExitCmd {
     Stop = 12,
     /// Timer register write: `arg[0]` = earliest wait in ns (`u64::MAX` if disarmed), `arg[2]` = timer PPI mask.
     TimerSync = 13,
+    /// Undeliverable exception: an instruction abort on an exception vector whose target is itself.
+    /// `arg[0]` = original pc, `arg[1]` = original `ESR_EL1`, `arg[2]` = original `ELR_EL1`.
+    Undeliverable = 14,
 }
 
 impl ExitCmd {
@@ -59,6 +62,7 @@ impl ExitCmd {
             11 => Some(ExitCmd::Panic),
             12 => Some(ExitCmd::Stop),
             13 => Some(ExitCmd::TimerSync),
+            14 => Some(ExitCmd::Undeliverable),
             _ => None,
         }
     }

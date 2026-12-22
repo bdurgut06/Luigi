@@ -19,10 +19,23 @@ env:
 jobs:
   ci:
     name: fmt, clippy, test, build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       # Installs the toolchain, components and targets from rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo xtask ci
+
+  kvm:
+    name: KVM tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Hosted runners have /dev/kvm, but only root may open it by default.
+      - run: sudo chmod 666 /dev/kvm
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - run: cargo xtask test --kvm

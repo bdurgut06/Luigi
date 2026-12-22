@@ -159,11 +159,7 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
         }
         TRANSLATE_INSN_ABORT => {
             let fsc = ps.exit_res[1];
-            let ec: u64 = if el == 0 { 0x20 } else { 0x21 };
-            let esr = (ec << 26) | (1 << 25) | (fsc & 0x3F);
-            ps.far_el1 = pc;
-            let off = sysreg::sync_vec_offset(ps);
-            sysreg::take_exception(ps, off, esr, pc);
+            sysreg::take_insn_abort(ps, pc, el, fsc);
             None
         }
         _ => {
@@ -377,11 +373,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                     }
                 }
                 EXC_INSN_ABORT => {
-                    let ec: u64 = if el == 0 { 0x20 } else { 0x21 };
-                    let esr = (ec << 26) | (1 << 25) | 0x07;
-                    ps.far_el1 = exit_pc;
-                    let off = sysreg::sync_vec_offset(ps);
-                    sysreg::take_exception(ps, off, esr, exit_pc);
+                    sysreg::take_insn_abort(ps, exit_pc, el, 0x07);
                 }
                 EXC_ERET => sysreg::handle_eret(ps, exit_pc),
                 EXC_MRS => sysreg::handle_mrs(ps, exit_pc, imm),

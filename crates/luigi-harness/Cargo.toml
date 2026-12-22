@@ -17,3 +17,6 @@ luigi-jit.workspace = true
 luigi-mmu.workspace = true
 luigi-vmm = { path = "../luigi-vmm" }
 luigi-x86.workspace = true
+
+[dev-dependencies]
+luigi-testvec.workspace = true

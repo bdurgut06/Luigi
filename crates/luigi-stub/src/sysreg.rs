@@ -197,6 +197,30 @@ pub fn take_exception(priv_state: &mut VcpuPrivState, vec_offset: u64, esr: u64,
     });
 }
 
+/// Takes an Instruction Abort at `pc`, or reports an exception whose handler vector is itself `pc`.
+pub fn take_insn_abort(priv_state: &mut VcpuPrivState, pc: u64, el: u8, fsc: u64) {
+    let ec: u64 = if el == 0 { 0x20 } else { 0x21 };
+    let esr = (ec << 26) | (1 << 25) | (fsc & 0x3F);
+    let off = sync_vec_offset(priv_state);
+    if off == 0x200 && priv_state.vbar_el1.wrapping_add(off) == pc {
+        // The original exception's vector fetch aborts to the same vector: report it before overwriting
+        // `esr_el1`/`elr_el1` with this abort.
+        let orig_esr = priv_state.esr_el1;
+        let orig_elr = priv_state.elr_el1;
+        let orig_pc = match (orig_esr >> 26) & 0x3F {
+            0x15..=0x17 => orig_elr.wrapping_sub(4),
+            _ => orig_elr,
+        };
+        priv_state.exit_arg[0] = orig_pc;
+        priv_state.exit_arg[1] = orig_esr;
+        priv_state.exit_arg[2] = orig_elr;
+        host_exit(priv_state, ExitCmd::Undeliverable);
+        return;
+    }
+    priv_state.far_el1 = pc;
+    take_exception(priv_state, off, esr, pc);
+}
+
 /// Takes an Undefined Instruction exception on the instruction at `pc`.
 pub fn take_undef(priv_state: &mut VcpuPrivState, pc: u64) {
     let off = sync_vec_offset(priv_state);

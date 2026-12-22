@@ -160,7 +160,7 @@ fn build(profile: Profile) -> Result {
     Ok(())
 }
 
-/// `cargo xtask test --kvm`: host tests plus M3 and M4 KVM integration suites.
+/// `cargo xtask test --kvm`: host tests plus every KVM integration suite.
 fn test_kvm() -> Result {
     let root = workspace_root();
     cargo(&root, ["test", "--workspace", "--exclude", STUB_CRATE], &[])?;
@@ -184,15 +184,7 @@ fn test_kvm() -> Result {
     )?;
     cargo(
         &root,
-        [
-            "test",
-            "--package",
-            "luigi-ffi",
-            "--test",
-            "c_abi_kvm",
-            "--",
-            "--ignored",
-        ],
+        ["test", "--package", "luigi-ffi", "--tests", "--", "--ignored"],
         &[],
     )
 }

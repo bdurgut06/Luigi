@@ -64,6 +64,7 @@ impl Drop for PageBuf {
 #[test]
 #[ignore = "requires /dev/kvm"]
 fn c_abi_lifecycle_mmio_sysreg_irq_psci() {
+    let _watchdog = luigi_testvec::watchdog::Watchdog::new("c_abi_kvm");
     assert_eq!(luigi_abi_version(), LUIGI_ABI_VERSION);
 
     let cfg = LuigiVmConfig {

@@ -15,6 +15,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod watchdog;
+
 use std::fmt::Write as _;
 
 use luigi_ir::GuestState;

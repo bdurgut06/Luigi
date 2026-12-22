@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use luigi::*;
 use luigi_mmu::proto::{PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H};
+use luigi_testvec::watchdog::Watchdog;
 
 /// Main RAM: code at the start, exception vectors at `VBAR`, data from `DATA` on.
 const RAM: u64 = 0x4000_0000;
@@ -57,6 +58,7 @@ struct TestVm {
     vcpu: *mut LuigiVcpu,
     ram: *mut u8,
     ram2: *mut u8,
+    _watchdog: Watchdog,
 }
 
 impl TestVm {
@@ -80,6 +82,7 @@ impl TestVm {
             vcpu,
             ram: alloc_region(),
             ram2: alloc_region(),
+            _watchdog: Watchdog::new(std::thread::current().name().unwrap_or("external_vmm_kvm")),
         };
         t.map(RAM, t.ram);
         t.map(RAM2, t.ram2);
@@ -571,4 +574,27 @@ fn kick_stops_at_a_consistent_state() {
         last = x[0];
     }
     assert!(last > 0);
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn undeliverable_exception_idles_until_reset() {
+    let t = TestVm::new();
+    t.code(RAM, &[0xD420_0000, HVC0]); // brk #0
+    t.start_at(RAM, &[]);
+    // No memory at address 0, so neither the exception nor the resulting fetch abort can be delivered.
+    let mut st = t.state();
+    st.vbar_el1 = 0;
+    t.set_state(&st);
+    for _ in 0..2 {
+        let exit = t.run();
+        assert_eq!((exit.kind, exit.value), (LuigiExitKind::Wfi, u64::MAX), "{exit:?}");
+    }
+    // SAFETY: valid handle.
+    unsafe { luigi_vcpu_kick(t.vcpu) };
+    assert_eq!(t.run().kind, LuigiExitKind::Kick);
+
+    t.reset();
+    t.start_at(RAM + 4, &[]);
+    t.run_to_hvc(0);
 }
