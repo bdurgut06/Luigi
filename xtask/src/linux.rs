@@ -10,12 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::Result;
 
-fn wait_for(
-    rx: &mpsc::Receiver<Vec<u8>>,
-    transcript: &mut String,
-    needle: &str,
-    timeout: Duration,
-) -> Result {
+fn wait_for(rx: &mpsc::Receiver<Vec<u8>>, transcript: &mut String, needle: &str, timeout: Duration) -> Result {
     let deadline = Instant::now() + timeout;
     while !transcript.contains(needle) {
         let now = Instant::now();

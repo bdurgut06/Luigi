@@ -43,9 +43,7 @@ macro_rules! visit_args {
             | Inst::Deposit { dst: a, src: b, .. }
             | Inst::Store { addr: a, value: b, .. }
             | Inst::CallHelper { arg0: a, arg1: b, .. }
-            | Inst::AtomicRmw {
-                addr: a, value: b, ..
-            } => {
+            | Inst::AtomicRmw { addr: a, value: b, .. } => {
                 f(a);
                 f(b)
             }

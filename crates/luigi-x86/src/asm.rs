@@ -758,7 +758,14 @@ impl Asm {
     pub fn lock_cmpxchg(&mut self, size: Size, mem: Mem, src: Reg) {
         self.byte(0xF0);
         let opcode = if size == Size::B { 0xB0 } else { 0xB1 };
-        self.modrm(size, None, &[0x0F, opcode], src.0, Rm::Mem(mem), (size == Size::B, false));
+        self.modrm(
+            size,
+            None,
+            &[0x0F, opcode],
+            src.0,
+            Rm::Mem(mem),
+            (size == Size::B, false),
+        );
     }
 
     /// `lock cmpxchg16b [mem]` (compares against `rdx:rax`, stores `rcx:rbx` on match).
@@ -777,7 +784,14 @@ impl Asm {
     pub fn lock_xadd(&mut self, size: Size, mem: Mem, src: Reg) {
         self.byte(0xF0);
         let opcode = if size == Size::B { 0xC0 } else { 0xC1 };
-        self.modrm(size, None, &[0x0F, opcode], src.0, Rm::Mem(mem), (size == Size::B, false));
+        self.modrm(
+            size,
+            None,
+            &[0x0F, opcode],
+            src.0,
+            Rm::Mem(mem),
+            (size == Size::B, false),
+        );
     }
 
     /// `xchg [mem], reg` (implicitly locked on x86-64).

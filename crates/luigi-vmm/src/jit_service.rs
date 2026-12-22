@@ -158,11 +158,7 @@ impl JitService {
         let mmu_on = cfg.mmu_enabled();
         let tbi = cfg.tbi0();
         let fpen = (priv_state.cpacr_el1 >> 20) & 3;
-        let fp_en = if el == 0 {
-            fpen == 3
-        } else {
-            fpen == 1 || fpen == 3
-        };
+        let fp_en = if el == 0 { fpen == 3 } else { fpen == 1 || fpen == 3 };
 
         // Walk guest page tables and check execute permissions (P-1).
         let pa = if mmu_on {

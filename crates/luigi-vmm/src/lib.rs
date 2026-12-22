@@ -622,9 +622,8 @@ impl Machine {
                                 ram: self.ram_mem.as_slice(),
                                 ram_base: self.config.ram_base,
                             };
-                            let (status, val) = self
-                                .jit
-                                .translate(pc, el, self.code_mem.as_slice_mut(), ctrl, &mem, ps);
+                            let (status, val) =
+                                self.jit.translate(pc, el, self.code_mem.as_slice_mut(), ctrl, &mem, ps);
                             ps.exit_res[0] = status;
                             ps.exit_res[1] = val;
                         }

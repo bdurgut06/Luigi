@@ -328,7 +328,14 @@ impl ExternalMachine {
                 return Err(e.into());
             }
         }
-        Self::init_vcpu_sregs_regs(&vcpu, init_pt.flat_pml4_pa, stub_elf.entry, &mut features, has_xsave, xcr0_mask)?;
+        Self::init_vcpu_sregs_regs(
+            &vcpu,
+            init_pt.flat_pml4_pa,
+            stub_elf.entry,
+            &mut features,
+            has_xsave,
+            xcr0_mask,
+        )?;
 
         let tsc_freq_hz = vcpu.get_tsc_khz().map(|khz| khz * 1000).unwrap_or(2_400_000_000);
         // SAFETY: `rdtsc` is always available on x86-64.
@@ -1061,22 +1068,14 @@ impl ExternalMachine {
                             let imm = ps.exit_arg[0] as u16;
                             let pc = ps.exit_arg[1];
                             self.pending_exit = Some(PendingExit::Psci);
-                            return Ok(VmmExit::Psci {
-                                imm,
-                                pc,
-                                is_smc: false,
-                            });
+                            return Ok(VmmExit::Psci { imm, pc, is_smc: false });
                         }
                         ExitCmd::Smc => {
                             let ps = self.priv_state();
                             let imm = ps.exit_arg[0] as u16;
                             let pc = ps.exit_arg[1];
                             self.pending_exit = Some(PendingExit::Psci);
-                            return Ok(VmmExit::Psci {
-                                imm,
-                                pc,
-                                is_smc: true,
-                            });
+                            return Ok(VmmExit::Psci { imm, pc, is_smc: true });
                         }
                         ExitCmd::Wfi => {
                             let ps = self.priv_state();

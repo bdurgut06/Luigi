@@ -1493,11 +1493,7 @@ impl Lifter {
                             _ => 3u32,            // Z
                         };
                         let unsigned = (opcode & 1) as u32;
-                        let imm = (rn as u32)
-                            | (ftype << 5)
-                            | (rm_enc << 7)
-                            | (unsigned << 10)
-                            | ((sf as u32) << 11);
+                        let imm = (rn as u32) | (ftype << 5) | (rm_enc << 7) | (unsigned << 10) | ((sf as u32) << 11);
                         let res = self.b.call_helper(HelperId::FpToInt as u16, imm, zero, zero);
                         let res = if sf { res } else { self.b.trunc(res, Type::I32) };
                         self.set(rd, res, false);
@@ -1730,16 +1726,20 @@ impl Lifter {
                 self.b.call_helper(HelperId::SimdTbl as u16, word, zero, zero);
             }
             FpSimdKind::SimdScalarPairwise => {
-                self.b.call_helper(HelperId::SimdScalarPairwise as u16, word, zero, zero);
+                self.b
+                    .call_helper(HelperId::SimdScalarPairwise as u16, word, zero, zero);
             }
             FpSimdKind::SimdScalarThreeSame => {
-                self.b.call_helper(HelperId::SimdScalarThreeSame as u16, word, zero, zero);
+                self.b
+                    .call_helper(HelperId::SimdScalarThreeSame as u16, word, zero, zero);
             }
             FpSimdKind::SimdScalarTwoRegMisc => {
-                self.b.call_helper(HelperId::SimdScalarTwoRegMisc as u16, word, zero, zero);
+                self.b
+                    .call_helper(HelperId::SimdScalarTwoRegMisc as u16, word, zero, zero);
             }
             FpSimdKind::SimdScalarShiftImm => {
-                self.b.call_helper(HelperId::SimdScalarShiftImm as u16, word, zero, zero);
+                self.b
+                    .call_helper(HelperId::SimdScalarShiftImm as u16, word, zero, zero);
             }
             FpSimdKind::SimdScalarIndexed => {
                 self.b.call_helper(HelperId::SimdScalarIndexed as u16, word, zero, zero);

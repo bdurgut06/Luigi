@@ -60,7 +60,11 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
                 );
                 continue;
             }
-            if let Some(vn) = k.strip_prefix('v').and_then(|s| s.parse::<usize>().ok()).filter(|&n| n <= 31) {
+            if let Some(vn) = k
+                .strip_prefix('v')
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n <= 31)
+            {
                 let val = if let Some((hi, lo)) = v.split_once(':') {
                     [
                         u64::from_str_radix(lo.trim_start_matches("0x"), 16)
@@ -83,7 +87,10 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|&n| n <= 30)
                 .ok_or(format!("templates.txt:{}: bad register `{v}`", i + 1))?;
-            if !matches!(k, "addr" | "uaddr" | "small" | "ssmall" | "code" | "fpcr_bits" | "fpsr_bits") {
+            if !matches!(
+                k,
+                "addr" | "uaddr" | "small" | "ssmall" | "code" | "fpcr_bits" | "fpsr_bits"
+            ) {
                 return Err(format!("templates.txt:{}: unknown annotation `{k}`", i + 1));
             }
             t.constraints.push((reg, k.to_string()));

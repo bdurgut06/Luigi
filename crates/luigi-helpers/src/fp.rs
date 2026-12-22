@@ -4,7 +4,10 @@
 //! division, and square root), so results match hardware / QEMU bit-for-bit across all rounding modes,
 //! `FZ`, `DN`, `AHP`, subnormals, NaN propagation, and cumulative `FPSR` exception flags.
 
-use crate::{FPCR_AHP, FPCR_DN, FPCR_FZ, FPCR_RMODE_MASK, FPCR_RMODE_SHIFT, FPSR_DZC, FPSR_IDC, FPSR_IOC, FPSR_IXC, FPSR_OFC, FPSR_UFC, FpState};
+use crate::{
+    FPCR_AHP, FPCR_DN, FPCR_FZ, FPCR_RMODE_MASK, FPCR_RMODE_SHIFT, FPSR_DZC, FPSR_IDC, FPSR_IOC, FPSR_IXC, FPSR_OFC,
+    FPSR_UFC, FpState,
+};
 
 /// Rounding modes matching `FPCR.RMode` (plus tie-away `RA` and round-to-odd `RO`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,9 +163,7 @@ impl Fmt {
     }
 
     pub const fn is_snan(self, bits: u64) -> bool {
-        (bits & self.exp_mask()) == self.exp_mask()
-            && (bits & self.frac_mask()) != 0
-            && (bits & self.qnan_bit()) == 0
+        (bits & self.exp_mask()) == self.exp_mask() && (bits & self.frac_mask()) != 0 && (bits & self.qnan_bit()) == 0
     }
 
     pub const fn is_qnan(self, bits: u64) -> bool {
@@ -317,7 +318,17 @@ fn round_inc(sign: bool, lsb: bool, round_bit: bool, sticky: bool, mode: RMode) 
 
 /// Pack a finite non-zero number `(-1)^sign * (sig / 2^62) * 2^exp` with `sticky` into `fmt`.
 /// `sig` must be normalized (bit 62 set) OR `sig` may have bit 63 set (we renormalize first).
-fn pack(fmt: Fmt, sign: bool, mut exp: i32, mut sig: u64, mut sticky: bool, fpcr: u32, fpsr: &mut u32, mode: RMode, fz_enable: bool) -> u64 {
+fn pack(
+    fmt: Fmt,
+    sign: bool,
+    mut exp: i32,
+    mut sig: u64,
+    mut sticky: bool,
+    fpcr: u32,
+    fpsr: &mut u32,
+    mode: RMode,
+    fz_enable: bool,
+) -> u64 {
     if sig == 0 {
         return fmt.zero(sign);
     }
@@ -438,7 +449,15 @@ fn pack_u128(
 }
 
 #[inline]
-fn pack_f16_ahp(sign: bool, mut exp: i32, mut sig: u64, mut sticky: bool, fpcr: u32, fpsr: &mut u32, mode: RMode) -> u64 {
+fn pack_f16_ahp(
+    sign: bool,
+    mut exp: i32,
+    mut sig: u64,
+    mut sticky: bool,
+    fpcr: u32,
+    fpsr: &mut u32,
+    mode: RMode,
+) -> u64 {
     // Alternative half-precision (`FPCR.AHP = 1`): exp=31 is normal (max_exp = 16), no Inf/NaN.
     if sig == 0 {
         return Fmt::F16.zero(sign);
@@ -609,7 +628,19 @@ pub fn fadd(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
                 exp: eb,
                 sig: mb,
             },
-        ) => add_norm_u128(fmt, sa, ea, (ma as u128) << 64, sb, eb, (mb as u128) << 64, fpcr, fpsr, mode, fz),
+        ) => add_norm_u128(
+            fmt,
+            sa,
+            ea,
+            (ma as u128) << 64,
+            sb,
+            eb,
+            (mb as u128) << 64,
+            fpcr,
+            fpsr,
+            mode,
+            fz,
+        ),
         _ => unreachable!(),
     }
 }
@@ -685,9 +716,7 @@ pub fn ffma(fmt: Fmt, a: u64, b: u64, c: u64, fpcr: u32, fpsr: &mut u32) -> u64 
         (cb_raw, cc_raw),
         (Class::Inf(_), Class::Zero(_)) | (Class::Zero(_), Class::Inf(_))
     );
-    if mul_invalid
-        && matches!(ca_raw, Class::Nan { snan: false, .. })
-    {
+    if mul_invalid && matches!(ca_raw, Class::Nan { snan: false, .. }) {
         *fpsr |= FPSR_IOC;
         return fmt.default_nan();
     }
@@ -730,8 +759,7 @@ pub fn ffma(fmt: Fmt, a: u64, b: u64, c: u64, fpcr: u32, fpsr: &mut u32) -> u64 
                 fmt.zero(mode == RMode::Rm)
             }
         }
-        (Class::Norm { sign, exp, sig }, Class::Zero(_), _)
-        | (Class::Norm { sign, exp, sig }, _, Class::Zero(_)) => {
+        (Class::Norm { sign, exp, sig }, Class::Zero(_), _) | (Class::Norm { sign, exp, sig }, _, Class::Zero(_)) => {
             pack(fmt, sign, exp, sig, false, fpcr, fpsr, mode, fz)
         }
         (
@@ -787,12 +815,11 @@ pub fn ffma(fmt: Fmt, a: u64, b: u64, c: u64, fpcr: u32, fpsr: &mut u32) -> u64 
             }
             // Note: `prod` has implicit 1 at bit 126; exact if `prod_sticky == false`.
             let va = (ma as u128) << 64;
-            let (s_big, e_big, m_big, big_st, s_sm, e_sm, m_sm, sm_st) =
-                if ea > ep || (ea == ep && va >= prod) {
-                    (sa, ea, va, false, sp, ep, prod, prod_sticky)
-                } else {
-                    (sp, ep, prod, prod_sticky, sa, ea, va, false)
-                };
+            let (s_big, e_big, m_big, big_st, s_sm, e_sm, m_sm, sm_st) = if ea > ep || (ea == ep && va >= prod) {
+                (sa, ea, va, false, sp, ep, prod, prod_sticky)
+            } else {
+                (sp, ep, prod, prod_sticky, sa, ea, va, false)
+            };
             let diff = (e_big - e_sm) as u32;
             let (m_sm_sh, sh_st) = shr_sticky_u128(m_sm, diff);
             let sticky_sm = sm_st || sh_st;
@@ -925,11 +952,7 @@ pub fn fsqrt(fmt: Fmt, a: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
             *fpsr |= FPSR_IOC;
             fmt.default_nan()
         }
-        Class::Norm {
-            sign: false,
-            exp,
-            sig,
-        } => {
+        Class::Norm { sign: false, exp, sig } => {
             let rad = if exp & 1 == 0 {
                 (sig as u128) << 62
             } else {
@@ -1010,14 +1033,32 @@ fn cmp_classes(a: Class, b: Class) -> i32 {
     match (a, b) {
         (Class::Zero(_), Class::Zero(_)) => 0,
         (Class::Inf(sa), Class::Inf(sb)) => {
-            if sa == sb { 0 } else if sa { -1 } else { 1 }
+            if sa == sb {
+                0
+            } else if sa {
+                -1
+            } else {
+                1
+            }
         }
         (Class::Inf(true), _) => -1,
         (Class::Inf(false), _) => 1,
         (_, Class::Inf(true)) => 1,
         (_, Class::Inf(false)) => -1,
-        (Class::Zero(_), Class::Norm { sign, .. }) => if sign { 1 } else { -1 },
-        (Class::Norm { sign, .. }, Class::Zero(_)) => if sign { -1 } else { 1 },
+        (Class::Zero(_), Class::Norm { sign, .. }) => {
+            if sign {
+                1
+            } else {
+                -1
+            }
+        }
+        (Class::Norm { sign, .. }, Class::Zero(_)) => {
+            if sign {
+                -1
+            } else {
+                1
+            }
+        }
         (
             Class::Norm {
                 sign: sa,
@@ -1036,8 +1077,20 @@ fn cmp_classes(a: Class, b: Class) -> i32 {
             let mag = (ea, ma).cmp(&(eb, mb));
             match mag {
                 core::cmp::Ordering::Equal => 0,
-                core::cmp::Ordering::Less => if sa { 1 } else { -1 },
-                core::cmp::Ordering::Greater => if sa { -1 } else { 1 },
+                core::cmp::Ordering::Less => {
+                    if sa {
+                        1
+                    } else {
+                        -1
+                    }
+                }
+                core::cmp::Ordering::Greater => {
+                    if sa {
+                        -1
+                    } else {
+                        1
+                    }
+                }
             }
         }
         _ => 0,
@@ -1063,7 +1116,14 @@ pub fn fcmp(fmt: Fmt, a: u64, b: u64, signal_qnan: bool, fpcr: u32, fpsr: &mut u
 }
 
 /// Convert float between formats (`f16`, `f32`, `f64`).
-pub fn fcvt_float(src_fmt: Fmt, dst_fmt: Fmt, raw: u64, mode_override: Option<RMode>, fpcr: u32, fpsr: &mut u32) -> u64 {
+pub fn fcvt_float(
+    src_fmt: Fmt,
+    dst_fmt: Fmt,
+    raw: u64,
+    mode_override: Option<RMode>,
+    fpcr: u32,
+    fpsr: &mut u32,
+) -> u64 {
     if src_fmt == dst_fmt {
         return fmt_mask_same(src_fmt, raw);
     }
@@ -1102,10 +1162,7 @@ pub fn fcvt_float(src_fmt: Fmt, dst_fmt: Fmt, raw: u64, mode_override: Option<RM
         } else {
             frac >> (src_fmt.frac_bits() - dst_fmt.frac_bits())
         };
-        return (if sign { dst_fmt.sign_mask() } else { 0 })
-            | dst_fmt.exp_mask()
-            | dst_fmt.qnan_bit()
-            | payload;
+        return (if sign { dst_fmt.sign_mask() } else { 0 }) | dst_fmt.exp_mask() | dst_fmt.qnan_bit() | payload;
     }
 
     let (exp, sig) = if exp_raw == 0 {
@@ -1208,7 +1265,11 @@ pub fn fp_to_int(
         return 0;
     }
     let c = unpack(fmt, raw, fpcr, fpsr, fz);
-    let max_u: u64 = if int_bits == 64 { u64::MAX } else { (1u64 << int_bits) - 1 };
+    let max_u: u64 = if int_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << int_bits) - 1
+    };
     let max_s: u64 = (1u64 << (int_bits - 1)) - 1;
     let min_s_abs: u64 = 1u64 << (int_bits - 1);
     match c {
@@ -1328,7 +1389,12 @@ pub fn int_to_fp(fmt: Fmt, raw: u64, int_bits: u32, unsigned: bool, fbits: u32, 
     } else {
         let sbit = 1u64 << (int_bits - 1);
         if (masked & sbit) != 0 {
-            let neg = masked.wrapping_neg() & if int_bits == 64 { u64::MAX } else { (1u64 << int_bits) - 1 };
+            let neg = masked.wrapping_neg()
+                & if int_bits == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << int_bits) - 1
+                };
             (true, neg)
         } else {
             (false, masked)
@@ -1348,14 +1414,12 @@ pub fn int_to_fp(fmt: Fmt, raw: u64, int_bits: u32, unsigned: bool, fbits: u32, 
 // ---- ARMv8-A Reciprocal / Reciprocal Square-Root Estimate Tables ----
 
 const RECIP_EST_TABLE: [u8; 128] = [
-    255, 253, 251, 249, 247, 245, 243, 242, 240, 238, 236, 234, 233, 231, 229, 228,
-    226, 224, 223, 221, 219, 218, 216, 215, 213, 212, 210, 209, 207, 206, 204, 203,
-    201, 200, 198, 197, 196, 194, 193, 192, 190, 189, 188, 186, 185, 184, 183, 181,
-    180, 179, 178, 176, 175, 174, 173, 172, 170, 169, 168, 167, 166, 165, 164, 163,
-    162, 160, 159, 158, 157, 156, 155, 154, 153, 152, 151, 150, 149, 148, 147, 146,
-    145, 144, 143, 142, 141, 140, 140, 139, 138, 137, 136, 135, 134, 133, 132, 131,
-    131, 130, 129, 128, 127, 126, 126, 125, 124, 123, 122, 122, 121, 120, 119, 118,
-    118, 117, 116, 115, 115, 114, 113, 112, 112, 111, 110, 109, 109, 108, 107, 107,
+    255, 253, 251, 249, 247, 245, 243, 242, 240, 238, 236, 234, 233, 231, 229, 228, 226, 224, 223, 221, 219, 218, 216,
+    215, 213, 212, 210, 209, 207, 206, 204, 203, 201, 200, 198, 197, 196, 194, 193, 192, 190, 189, 188, 186, 185, 184,
+    183, 181, 180, 179, 178, 176, 175, 174, 173, 172, 170, 169, 168, 167, 166, 165, 164, 163, 162, 160, 159, 158, 157,
+    156, 155, 154, 153, 152, 151, 150, 149, 148, 147, 146, 145, 144, 143, 142, 141, 140, 140, 139, 138, 137, 136, 135,
+    134, 133, 132, 131, 131, 130, 129, 128, 127, 126, 126, 125, 124, 123, 122, 122, 121, 120, 119, 118, 118, 117, 116,
+    115, 115, 114, 113, 112, 112, 111, 110, 109, 109, 108, 107, 107,
 ];
 
 /// Exact Arm ARM `UnsignedRecipEstimate(int a)` for `a` in `[256, 511]`: returns `u8` in `[0, 255]`.
@@ -1450,11 +1514,7 @@ pub fn frsqrte(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
             *fpsr |= FPSR_IOC;
             fmt.default_nan()
         }
-        Class::Norm {
-            sign: false,
-            exp,
-            sig,
-        } => {
+        Class::Norm { sign: false, exp, sig } => {
             let (scaled, res_exp) = if exp & 1 == 0 {
                 // Value in [1, 2): scaled in [256, 511] >> 1 -> [128, 255].
                 ((sig >> 55) as u32, -exp / 2 - 1)
@@ -1480,7 +1540,10 @@ pub fn frecps(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
     }
     let ca = unpack(fmt, a, fpcr, fpsr, fz);
     let cb = unpack(fmt, b, fpcr, fpsr, fz);
-    if matches!((ca, cb), (Class::Inf(_), Class::Zero(_)) | (Class::Zero(_), Class::Inf(_))) {
+    if matches!(
+        (ca, cb),
+        (Class::Inf(_), Class::Zero(_)) | (Class::Zero(_), Class::Inf(_))
+    ) {
         return fmt.two(false);
     }
     ffma(fmt, fmt.two(false), a, b, fpcr, fpsr)
@@ -1496,7 +1559,10 @@ pub fn frsqrts(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
     }
     let ca = unpack(fmt, a, fpcr, fpsr, fz);
     let cb = unpack(fmt, b, fpcr, fpsr, fz);
-    if matches!((ca, cb), (Class::Inf(_), Class::Zero(_)) | (Class::Zero(_), Class::Inf(_))) {
+    if matches!(
+        (ca, cb),
+        (Class::Inf(_), Class::Zero(_)) | (Class::Zero(_), Class::Inf(_))
+    ) {
         // 1.5
         return ((fmt.bias() as u64) << fmt.frac_bits()) | (1u64 << (fmt.frac_bits() - 1));
     }
@@ -1641,7 +1707,7 @@ pub fn exec_fma(state: &mut FpState<'_>, imm: u32, _a: u64, _b: u64) -> u64 {
     let op = (imm >> 22) & 3;
     let (mut n, m, mut a) = (state.read_d(rn), state.read_d(rm), state.read_d(ra));
     match op {
-        0 => {} // a + n * m
+        0 => {}                    // a + n * m
         1 => n ^= fmt.sign_mask(), // a - n * m
         2 => {
             a ^= fmt.sign_mask();
@@ -1739,7 +1805,16 @@ pub fn exec_fp_to_int(state: &mut FpState<'_>, imm: u32, _a: u64) -> u64 {
     let sf = (imm & (1 << 11)) != 0;
     let fbits = (imm >> 12) & 0x7F;
     let n = state.read_d(rn);
-    fp_to_int(fmt, n, if sf { 64 } else { 32 }, unsigned, mode, fbits, *state.fpcr, state.fpsr)
+    fp_to_int(
+        fmt,
+        n,
+        if sf { 64 } else { 32 },
+        unsigned,
+        mode,
+        fbits,
+        *state.fpcr,
+        state.fpsr,
+    )
 }
 
 /// `a` = GP integer value.
@@ -1750,7 +1825,15 @@ pub fn exec_int_to_fp(state: &mut FpState<'_>, imm: u32, a: u64) -> u64 {
     let unsigned = (imm & (1 << 7)) != 0;
     let sf = (imm & (1 << 8)) != 0;
     let fbits = (imm >> 9) & 0x7F;
-    let res = int_to_fp(fmt, a, if sf { 64 } else { 32 }, unsigned, fbits, *state.fpcr, state.fpsr);
+    let res = int_to_fp(
+        fmt,
+        a,
+        if sf { 64 } else { 32 },
+        unsigned,
+        fbits,
+        *state.fpcr,
+        state.fpsr,
+    );
     state.write_d(rd, res);
     0
 }

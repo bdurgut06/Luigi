@@ -3,7 +3,7 @@
 use core::sync::atomic::Ordering;
 
 use luigi_mmu::proto::{
-    ExitCmd, FAULT_ATOMIC_CMPXCHG, FAULT_ATOMIC_CMPXCHG8B, FAULT_ATOMIC_CMPXCHG16B, FAULT_ATOMIC_CMPXCHG_SET_ZF,
+    ExitCmd, FAULT_ATOMIC_CMPXCHG, FAULT_ATOMIC_CMPXCHG_SET_ZF, FAULT_ATOMIC_CMPXCHG8B, FAULT_ATOMIC_CMPXCHG16B,
     FAULT_ATOMIC_NONE, FAULT_ATOMIC_XADD, FAULT_ATOMIC_XCHG, FAULT_IMM, FAULT_NO_REG, FAULT_PAIR_VA_IN_SLOT,
     FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, PSTATE_PAN, SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent,
     VcpuPrivState,
@@ -372,9 +372,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
 
     // If not RAM (MMIO), write to ROM, or crosses a 4 KiB page boundary, emulate on the slow path.
     let ro = priv_state.is_ram_readonly(walk_res.pa);
-    if !priv_state.is_ram(walk_res.pa, entry.size as u64)
-        || (is_write && ro)
-        || (va & 0xFFF) + entry.size as u64 > 4096
+    if !priv_state.is_ram(walk_res.pa, entry.size as u64) || (is_write && ro) || (va & 0xFFF) + entry.size as u64 > 4096
     {
         emulate_slow_access(priv_state, frame, &entry, va, el, false);
         return;
@@ -475,11 +473,13 @@ fn complete_atomic_physmap(frame: &mut TrapFrame, entry: &luigi_mmu::proto::Faul
             }
             FAULT_ATOMIC_CMPXCHG | FAULT_ATOMIC_CMPXCHG_SET_ZF => {
                 let (old, ok) = match entry.size {
-                    1 => match (*(va as *const AtomicU8)).compare_exchange(exp as u8, src as u8, AO::SeqCst, AO::SeqCst)
-                    {
-                        Ok(v) => (v as u64, true),
-                        Err(v) => (v as u64, false),
-                    },
+                    1 => {
+                        match (*(va as *const AtomicU8)).compare_exchange(exp as u8, src as u8, AO::SeqCst, AO::SeqCst)
+                        {
+                            Ok(v) => (v as u64, true),
+                            Err(v) => (v as u64, false),
+                        }
+                    }
                     2 => match (*(va as *const AtomicU16)).compare_exchange(
                         exp as u16,
                         src as u16,
@@ -513,15 +513,11 @@ fn complete_atomic_physmap(frame: &mut TrapFrame, entry: &luigi_mmu::proto::Faul
             FAULT_ATOMIC_CMPXCHG8B => {
                 let expected = (frame.rax as u32 as u64) | ((frame.rdx as u32 as u64) << 32);
                 let desired = (frame.rbx as u32 as u64) | ((frame.rcx as u32 as u64) << 32);
-                let (old, ok) = match (*(va as *const AtomicU64)).compare_exchange(
-                    expected,
-                    desired,
-                    AO::SeqCst,
-                    AO::SeqCst,
-                ) {
-                    Ok(v) => (v, true),
-                    Err(v) => (v, false),
-                };
+                let (old, ok) =
+                    match (*(va as *const AtomicU64)).compare_exchange(expected, desired, AO::SeqCst, AO::SeqCst) {
+                        Ok(v) => (v, true),
+                        Err(v) => (v, false),
+                    };
                 frame.rax = old as u32 as u64;
                 frame.rdx = old >> 32;
                 if ok {

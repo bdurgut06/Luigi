@@ -130,7 +130,15 @@ impl Pool<'_> {
         Ok(child)
     }
 
-    fn try_map_4k(&mut self, pml4: u64, va: u64, gpa: u64, writable: bool, user: bool, exec: bool) -> Result<(), &'static str> {
+    fn try_map_4k(
+        &mut self,
+        pml4: u64,
+        va: u64,
+        gpa: u64,
+        writable: bool,
+        user: bool,
+        exec: bool,
+    ) -> Result<(), &'static str> {
         let i4 = ((va >> 39) & 0x1FF) as usize;
         let i3 = ((va >> 30) & 0x1FF) as usize;
         let i2 = ((va >> 21) & 0x1FF) as usize;
@@ -144,7 +152,15 @@ impl Pool<'_> {
         Ok(())
     }
 
-    fn try_map_2m(&mut self, pml4: u64, va: u64, gpa: u64, writable: bool, user: bool, exec: bool) -> Result<bool, &'static str> {
+    fn try_map_2m(
+        &mut self,
+        pml4: u64,
+        va: u64,
+        gpa: u64,
+        writable: bool,
+        user: bool,
+        exec: bool,
+    ) -> Result<bool, &'static str> {
         let i4 = ((va >> 39) & 0x1FF) as usize;
         let i3 = ((va >> 30) & 0x1FF) as usize;
         let i2 = ((va >> 21) & 0x1FF) as usize;
@@ -232,9 +248,7 @@ pub fn map_physmap_region(
     if (guest_pa & 0xFFF) != 0 || (x86_gpa & 0xFFF) != 0 || (size & 0xFFF) != 0 {
         return Err("physmap region must be 4 KiB aligned");
     }
-    let end = guest_pa
-        .checked_add(size)
-        .ok_or("physmap region address overflow")?;
+    let end = guest_pa.checked_add(size).ok_or("physmap region address overflow")?;
     if end > PHYSMAP_MAX_SIZE {
         return Err("physmap region exceeds 120 GiB window limit");
     }
@@ -275,9 +289,7 @@ pub fn unmap_physmap_region(
     if (guest_pa & 0xFFF) != 0 || (size & 0xFFF) != 0 {
         return Err("physmap unmap range must be 4 KiB aligned");
     }
-    let end = guest_pa
-        .checked_add(size)
-        .ok_or("physmap unmap range overflow")?;
+    let end = guest_pa.checked_add(size).ok_or("physmap unmap range overflow")?;
     if end > PHYSMAP_MAX_SIZE {
         return Err("physmap unmap range exceeds 120 GiB window limit");
     }

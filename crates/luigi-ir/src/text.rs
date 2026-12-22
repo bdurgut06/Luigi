@@ -101,11 +101,9 @@ fn format_inst(inst: &Inst, name: &dyn Fn(Value) -> String) -> String {
         }
         Inst::Fence { kind } => ops.push(kind.to_string()),
         Inst::GetVregHalf { reg, hi } => ops.extend([format!("v{reg}"), if *hi { "1" } else { "0" }.into()]),
-        Inst::SetVregHalf { reg, hi, value } => ops.extend([
-            format!("v{reg}"),
-            if *hi { "1" } else { "0" }.into(),
-            name(*value),
-        ]),
+        Inst::SetVregHalf { reg, hi, value } => {
+            ops.extend([format!("v{reg}"), if *hi { "1" } else { "0" }.into(), name(*value)])
+        }
         Inst::GetCasOld { hi } => ops.push(if *hi { "1" } else { "0" }.into()),
         Inst::CallHelper { id, imm, arg0, arg1 } => {
             ops.extend([format!("{id}"), format!("{imm:#x}"), name(*arg0), name(*arg1)])
@@ -367,7 +365,12 @@ fn parse_inst(body: &str, values: &HashMap<&str, Value>, blocks: &HashMap<&str, 
         };
         Ok((ord, unpriv))
     };
-    if suffix.is_some() && !matches!(base, "load" | "store" | "store_excl" | "atomic_rmw" | "cmpxchg" | "cas_pair") {
+    if suffix.is_some()
+        && !matches!(
+            base,
+            "load" | "store" | "store_excl" | "atomic_rmw" | "cmpxchg" | "cas_pair"
+        )
+    {
         return Err(format!("unknown instruction `{mnemonic}`"));
     }
 

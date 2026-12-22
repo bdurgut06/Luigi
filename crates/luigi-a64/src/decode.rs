@@ -905,31 +905,41 @@ fn simd_three_same_exact(u: bool, q: bool, size: u32, opcode: u32) -> bool {
     let hs = size == 1 || size == 2;
     let fp_ok = !((size & 1) == 1 && !q);
     match (u, opcode) {
-        (false, 0b00000 | 0b00010 | 0b00100 | 0b01100 | 0b01101 | 0b01110 | 0b01111 | 0b10010 | 0b10011 | 0b10100 | 0b10101) => bhs,
-        (false, 0b00001 | 0b00101 | 0b00110 | 0b00111 | 0b01000 | 0b01001 | 0b01010 | 0b01011 | 0b10000 | 0b10001 | 0b10111) => bhs_or_qd,
+        (
+            false,
+            0b00000 | 0b00010 | 0b00100 | 0b01100 | 0b01101 | 0b01110 | 0b01111 | 0b10010 | 0b10011 | 0b10100 | 0b10101,
+        ) => bhs,
+        (
+            false,
+            0b00001 | 0b00101 | 0b00110 | 0b00111 | 0b01000 | 0b01001 | 0b01010 | 0b01011 | 0b10000 | 0b10001 | 0b10111,
+        ) => bhs_or_qd,
         (false, 0b00011) => true, // AND/BIC/ORR/ORN
         (false, 0b10110) => hs,   // SQDMULH
         // FP (U=0): bit 23 (size[1]) = op variant, bit 22 (size[0]) = sz (0=S, 1=D).
-        (false, 0b11000) => fp_ok, // FMAXNM / FMINNM
-        (false, 0b11001) => fp_ok, // FADD / FSUB
-        (false, 0b11010) => fp_ok, // FMLA / FMLS
+        (false, 0b11000) => fp_ok,                    // FMAXNM / FMINNM
+        (false, 0b11001) => fp_ok,                    // FADD / FSUB
+        (false, 0b11010) => fp_ok,                    // FMLA / FMLS
         (false, 0b11011) => fp_ok && (size & 2) == 0, // FMULX (wait: check below)
         (false, 0b11100) => fp_ok && (size & 2) == 0, // FCMEQ (sz_hi=0 only)
-        (false, 0b11101) => false, // unallocated (FRECPS/FRSQRTS is 11111, FMAX/FMIN is 11110)
-        (false, 0b11110) => fp_ok, // FRECPS / FRSQRTS
-        (false, 0b11111) => fp_ok, // FMAXP / FMINP? check!
-        (true, 0b00000 | 0b00010 | 0b00100 | 0b01100 | 0b01101 | 0b01110 | 0b01111 | 0b10010 | 0b10100 | 0b10101) => bhs,
-        (true, 0b00001 | 0b00101 | 0b00110 | 0b00111 | 0b01000 | 0b01001 | 0b01010 | 0b01011 | 0b10000 | 0b10001) => bhs_or_qd,
-        (true, 0b00011) => true, // EOR/BSL/BIT/BIF
-        (true, 0b10011) => size == 0, // PMUL
-        (true, 0b10110) => hs,   // SQRDMULH
-        (true, 0b11000) => fp_ok, // FMAXNMP / FMINNMP
-        (true, 0b11001) => false, // unallocated (FADDP is 11010 with size[1]=0)
-        (true, 0b11010) => fp_ok, // FADDP (size[1]=0) / FABD (size[1]=1)
+        (false, 0b11101) => false,                    // unallocated (FRECPS/FRSQRTS is 11111, FMAX/FMIN is 11110)
+        (false, 0b11110) => fp_ok,                    // FRECPS / FRSQRTS
+        (false, 0b11111) => fp_ok,                    // FMAXP / FMINP? check!
+        (true, 0b00000 | 0b00010 | 0b00100 | 0b01100 | 0b01101 | 0b01110 | 0b01111 | 0b10010 | 0b10100 | 0b10101) => {
+            bhs
+        }
+        (true, 0b00001 | 0b00101 | 0b00110 | 0b00111 | 0b01000 | 0b01001 | 0b01010 | 0b01011 | 0b10000 | 0b10001) => {
+            bhs_or_qd
+        }
+        (true, 0b00011) => true,                     // EOR/BSL/BIT/BIF
+        (true, 0b10011) => size == 0,                // PMUL
+        (true, 0b10110) => hs,                       // SQRDMULH
+        (true, 0b11000) => fp_ok,                    // FMAXNMP / FMINNMP
+        (true, 0b11001) => false,                    // unallocated (FADDP is 11010 with size[1]=0)
+        (true, 0b11010) => fp_ok,                    // FADDP (size[1]=0) / FABD (size[1]=1)
         (true, 0b11011) => fp_ok && (size & 2) == 0, // FMULX
-        (true, 0b11100) => fp_ok, // FCMGE / FCMGT
-        (true, 0b11101) => fp_ok, // FACGE / FACGT
-        (true, 0b11110) => fp_ok, // FMAXP / FMINP
+        (true, 0b11100) => fp_ok,                    // FCMGE / FCMGT
+        (true, 0b11101) => fp_ok,                    // FACGE / FACGT
+        (true, 0b11110) => fp_ok,                    // FMAXP / FMINP
         (true, 0b11111) => fp_ok && (size & 2) == 0, // FDIV
         _ => false,
     }
@@ -939,26 +949,26 @@ fn simd_three_diff_valid(u: bool, size: u32, opcode: u32) -> bool {
     let bhs = size < 3;
     let hs = size == 1 || size == 2;
     match (u, opcode) {
-        (false, 0b0000..=0b0011) => bhs,       // SADDL/SADDW/SSUBL/SSUBW
-        (false, 0b0100) => bhs,                // ADDHN
-        (false, 0b0101) => bhs,                // SABAL
-        (false, 0b0110) => bhs,                // SUBHN
-        (false, 0b0111) => bhs,                // SABDL
-        (false, 0b1000) => bhs,                // SMLAL
-        (false, 0b1001) => hs,                 // SQDMLAL
-        (false, 0b1010) => bhs,                // SMLSL
-        (false, 0b1011) => hs,                 // SQDMLSL
-        (false, 0b1100) => bhs,                // SMULL
-        (false, 0b1101) => hs,                 // SQDMULL
+        (false, 0b0000..=0b0011) => bhs,           // SADDL/SADDW/SSUBL/SSUBW
+        (false, 0b0100) => bhs,                    // ADDHN
+        (false, 0b0101) => bhs,                    // SABAL
+        (false, 0b0110) => bhs,                    // SUBHN
+        (false, 0b0111) => bhs,                    // SABDL
+        (false, 0b1000) => bhs,                    // SMLAL
+        (false, 0b1001) => hs,                     // SQDMLAL
+        (false, 0b1010) => bhs,                    // SMLSL
+        (false, 0b1011) => hs,                     // SQDMLSL
+        (false, 0b1100) => bhs,                    // SMULL
+        (false, 0b1101) => hs,                     // SQDMULL
         (false, 0b1110) => size == 0 || size == 3, // PMULL (8-bit or 64-bit)
-        (true, 0b0000..=0b0011) => bhs,        // UADDL/UADDW/USUBL/USUBW
-        (true, 0b0100) => bhs,                 // RADDHN
-        (true, 0b0101) => bhs,                 // UABAL
-        (true, 0b0110) => bhs,                 // RSUBHN
-        (true, 0b0111) => bhs,                 // UABDL
-        (true, 0b1000) => bhs,                 // UMLAL
-        (true, 0b1010) => bhs,                 // UMLSL
-        (true, 0b1100) => bhs,                 // UMULL
+        (true, 0b0000..=0b0011) => bhs,            // UADDL/UADDW/USUBL/USUBW
+        (true, 0b0100) => bhs,                     // RADDHN
+        (true, 0b0101) => bhs,                     // UABAL
+        (true, 0b0110) => bhs,                     // RSUBHN
+        (true, 0b0111) => bhs,                     // UABDL
+        (true, 0b1000) => bhs,                     // UMLAL
+        (true, 0b1010) => bhs,                     // UMLSL
+        (true, 0b1100) => bhs,                     // UMULL
         _ => false,
     }
 }
@@ -971,59 +981,59 @@ fn simd_two_reg_misc_valid(u: bool, q: bool, size: u32, opcode: u32) -> bool {
     let fp_small = fp_ok && (size & 2) == 0; // FP form with size[1] == 0
     let fp_or_size2 = fp_small || size == 2; // FCVTAS/FCVTAU or URECPE/URSQRTE
     match (u, opcode) {
-        (false, 0b00000) => bhs,                   // REV64
-        (false, 0b00001) => size == 0,             // REV16
-        (false, 0b00010) => bhs,                   // SADDLP
-        (false, 0b00011) => bhs_or_qd,             // SUQADD
-        (false, 0b00100) => size < 3,              // CLS
-        (false, 0b00101) => size == 0,             // CNT
-        (false, 0b00110) => bhs,                   // SADALP
-        (false, 0b00111) => bhs_or_qd,             // SQABS
-        (false, 0b01000) => bhs_or_qd,             // CMGT #0
-        (false, 0b01001) => bhs_or_qd,             // CMEQ #0
-        (false, 0b01010) => bhs_or_qd,             // CMLT #0
-        (false, 0b01011) => bhs_or_qd,             // ABS
-        (false, 0b01100) => fp_sized,              // FCMGT #0 (size[1]=1)
-        (false, 0b01101) => fp_sized,              // FCMEQ #0 (size[1]=1)
-        (false, 0b01110) => fp_sized,              // FCMLT #0 (size[1]=1)
-        (false, 0b01111) => fp_sized,              // FABS (size[1]=1)
-        (false, 0b10010) => bhs,                   // XTN
-        (false, 0b10100) => bhs,                   // SQXTN
-        (false, 0b10110) => size < 2,              // FCVTN / FCVTN2
-        (false, 0b10111) => size < 2,              // FCVTL / FCVTL2
-        (false, 0b11000) => fp_ok,                 // FRINTN / FRINTP
-        (false, 0b11001) => fp_ok,                 // FRINTM / FRINTZ
-        (false, 0b11010) => fp_ok,                 // FCVTNS/FCVTPS
-        (false, 0b11011) => fp_ok,                 // FCVTMS/FCVTZS
-        (false, 0b11100) => fp_or_size2,           // FCVTAS (size[1]=0) / URECPE (size[1]=1)
-        (false, 0b11101) => fp_ok,                 // SCVTF (size[1]=0) / FRECPE (size[1]=1)
-        (false, 0b11110) => false,                 // unallocated
-        (false, 0b11111) => false,                 // unallocated
-        (true, 0b00000) => size < 2,               // REV32 (B/H only)
-        (true, 0b00010) => bhs,                    // UADDLP
-        (true, 0b00011) => bhs_or_qd,              // USQADD
-        (true, 0b00100) => size < 3,               // CLZ
-        (true, 0b00101) => size <= 1,              // NOT (size=0) / RBIT (size=1)
-        (true, 0b00110) => bhs,                    // UADALP
-        (true, 0b00111) => bhs_or_qd,              // SQNEG
-        (true, 0b01000) => bhs_or_qd,              // CMGE #0
-        (true, 0b01001) => bhs_or_qd,              // CMLE #0
-        (true, 0b01011) => bhs_or_qd,              // NEG
-        (true, 0b01100) => fp_sized,               // FCMGE #0 (size[1]=1)
-        (true, 0b01101) => fp_sized,               // FCMLE #0 (size[1]=1)
-        (true, 0b01111) => fp_sized,               // FNEG (size[1]=1)
-        (true, 0b10010) => bhs,                    // SQXTUN
-        (true, 0b10011) => bhs,                    // SHLL
-        (true, 0b10100) => bhs,                    // UQXTN
-        (true, 0b10110) => size == 1,              // FCVTXN / FCVTXN2
-        (true, 0b11000) => fp_small,               // FRINTA
-        (true, 0b11001) => fp_ok,                  // FRINTX / FRINTI
-        (true, 0b11010) => fp_ok,                  // FCVTNU / FCVTPU
-        (true, 0b11011) => fp_ok,                  // FCVTMU / FCVTZU
-        (true, 0b11100) => fp_or_size2,            // FCVTAU (size[1]=0) / URSQRTE (size[1]=1)
-        (true, 0b11101) => fp_ok,                  // UCVTF (size[1]=0) / FRSQRTE (size[1]=1)
-        (true, 0b11110) => false,                  // unallocated
-        (true, 0b11111) => fp_sized,               // FSQRT (size[1]=1)
+        (false, 0b00000) => bhs,         // REV64
+        (false, 0b00001) => size == 0,   // REV16
+        (false, 0b00010) => bhs,         // SADDLP
+        (false, 0b00011) => bhs_or_qd,   // SUQADD
+        (false, 0b00100) => size < 3,    // CLS
+        (false, 0b00101) => size == 0,   // CNT
+        (false, 0b00110) => bhs,         // SADALP
+        (false, 0b00111) => bhs_or_qd,   // SQABS
+        (false, 0b01000) => bhs_or_qd,   // CMGT #0
+        (false, 0b01001) => bhs_or_qd,   // CMEQ #0
+        (false, 0b01010) => bhs_or_qd,   // CMLT #0
+        (false, 0b01011) => bhs_or_qd,   // ABS
+        (false, 0b01100) => fp_sized,    // FCMGT #0 (size[1]=1)
+        (false, 0b01101) => fp_sized,    // FCMEQ #0 (size[1]=1)
+        (false, 0b01110) => fp_sized,    // FCMLT #0 (size[1]=1)
+        (false, 0b01111) => fp_sized,    // FABS (size[1]=1)
+        (false, 0b10010) => bhs,         // XTN
+        (false, 0b10100) => bhs,         // SQXTN
+        (false, 0b10110) => size < 2,    // FCVTN / FCVTN2
+        (false, 0b10111) => size < 2,    // FCVTL / FCVTL2
+        (false, 0b11000) => fp_ok,       // FRINTN / FRINTP
+        (false, 0b11001) => fp_ok,       // FRINTM / FRINTZ
+        (false, 0b11010) => fp_ok,       // FCVTNS/FCVTPS
+        (false, 0b11011) => fp_ok,       // FCVTMS/FCVTZS
+        (false, 0b11100) => fp_or_size2, // FCVTAS (size[1]=0) / URECPE (size[1]=1)
+        (false, 0b11101) => fp_ok,       // SCVTF (size[1]=0) / FRECPE (size[1]=1)
+        (false, 0b11110) => false,       // unallocated
+        (false, 0b11111) => false,       // unallocated
+        (true, 0b00000) => size < 2,     // REV32 (B/H only)
+        (true, 0b00010) => bhs,          // UADDLP
+        (true, 0b00011) => bhs_or_qd,    // USQADD
+        (true, 0b00100) => size < 3,     // CLZ
+        (true, 0b00101) => size <= 1,    // NOT (size=0) / RBIT (size=1)
+        (true, 0b00110) => bhs,          // UADALP
+        (true, 0b00111) => bhs_or_qd,    // SQNEG
+        (true, 0b01000) => bhs_or_qd,    // CMGE #0
+        (true, 0b01001) => bhs_or_qd,    // CMLE #0
+        (true, 0b01011) => bhs_or_qd,    // NEG
+        (true, 0b01100) => fp_sized,     // FCMGE #0 (size[1]=1)
+        (true, 0b01101) => fp_sized,     // FCMLE #0 (size[1]=1)
+        (true, 0b01111) => fp_sized,     // FNEG (size[1]=1)
+        (true, 0b10010) => bhs,          // SQXTUN
+        (true, 0b10011) => bhs,          // SHLL
+        (true, 0b10100) => bhs,          // UQXTN
+        (true, 0b10110) => size == 1,    // FCVTXN / FCVTXN2
+        (true, 0b11000) => fp_small,     // FRINTA
+        (true, 0b11001) => fp_ok,        // FRINTX / FRINTI
+        (true, 0b11010) => fp_ok,        // FCVTNU / FCVTPU
+        (true, 0b11011) => fp_ok,        // FCVTMU / FCVTZU
+        (true, 0b11100) => fp_or_size2,  // FCVTAU (size[1]=0) / URSQRTE (size[1]=1)
+        (true, 0b11101) => fp_ok,        // UCVTF (size[1]=0) / FRSQRTE (size[1]=1)
+        (true, 0b11110) => false,        // unallocated
+        (true, 0b11111) => fp_sized,     // FSQRT (size[1]=1)
         _ => false,
     }
 }
@@ -1042,14 +1052,14 @@ fn simd_indexed_valid(u: bool, q: bool, size: u32, opcode: u32, l: bool) -> bool
     let hs = size == 1 || size == 2;
     let fp_ok = (size == 2) || (size == 3 && q && !l);
     match (u, opcode) {
-        (true, 0b0000 | 0b0100) => hs,             // MLA/MLS
-        (false, 0b1000) => hs,                     // MUL
-        (false, 0b0010 | 0b0110 | 0b1010) => hs,   // SMLAL/SMLSL/SMULL
-        (false, 0b0011 | 0b0111 | 0b1011) => hs,   // SQDMLAL/SQDMLSL/SQDMULL
-        (false, 0b1100 | 0b1101) => hs,            // SQDMULH/SQRDMULH
+        (true, 0b0000 | 0b0100) => hs,              // MLA/MLS
+        (false, 0b1000) => hs,                      // MUL
+        (false, 0b0010 | 0b0110 | 0b1010) => hs,    // SMLAL/SMLSL/SMULL
+        (false, 0b0011 | 0b0111 | 0b1011) => hs,    // SQDMLAL/SQDMLSL/SQDMULL
+        (false, 0b1100 | 0b1101) => hs,             // SQDMULH/SQRDMULH
         (false, 0b0001 | 0b0101 | 0b1001) => fp_ok, // FMLA/FMLS/FMUL
-        (true, 0b0010 | 0b0110 | 0b1010) => hs,    // UMLAL/UMLSL/UMULL
-        (true, 0b1001) => fp_ok,                   // FMULX
+        (true, 0b0010 | 0b0110 | 0b1010) => hs,     // UMLAL/UMLSL/UMULL
+        (true, 0b1001) => fp_ok,                    // FMULX
         _ => false,
     }
 }
@@ -1061,13 +1071,13 @@ fn simd_shift_imm_valid(u: bool, q: bool, immh: u32, opcode: u32) -> bool {
     let narrow_ok = immh < 8;
     match (u, opcode) {
         (false, 0b00000 | 0b00010 | 0b00100 | 0b00110 | 0b01010 | 0b01110) => true, // SSHR..SQSHL
-        (false, 0b10000 | 0b10001 | 0b10010 | 0b10011) => narrow_ok, // SHRN/RSHRN/SQSHRN/SQRSHRN
-        (false, 0b10100) => narrow_ok,             // SSHLL
-        (false, 0b11100 | 0b11111) => immh >= 4,   // SCVTF / FCVTZS
+        (false, 0b10000 | 0b10001 | 0b10010 | 0b10011) => narrow_ok,                // SHRN/RSHRN/SQSHRN/SQRSHRN
+        (false, 0b10100) => narrow_ok,                                              // SSHLL
+        (false, 0b11100 | 0b11111) => immh >= 4,                                    // SCVTF / FCVTZS
         (true, 0b00000 | 0b00010 | 0b00100 | 0b00110 | 0b01000 | 0b01010 | 0b01100 | 0b01110) => true, // USHR..UQSHL
-        (true, 0b10000 | 0b10001 | 0b10010 | 0b10011) => narrow_ok, // SQSHRUN/SQRSHRUN/UQSHRN/UQRSHRN
-        (true, 0b10100) => narrow_ok,              // USHLL
-        (true, 0b11100 | 0b11111) => immh >= 4,    // UCVTF / FCVTZU
+        (true, 0b10000 | 0b10001 | 0b10010 | 0b10011) => narrow_ok,                 // SQSHRUN/SQRSHRUN/UQSHRN/UQRSHRN
+        (true, 0b10100) => narrow_ok,                                               // USHLL
+        (true, 0b11100 | 0b11111) => immh >= 4,                                     // UCVTF / FCVTZU
         _ => false,
     }
 }
@@ -1075,10 +1085,10 @@ fn simd_shift_imm_valid(u: bool, q: bool, immh: u32, opcode: u32) -> bool {
 fn simd_mod_imm_valid(q: bool, op: bool, cmode: u32) -> bool {
     match (op, cmode) {
         (false, _) => true,
-        (true, 0b0000..=0b1011) => true,  // MVNI/BIC
-        (true, 0b1100 | 0b1101) => true,  // MVNI MSL #8/#16
-        (true, 0b1110) => true,           // MOVI 64-bit
-        (true, 0b1111) => q,              // FMOV 64-bit (Q=1 only)
+        (true, 0b0000..=0b1011) => true, // MVNI/BIC
+        (true, 0b1100 | 0b1101) => true, // MVNI MSL #8/#16
+        (true, 0b1110) => true,          // MOVI 64-bit
+        (true, 0b1111) => q,             // FMOV 64-bit (Q=1 only)
         _ => false,
     }
 }
@@ -1091,9 +1101,9 @@ fn simd_copy_valid(q: bool, op: bool, imm5: u32, imm4: u32) -> bool {
         return q; // INS (element)
     }
     match imm4 {
-        0b0000 => true,          // DUP (element)
+        0b0000 => true,                             // DUP (element)
         0b0001 => (imm5.trailing_zeros() < 3) || q, // DUP (general): D requires Q=1
-        0b0011 => q,             // INS (general)
+        0b0011 => q,                                // INS (general)
         0b0101 => {
             // SMOV: B/H -> W or X, S -> X only
             let tz = imm5.trailing_zeros();
@@ -1164,9 +1174,9 @@ fn decode_simd_scalar(insn: u32) -> Insn {
         if b21 && bits(insn, 20, 17) == 0b1000 && bits(insn, 11, 10) == 0b10 {
             let opc = bits(insn, 16, 12);
             let ok = match (u, opc) {
-                (false, 0b11011) => size == 3,                     // ADDP
-                (true, 0b01100 | 0b01111) => true,                 // FMAXNMP/FMINNMP/FMAXP/FMINP
-                (true, 0b01101) => (size & 2) == 0,                // FADDP
+                (false, 0b11011) => size == 3,      // ADDP
+                (true, 0b01100 | 0b01111) => true,  // FMAXNMP/FMINNMP/FMAXP/FMINP
+                (true, 0b01101) => (size & 2) == 0, // FADDP
                 _ => false,
             };
             if ok {
@@ -1183,14 +1193,14 @@ fn decode_simd_scalar(insn: u32) -> Insn {
                 (false, 0b00011 | 0b00111 | 0b11010 | 0b11011 | 0b11101) => true,
                 (false, 0b01000 | 0b01001 | 0b01010 | 0b01011) => size == 3, // CMGT/CMEQ/CMLT #0, ABS (D)
                 (false, 0b01100 | 0b01101 | 0b01110 | 0b11111) => size >= 2, // FCMGT/EQ/LT #0, FRECPX
-                (false, 0b10100) => size < 3, // SQXTN
-                (false, 0b11100) => size < 2, // FCVTAS
+                (false, 0b10100) => size < 3,                                // SQXTN
+                (false, 0b11100) => size < 2,                                // FCVTAS
                 (true, 0b00011 | 0b00111 | 0b11010 | 0b11011 | 0b11101) => true,
                 (true, 0b01000 | 0b01001 | 0b01011) => size == 3, // CMGE/CMLE #0, NEG (D)
                 (true, 0b01100 | 0b01101) => size >= 2,           // FCMGE/FCMLE #0
-                (true, 0b10010 | 0b10100) => size < 3, // SQXTUN / UQXTN
-                (true, 0b10110) => size == 1,          // FCVTXN (Sd, Dn)
-                (true, 0b11100) => size < 2,           // FCVTAU
+                (true, 0b10010 | 0b10100) => size < 3,            // SQXTUN / UQXTN
+                (true, 0b10110) => size == 1,                     // FCVTXN (Sd, Dn)
+                (true, 0b11100) => size < 2,                      // FCVTAU
                 _ => false,
             };
             if !ok {
@@ -1219,14 +1229,14 @@ fn decode_simd_scalar(insn: u32) -> Insn {
                 (false, 0b00001 | 0b00101 | 0b00110 | 0b00111 | 0b01000..=0b01011 | 0b10000 | 0b10001) => {
                     size == 3 || matches!(opc, 0b00001 | 0b00101 | 0b01001 | 0b01011)
                 }
-                (false, 0b10110) => size == 1 || size == 2, // SQDMULH
+                (false, 0b10110) => size == 1 || size == 2,    // SQDMULH
                 (false, 0b11011 | 0b11100) => (size & 2) == 0, // FMULX / FCMEQ
-                (false, 0b11111) => true, // FRECPS / FRSQRTS
+                (false, 0b11111) => true,                      // FRECPS / FRSQRTS
                 (true, 0b00001 | 0b00101 | 0b01001 | 0b01011) => true,
                 (true, 0b00110 | 0b00111 | 0b01000 | 0b01010 | 0b10000 | 0b10001) => size == 3,
                 (true, 0b10110) => size == 1 || size == 2, // SQRDMULH
-                (true, 0b11010) => (size & 2) != 0, // FABD (size[1]=1)
-                (true, 0b11100 | 0b11101) => true,  // FCMGE/FCMGT/FACGE/FACGT
+                (true, 0b11010) => (size & 2) != 0,        // FABD (size[1]=1)
+                (true, 0b11100 | 0b11101) => true,         // FCMGE/FCMGT/FACGE/FACGT
                 _ => false,
             };
             if !ok {
