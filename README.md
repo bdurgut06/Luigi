@@ -19,7 +19,8 @@ virt-manager ──► libvirt ──► qemu-system-aarch64 -M virt -accel luig
                            (QEMU, unchanged)    (Luigi: arm64 → x86-64 JIT inside KVM)
 ```
 
-> **Status:** design phase. Nothing is implemented yet. See the [roadmap](docs/roadmap.md).
+> **Status:** M1–M6 code exists. Unmodified arm64 Linux boots to a shell under `-accel luigi` with one vCPU; SMP
+> and performance work are still open. See the [roadmap](docs/roadmap.md).
 
 ## Goals
 
@@ -49,7 +50,7 @@ virt-manager ──► libvirt ──► qemu-system-aarch64 -M virt -accel luig
 | [Roadmap](docs/roadmap.md) | Milestones and performance targets |
 | [Decisions & open questions](docs/decisions.md) | Design decisions with their reasons, and what is still undecided |
 
-## Requirements (planned)
+## Requirements
 
 - Linux x86-64 host with KVM (`/dev/kvm`, Intel VT-x or AMD-V)
 - CPU at x86-64-v3 or higher (Intel Haswell / AMD Zen 1 or newer); 4-level paging is enough (no LA57 needed)

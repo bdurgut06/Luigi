@@ -160,8 +160,9 @@ before a possibly faulting access, so guest state stays precise at faults.
   | Strict mode (optional) | EL1 accesses also check bits 63:48 |
 
 - **Fault metadata:** for every guest memory access the JIT records (host RIP → guest PC, access size,
-  signedness, address registers, destination, ordering) in a table shared with the stub. A `#PF`/`#GP` inside
-  translated code can then be completed by the slow path or turned into a precise arm64 Data Abort.
+  signedness, address registers, destination, ordering) in a table shared with the stub; the table is append-only
+  per EL, sorted by host RIP. A `#PF`/`#GP` inside translated code can then be completed by the slow path or
+  turned into a precise arm64 Data Abort.
 
 ## 7. Memory ordering and atomics
 
@@ -210,12 +211,11 @@ in correct arm64 code (arm64 requires alignment for exclusives) and go to a help
 
 ## 9. Code invalidation (self-modifying code)
 
-- Pages holding translated code are **write-protected in every shadow view** in which they are mapped. A write
-  faults, the stub sends an `INVALIDATE` exit, the host JIT drops the affected translations, and the page is
-  unprotected and the store retried. Details, guest JITs and DMA are covered in [memory §8](memory-and-mmu.md#8-self-modifying-code-and-dma).
-- arm64 requires `IC IVAU` / `IC IALLU` + `ISB` for code changes, and Luigi advertises `CTR_EL0.DIC = 0` so guests
-  issue them. Luigi uses them for eager invalidation, with write protection as the safety net.
-- **Translations** are keyed by **(guest physical address, EL, relevant PSTATE/SCTLR/TCR bits)**, so they can be
-  shared across processes that map the same code. **Lookup entries** map `(view, ASID, EL, guest VA)` to a
-  translation and are dropped by `TLBI` (execute permissions are re-checked on the next miss, see
-  [memory §4.5](memory-and-mmu.md#45-execute-permissions-checked-by-the-host-jit)).
+- Guest code changes are invalidated through `IC IVAU` / `IC IALLU` (the stub sends an `INVALIDATE` exit), and
+  Luigi advertises `CTR_EL0.DIC = 0` so guests issue them. Code pages are not write-protected yet; write
+  protection, guest-JIT content hashes and DMA handling in [memory §8](memory-and-mmu.md#8-self-modifying-code-and-dma)
+  are planned.
+- **Translations** are keyed by **(guest PC, guest physical address, EL, MMU enabled, TBI0, FPEN)**, so they can
+  be shared across processes that map the same code at the same address. **Lookup entries** map
+  `(view, ASID, EL, guest VA)` to a translation and are dropped by `TLBI` (execute permissions are re-checked on
+  the next miss, see [memory §4.5](memory-and-mmu.md#45-execute-permissions-checked-by-the-host-jit)).
