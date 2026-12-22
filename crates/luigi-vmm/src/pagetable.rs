@@ -20,6 +20,7 @@ const PTE_P: u64 = 1 << 0;
 const PTE_RW: u64 = 1 << 1;
 const PTE_US: u64 = 1 << 2;
 const PTE_PS: u64 = 1 << 7;
+const PTE_G: u64 = 1 << 8;
 const PTE_NX: u64 = 1 << 63;
 const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -70,7 +71,8 @@ impl Pool<'_> {
         child
     }
 
-    fn map_4k(&mut self, pml4: u64, va: u64, gpa: u64, writable: bool, user: bool, exec: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn map_4k(&mut self, pml4: u64, va: u64, gpa: u64, writable: bool, user: bool, exec: bool, global: bool) {
         let i4 = ((va >> 39) & 0x1FF) as usize;
         let i3 = ((va >> 30) & 0x1FF) as usize;
         let i2 = ((va >> 21) & 0x1FF) as usize;
@@ -78,12 +80,16 @@ impl Pool<'_> {
         let pdpt = self.ensure_table(pml4, i4, user);
         let pd = self.ensure_table(pdpt, i3, user);
         let pt = self.ensure_table(pd, i2, user);
-        let flags =
-            PTE_P | if writable { PTE_RW } else { 0 } | if user { PTE_US } else { 0 } | if exec { 0 } else { PTE_NX };
+        let flags = PTE_P
+            | if writable { PTE_RW } else { 0 }
+            | if user { PTE_US } else { 0 }
+            | if global { PTE_G } else { 0 }
+            | if exec { 0 } else { PTE_NX };
         self.write_entry(pt, i1, (gpa & !0xFFF) | flags);
     }
 
-    fn map_2m(&mut self, pml4: u64, va: u64, gpa: u64, writable: bool, user: bool, exec: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn map_2m(&mut self, pml4: u64, va: u64, gpa: u64, writable: bool, user: bool, exec: bool, global: bool) {
         let i4 = ((va >> 39) & 0x1FF) as usize;
         let i3 = ((va >> 30) & 0x1FF) as usize;
         let i2 = ((va >> 21) & 0x1FF) as usize;
@@ -93,6 +99,7 @@ impl Pool<'_> {
             | PTE_PS
             | if writable { PTE_RW } else { 0 }
             | if user { PTE_US } else { 0 }
+            | if global { PTE_G } else { 0 }
             | if exec { 0 } else { PTE_NX };
         self.write_entry(pd, i2, (gpa & !0x1F_FFFF) | flags);
     }
@@ -340,7 +347,7 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
         if (f & 0x8000_0000) != 0 {
             let w = (f & PF_W) != 0;
             let x = (f & PF_X) != 0;
-            pool.map_4k(flat_pml4_pa, STUB_VA_BASE + off, STUB_GPA_BASE + off, w, false, x);
+            pool.map_4k(flat_pml4_pa, STUB_VA_BASE + off, STUB_GPA_BASE + off, w, false, x, true);
         }
     }
 
@@ -359,7 +366,7 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
         } else {
             (true, false)
         };
-        pool.map_4k(flat_pml4_pa, va, gpa, writable, user, false);
+        pool.map_4k(flat_pml4_pa, va, gpa, writable, user, false, true);
     }
 
     // Code cache:
@@ -374,6 +381,7 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
             false,
             false,
             true,
+            true,
         );
     }
     for off in (0..CODE_EL0_SIZE).step_by(2 << 20) {
@@ -382,6 +390,7 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
             CODE_EL0_VA_BASE + off as u64,
             CODE_GPA_BASE + CODE_EL1_SIZE as u64 + off as u64,
             false,
+            true,
             true,
             true,
         );
@@ -394,6 +403,7 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
             true,
             false,
             false,
+            true,
         );
     }
 
@@ -406,19 +416,22 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
             true,
             false,
             false,
+            true,
         );
     }
 
     // Physmap of guest physical RAM: U=0, RW, NX (linearly mapped at PHYSMAP_VA_BASE + arm_pa).
+    // Kept non-global (`G=0`) so `unmap_physmap_region` + `sync_window_pdpt` flushes stale entries via
+    // `invpcid(type=2)` / CR3 reload without touching CR4.
     let mut off = 0u64;
     while off < ram_size {
         let pa = ram_base + off;
         let gpa = RAM_GPA_BASE + off;
         if (pa & 0x1F_FFFF) == 0 && (gpa & 0x1F_FFFF) == 0 && (ram_size - off) >= (2 << 20) {
-            pool.map_2m(flat_pml4_pa, PHYSMAP_VA_BASE + pa, gpa, true, false, false);
+            pool.map_2m(flat_pml4_pa, PHYSMAP_VA_BASE + pa, gpa, true, false, false, false);
             off += 2 << 20;
         } else {
-            pool.map_4k(flat_pml4_pa, PHYSMAP_VA_BASE + pa, gpa, true, false, false);
+            pool.map_4k(flat_pml4_pa, PHYSMAP_VA_BASE + pa, gpa, true, false, false, false);
             off += 4096;
         }
     }

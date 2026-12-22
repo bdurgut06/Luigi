@@ -55,6 +55,8 @@ pub struct MachineConfig {
     pub trap_hvc_to_host: bool,
     /// Initial `CNTFRQ_EL0` value.
     pub cntfrq_hz: u64,
+    /// Disable `CR4.PCIDE` even when supported (for A/B benchmarking; also honored via `LUIGI_NO_PCID=1`).
+    pub disable_pcid: bool,
 }
 
 impl Default for MachineConfig {
@@ -68,6 +70,7 @@ impl Default for MachineConfig {
             trap_brk_to_host: false,
             trap_hvc_to_host: true,
             cntfrq_hz: DEFAULT_CNTFRQ_HZ,
+            disable_pcid: false,
         }
     }
 }
@@ -291,9 +294,9 @@ pub(crate) fn data_seg(selector: u16) -> KvmSegment {
 impl Machine {
     pub fn new(config: MachineConfig) -> Result<Machine, VmmError> {
         let kvm = Kvm::open()?;
-        let mut cpuid = kvm.get_supported_cpuid()?;
+        let cpuid = kvm.get_supported_cpuid()?;
 
-        // Inspect host CPUID capabilities. PCID follows `hostcpu::pcid_supported` (assumed on x86-64-v4 hosts).
+        // Inspect host CPUID capabilities. PCID follows `hostcpu::pcid_supported`.
         let mut features = 0u64;
         let mut has_xsave = false;
         let mut xcr0_mask = 0u64;
@@ -318,9 +321,8 @@ impl Machine {
                 xcr0_mask = entry.eax as u64 | ((entry.edx as u64) << 32);
             }
         }
-        if crate::hostcpu::pcid_supported(cpuid_pcid) {
+        if !config.disable_pcid && crate::hostcpu::pcid_supported(cpuid_pcid) {
             features |= FEAT_PCID;
-            crate::hostcpu::advertise_pcid(&mut cpuid);
         }
 
         let vm = kvm.create_vm()?;
@@ -420,8 +422,8 @@ impl Machine {
         // CR0: PE | MP | ET | NE | WP | PG (WP enforces RO even in ring 0).
         sregs.cr0 = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 16) | (1 << 31);
         sregs.cr3 = init_pt.flat_pml4_pa;
-        // CR4: PAE | OSFXSR | OSXMMEXCPT (+ FSGSBASE, SMEP, OSXSAVE, PCIDE only when supported).
-        let mut cr4 = (1 << 5) | (1 << 9) | (1 << 10);
+        // CR4: PAE | PGE | OSFXSR | OSXMMEXCPT (+ FSGSBASE, SMEP, OSXSAVE, PCIDE only when supported).
+        let mut cr4 = (1 << 5) | (1 << 7) | (1 << 9) | (1 << 10);
         if (features & FEAT_FSGSBASE) != 0 {
             cr4 |= 1 << 16;
         }
@@ -523,6 +525,11 @@ impl Machine {
 
     pub fn config(&self) -> &MachineConfig {
         &self.config
+    }
+
+    /// Returns `true` if the vCPU is running with `CR4.PCIDE` enabled.
+    pub fn has_pcid(&self) -> bool {
+        (self.priv_state().features & FEAT_PCID) != 0
     }
 
     pub fn jit_stats(&self) -> JitStats {

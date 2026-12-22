@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use luigi_mmu::proto::{FEAT_PCID, VcpuPrivState};
 use luigi_mmu::views::{code_exec_to_rw, pa_to_physmap};
 
-use crate::arch::{invpcid, write_cr3};
+use crate::arch::{invpcid, read_cr3, write_cr3};
 
 const PTE_P: u64 = 1 << 0;
 const PTE_RW: u64 = 1 << 1;
@@ -69,6 +69,7 @@ pub struct ShadowState {
     user_roots: [UserRoot; USER_ROOT_SLOTS],
     lru_clock: u64,
     features: u64,
+    loaded_cr3: u64,
     /// Recorded direct chain patches so `TLBI`/`IC`/`SCTLR.M` can unlink them atomically.
     chains: [ChainRecord; MAX_CHAINS],
     chain_count: usize,
@@ -89,6 +90,7 @@ static mut SHADOW: ShadowState = ShadowState {
     user_roots: [UserRoot::empty(); USER_ROOT_SLOTS],
     lru_clock: 0,
     features: 0,
+    loaded_cr3: 0,
     chains: [ChainRecord {
         site_va: 0,
         orig_rel32: 0,
@@ -115,6 +117,7 @@ impl ShadowState {
         self.flat_pml4_pa = priv_state.flat_pml4_pa;
         self.flat_pdpt256_pa = priv_state.window_pdpt_pa;
         self.features = priv_state.features;
+        self.loaded_cr3 = read_cr3() & (PTE_ADDR_MASK | 0xFFF);
 
         let pml4_256_flags = PTE_P | PTE_RW | PTE_US;
         let (k_pml4, k_pdpt) = self.new_root_with_window(pml4_256_flags);
@@ -250,12 +253,21 @@ impl ShadowState {
         (pml4_pa, pcid)
     }
 
-    /// Loads CR3 for `(pml4_pa, pcid)`. Uses bit 63 (no-flush) when PCID is supported.
-    pub fn load_cr3(&self, pml4_pa: u64, pcid: u16) {
-        if (self.features & FEAT_PCID) != 0 {
-            write_cr3((pml4_pa & PTE_ADDR_MASK) | (pcid as u64) | (1u64 << 63));
+    /// Loads CR3 for `(pml4_pa, pcid)`. Uses bit 63 (no-flush) when PCID is supported and skips redundant writes.
+    pub fn load_cr3(&mut self, pml4_pa: u64, pcid: u16) {
+        let target = if (self.features & FEAT_PCID) != 0 {
+            (pml4_pa & PTE_ADDR_MASK) | (pcid as u64)
         } else {
-            write_cr3(pml4_pa & PTE_ADDR_MASK);
+            pml4_pa & PTE_ADDR_MASK
+        };
+        if target == self.loaded_cr3 {
+            return;
+        }
+        self.loaded_cr3 = target;
+        if (self.features & FEAT_PCID) != 0 {
+            write_cr3(target | (1u64 << 63));
+        } else {
+            write_cr3(target);
         }
     }
 

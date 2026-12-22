@@ -214,7 +214,7 @@ impl ExternalMachine {
         ensure_sigusr1_handler();
 
         let kvm = Kvm::open()?;
-        let mut cpuid = kvm.get_supported_cpuid()?;
+        let cpuid = kvm.get_supported_cpuid()?;
 
         let mut features = 0u64;
         let mut has_xsave = false;
@@ -242,7 +242,6 @@ impl ExternalMachine {
         }
         if crate::hostcpu::pcid_supported(cpuid_pcid) {
             features |= FEAT_PCID;
-            crate::hostcpu::advertise_pcid(&mut cpuid);
         }
 
         let vm = kvm.create_vm()?;
@@ -420,7 +419,7 @@ impl ExternalMachine {
         };
         sregs.cr0 = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 16) | (1 << 31);
         sregs.cr3 = flat_pml4_pa;
-        let mut cr4 = (1 << 5) | (1 << 9) | (1 << 10);
+        let mut cr4 = (1 << 5) | (1 << 7) | (1 << 9) | (1 << 10);
         if (*features & FEAT_FSGSBASE) != 0 {
             cr4 |= 1 << 16;
         }
@@ -458,6 +457,11 @@ impl ExternalMachine {
         };
         vcpu.set_regs(&regs)?;
         Ok(())
+    }
+
+    /// Returns `true` if the vCPU is running with `CR4.PCIDE` enabled.
+    pub fn has_pcid(&self) -> bool {
+        (self.features & FEAT_PCID) != 0
     }
 
     pub fn kick_handle(&self) -> KickHandle {
@@ -802,7 +806,7 @@ impl ExternalMachine {
 
         let mut sregs = self.vcpu.get_sregs()?;
         sregs.cr3 = self.flat_pml4_pa;
-        let mut cr4 = (1 << 5) | (1 << 9) | (1 << 10);
+        let mut cr4 = (1 << 5) | (1 << 7) | (1 << 9) | (1 << 10);
         if (self.features & FEAT_FSGSBASE) != 0 {
             cr4 |= 1 << 16;
         }
