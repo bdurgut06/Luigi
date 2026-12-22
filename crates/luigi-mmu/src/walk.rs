@@ -28,6 +28,8 @@ pub const SCTLR_SPAN: u64 = 1 << 23;
 
 // `TCR_EL1` fields.
 pub const TCR_EPD0: u64 = 1 << 7;
+/// ASID is taken from `TTBR1_EL1` instead of `TTBR0_EL1`.
+pub const TCR_A1: u64 = 1 << 22;
 pub const TCR_EPD1: u64 = 1 << 23;
 pub const TCR_TBI0: u64 = 1 << 37;
 pub const TCR_TBI1: u64 = 1 << 38;

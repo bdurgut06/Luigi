@@ -251,7 +251,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         // Switch CR3 and GS.base for the active address-space view.
         // SAFETY: single-vCPU stub with IF=0.
         let shadow = unsafe { shadow::get() };
-        let (root_pa, pcid) = shadow.active_root(mmu_on, el, ps.ttbr0_el1, ps.ttbr1_el1);
+        let (root_pa, pcid) = shadow.active_root(mmu_on, el, ps.tcr_el1, ps.ttbr0_el1, ps.ttbr1_el1);
         shadow.load_cr3(root_pa, pcid);
 
         if mmu_on && el == 0 {

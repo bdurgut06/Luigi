@@ -340,7 +340,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
             };
             // SAFETY: single-vCPU stub with IF=0.
             let shadow = unsafe { shadow::get() };
-            let (root, pcid) = shadow.active_root(false, 1, 0, 0);
+            let (root, pcid) = shadow.active_root(false, 1, 0, 0, 0);
             shadow.map_leaf(root, va, gpa, !ro, false, false, false);
             shadow.load_cr3(root, pcid);
             return; // Retry the faulting instruction natively!
@@ -409,7 +409,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
 
     // SAFETY: single-vCPU stub with IF=0.
     let shadow = unsafe { shadow::get() };
-    let (root, pcid) = shadow.active_root(true, el, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
+    let (root, pcid) = shadow.active_root(true, el, priv_state.tcr_el1, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
     shadow.map_leaf(root, x86_va, gpa, writable, el == 0, use_2m, el0_acc_in_kernel);
     // A flush earlier in this block invalidates user root slots, so `active_root` may pick a different slot than the
     // one that is loaded. Load it, or the retried access would keep faulting on the old root.

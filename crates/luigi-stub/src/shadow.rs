@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use luigi_mmu::proto::{FEAT_PCID, PHYSMAP_FLUSH, VcpuPrivState};
 use luigi_mmu::views::{PRIV_VA, code_exec_to_rw, pa_to_physmap};
+use luigi_mmu::walk::TCR_A1;
 
 use crate::arch::{invpcid, read_cr3, write_cr3};
 
@@ -212,7 +213,7 @@ impl ShadowState {
     }
 
     /// Returns `(root_pml4_pa, pcid)` for the given `(mmu_on, el, ttbr0, ttbr1)`.
-    pub fn active_root(&mut self, mmu_on: bool, el: u8, ttbr0: u64, ttbr1: u64) -> (u64, u16) {
+    pub fn active_root(&mut self, mmu_on: bool, el: u8, tcr: u64, ttbr0: u64, ttbr1: u64) -> (u64, u16) {
         if !mmu_on {
             let pcid = if (self.features & FEAT_PCID) != 0 { 1 } else { 0 };
             return (self.flat_pml4_pa, pcid);
@@ -227,7 +228,7 @@ impl ShadowState {
             return (self.kernel_pml4_pa, pcid);
         }
         // EL0: look up or allocate an ASID-tagged user root.
-        let asid = ((ttbr0 >> 48) & 0xFF) as u8;
+        let asid = current_asid(tcr, ttbr0, ttbr1);
         let base = ttbr0 & 0x0000_FFFF_FFFF_F000;
         self.lru_clock = self.lru_clock.wrapping_add(1);
         let clock = self.lru_clock;
@@ -473,6 +474,12 @@ impl ShadowState {
             self.chain_count = 0;
         }
     }
+}
+
+/// The current ASID. `TCR_EL1.A1` selects which `TTBRx_EL1` holds it (Linux uses `TTBR1_EL1`).
+fn current_asid(tcr: u64, ttbr0: u64, ttbr1: u64) -> u8 {
+    let ttbr = if (tcr & TCR_A1) != 0 { ttbr1 } else { ttbr0 };
+    (ttbr >> 48) as u8
 }
 
 /// Current code-cache generation, bumped by the host on every reset of the cache.
