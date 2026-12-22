@@ -8,8 +8,8 @@ use luigi_mmu::proto::{
     MAX_FAULT_ENTRIES, TRANSLATE_ERROR, TRANSLATE_INSN_ABORT, TRANSLATE_OK, VcpuPrivState,
 };
 use luigi_mmu::views::{
-    CODE_EL0_ALLOC_START, CODE_EL0_SIZE, CODE_EL0_VA_BASE, CODE_EL1_SIZE, CODE_EL1_VA_BASE, CTRL_OFF_EL0_LOOKUP,
-    CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE,
+    CODE_EL0_ALLOC_START, CODE_EL0_SIZE, CODE_EL0_VA_BASE, CODE_EL1_SIZE, CODE_EL1_VA_BASE, CTRL_FAULT_HALF_SIZE,
+    CTRL_OFF_EL0_LOOKUP, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE,
 };
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, PhysReader, walk};
 use luigi_x86::{Config, MemMode};
@@ -38,7 +38,8 @@ pub struct JitService {
     el1_used: usize,
     el0_used: usize,
     cache: HashMap<CacheKey, CachedBlock>,
-    fault_entries: Vec<FaultEntry>,
+    /// Reverse index from a guest page to the cache keys of blocks in it, for cheap page invalidation.
+    page_index: HashMap<u64, Vec<CacheKey>>,
     flush_requested: bool,
     pub translations: u64,
     pub host_bytes: u64,
@@ -80,7 +81,7 @@ impl JitService {
             el1_used: 0,
             el0_used: CODE_EL0_ALLOC_START,
             cache: HashMap::new(),
-            fault_entries: Vec::new(),
+            page_index: HashMap::new(),
             flush_requested: false,
             translations: 0,
             host_bytes: 0,
@@ -94,8 +95,9 @@ impl JitService {
         self.el1_used = 0;
         self.el0_used = CODE_EL0_ALLOC_START;
         self.cache.clear();
-        self.fault_entries.clear();
-        priv_state.fault_count.store(0, Ordering::Release);
+        self.page_index.clear();
+        priv_state.fault_count[0].store(0, Ordering::Release);
+        priv_state.fault_count[1].store(0, Ordering::Release);
         clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL1_LOOKUP);
         clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL0_LOOKUP);
     }
@@ -118,9 +120,16 @@ impl JitService {
             return;
         }
         let target_page = va_or_pa & !0xFFF;
-        let before = self.cache.len();
-        self.cache.retain(|_, b| b.pa_page != target_page);
-        if self.cache.len() != before {
+        let Some(keys) = self.page_index.remove(&target_page) else {
+            return;
+        };
+        let mut removed = false;
+        for key in keys {
+            if self.cache.remove(&key).is_some() {
+                removed = true;
+            }
+        }
+        if removed {
             // Clear lookup tables so next fetch re-checks execute permissions and gets fresh code.
             clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL1_LOOKUP);
             clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL0_LOOKUP);
@@ -226,7 +235,15 @@ impl JitService {
             Err(_) => return (TRANSLATE_ERROR, 0),
         };
 
-        // Allocate inside the EL0 or EL1 region of the shared code cache.
+        // Make room in the fault table and code cache before allocating, so a flush never invalidates the
+        // `entry_va` the new fault sites are converted against.
+        let half = usize::from(el != 0);
+        if !compiled.fault_sites.is_empty() {
+            let used = priv_state.fault_count[half].load(Ordering::Relaxed) as usize;
+            if used + compiled.fault_sites.len() > MAX_FAULT_ENTRIES {
+                self.flush_all(ctrl, priv_state);
+            }
+        }
         let (entry_va, rw_start) = match self.alloc_code(el, &compiled.code) {
             Some(v) => v,
             None => {
@@ -240,47 +257,14 @@ impl JitService {
         };
 
         code_rw[rw_start..rw_start + compiled.code.len()].copy_from_slice(&compiled.code);
+        insert_fault_entries(el, entry_va, &compiled.fault_sites, ctrl, priv_state);
 
-        // Insert sorted fault entries into the shared table.
-        if !compiled.fault_sites.is_empty() {
-            if self.fault_entries.len() + compiled.fault_sites.len() > MAX_FAULT_ENTRIES {
-                self.flush_all(ctrl, priv_state);
-                let Some((ev, rs)) = self.alloc_code(el, &compiled.code) else {
-                    return (TRANSLATE_ERROR, 0);
-                };
-                code_rw[rs..rs + compiled.code.len()].copy_from_slice(&compiled.code);
-                let mut sites = Vec::with_capacity(compiled.fault_sites.len());
-                for s in &compiled.fault_sites {
-                    sites.push(convert_fault_site(ev, s));
-                }
-                self.insert_fault_entries(sites, ctrl, priv_state);
-                self.cache.insert(
-                    key,
-                    CachedBlock {
-                        entry_va: ev,
-                        pa_page: pa & !0xFFF,
-                    },
-                );
-                write_lookup_entry(ctrl, el, pc, ev);
-                self.translations += 1;
-                self.host_bytes += compiled.code.len() as u64;
-                return (TRANSLATE_OK, ev);
-            }
-            let sites: Vec<FaultEntry> = compiled
-                .fault_sites
-                .iter()
-                .map(|s| convert_fault_site(entry_va, s))
-                .collect();
-            self.insert_fault_entries(sites, ctrl, priv_state);
-        }
-
-        self.cache.insert(
-            key,
-            CachedBlock {
-                entry_va,
-                pa_page: pa & !0xFFF,
-            },
-        );
+        let block = CachedBlock {
+            entry_va,
+            pa_page: pa & !0xFFF,
+        };
+        self.page_index.entry(block.pa_page).or_default().push(key);
+        self.cache.insert(key, block);
         write_lookup_entry(ctrl, el, pc, entry_va);
         self.translations += 1;
         self.host_bytes += compiled.code.len() as u64;
@@ -306,19 +290,33 @@ impl JitService {
             Some((CODE_EL1_VA_BASE + start as u64, start))
         }
     }
+}
 
-    fn insert_fault_entries(&mut self, new_entries: Vec<FaultEntry>, ctrl: &mut [u8], priv_state: &mut VcpuPrivState) {
-        self.fault_entries.extend(new_entries);
-        self.fault_entries.sort_unstable_by_key(|e| e.host_rip);
-        let byte_len = self.fault_entries.len() * std::mem::size_of::<FaultEntry>();
-        let dst = &mut ctrl[CTRL_OFF_FAULT_TABLE..CTRL_OFF_FAULT_TABLE + byte_len];
-        // SAFETY: `FaultEntry` is `#[repr(C)]` plain-old-data with no padding invariants.
-        let src = unsafe { std::slice::from_raw_parts(self.fault_entries.as_ptr().cast::<u8>(), byte_len) };
-        dst.copy_from_slice(src);
-        priv_state
-            .fault_count
-            .store(self.fault_entries.len() as u32, Ordering::Release);
+fn insert_fault_entries(
+    el: u8,
+    entry_va: u64,
+    sites: &[luigi_x86::FaultSite],
+    ctrl: &mut [u8],
+    priv_state: &mut VcpuPrivState,
+) {
+    if sites.is_empty() {
+        return;
     }
+    let mut entries: Vec<FaultEntry> = sites.iter().map(|s| convert_fault_site(entry_va, s)).collect();
+    entries.sort_unstable_by_key(|e| e.host_rip);
+    // Half 0 = EL0 at offset 0, half 1 = EL1 at offset `CTRL_FAULT_HALF_SIZE`.
+    let half = usize::from(el != 0);
+    let start = priv_state.fault_count[half].load(Ordering::Relaxed) as usize;
+    let end = start + entries.len();
+    assert!(end <= MAX_FAULT_ENTRIES, "fault table half overflow");
+    let entry_size = std::mem::size_of::<FaultEntry>();
+    let dst_off = CTRL_OFF_FAULT_TABLE + half * CTRL_FAULT_HALF_SIZE + start * entry_size;
+    let byte_len = entries.len() * entry_size;
+    let dst = &mut ctrl[dst_off..dst_off + byte_len];
+    // SAFETY: `FaultEntry` is `#[repr(C)]` plain-old-data with no padding invariants.
+    let src = unsafe { std::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), byte_len) };
+    dst.copy_from_slice(src);
+    priv_state.fault_count[half].store(end as u32, Ordering::Release);
 }
 
 fn convert_fault_site(entry_va: u64, s: &luigi_x86::FaultSite) -> FaultEntry {
@@ -376,4 +374,154 @@ fn write_lookup_entry(ctrl: &mut [u8], el: u8, pc: u64, entry_va: u64) {
     let base = table_off + idx * 16;
     ctrl[base..base + 8].copy_from_slice(&pc.to_le_bytes());
     ctrl[base + 8..base + 16].copy_from_slice(&entry_va.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use luigi_mmu::views::{CTRL_FAULT_HALF_SIZE, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE};
+    use luigi_x86::FaultSite;
+
+    fn zeroed_priv() -> Box<VcpuPrivState> {
+        // SAFETY: `VcpuPrivState` is a plain `#[repr(C)]` data block; all-zero is valid for its fields and atomics.
+        Box::new(unsafe { std::mem::zeroed() })
+    }
+
+    fn test_ctrl() -> Vec<u8> {
+        vec![0u8; CTRL_OFF_FAULT_TABLE + CTRL_FAULT_HALF_SIZE + 4096]
+    }
+
+    fn fault_site(rip_offset: usize, guest_pc: u64) -> FaultSite {
+        FaultSite {
+            rip_offset,
+            next_rip_offset: rip_offset + 4,
+            guest_pc,
+            disp: 0,
+            imm_val: 0,
+            base_reg: 0,
+            index_reg: 0xFF,
+            scale: 1,
+            val_reg: 0,
+            size: 4,
+            is_write: false,
+            sign_extend: false,
+            va_in_rdx: false,
+            pair_va_in_slot: false,
+            unpriv: false,
+            is_imm: false,
+            atomic_op: 0,
+            aux_reg: 0xFF,
+        }
+    }
+
+    fn host_rip_at(ctrl: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(ctrl[off..off + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn fault_table_appends_sorted_per_el() {
+        let mut ps = zeroed_priv();
+        let mut ctrl = test_ctrl();
+        let size = std::mem::size_of::<FaultEntry>();
+
+        insert_fault_entries(
+            1,
+            0x1000,
+            &[fault_site(0x20, 0x100), fault_site(0x10, 0x104)],
+            &mut ctrl,
+            &mut ps,
+        );
+        insert_fault_entries(1, 0x2000, &[fault_site(0x08, 0x108)], &mut ctrl, &mut ps);
+        insert_fault_entries(0, 0x1000, &[fault_site(0x04, 0x200)], &mut ctrl, &mut ps);
+
+        assert_eq!(ps.fault_count[1].load(Ordering::Acquire), 3);
+        assert_eq!(ps.fault_count[0].load(Ordering::Acquire), 1);
+        let el1_base = CTRL_OFF_FAULT_TABLE + CTRL_FAULT_HALF_SIZE;
+        let got: Vec<u64> = (0..3).map(|i| host_rip_at(&ctrl, el1_base + i * size)).collect();
+        assert_eq!(got, vec![0x1010, 0x1020, 0x2008]);
+        assert_eq!(host_rip_at(&ctrl, CTRL_OFF_FAULT_TABLE), 0x1004);
+    }
+
+    #[test]
+    fn translate_flushes_when_fault_half_full() {
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0; // MMU off
+        let mut ctrl = test_ctrl();
+        let code = 0xf9400020u32.to_le_bytes(); // ldr x0, [x1]
+        let mem = SlicePhysMem {
+            ram: &code,
+            ram_base: 0,
+        };
+        let mut code_rw = vec![0u8; 4096];
+        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len());
+        ps.fault_count[1].store(MAX_FAULT_ENTRIES as u32, Ordering::Release);
+        ps.fault_count[0].store(7, Ordering::Release);
+
+        let (status, entry_va) = jit.translate(0, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
+        assert_eq!(status, TRANSLATE_OK);
+        assert_eq!(ps.jit_epoch.load(Ordering::Acquire), 1, "capacity flush bumps epoch");
+        assert_eq!(ps.fault_count[0].load(Ordering::Acquire), 0);
+        let count = ps.fault_count[1].load(Ordering::Acquire) as usize;
+        assert!(count > 0 && count < MAX_FAULT_ENTRIES, "count={count}");
+        assert!(entry_va >= CODE_EL1_VA_BASE);
+        let el1_base = CTRL_OFF_FAULT_TABLE + CTRL_FAULT_HALF_SIZE;
+        assert!(host_rip_at(&ctrl, el1_base) >= entry_va);
+        assert_eq!(jit.cache.len(), 1);
+        assert_eq!(jit.page_index.get(&0).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn invalidate_page_uses_index_and_clears_lookup_on_removal() {
+        let mut ps = zeroed_priv();
+        let mut jit = JitService::new(64, false, 10);
+        let mut ctrl = test_ctrl();
+        let key = |pc, pa| CacheKey {
+            pc,
+            pa,
+            el: 1,
+            mmu_on: false,
+            tbi: false,
+            fp_en: false,
+        };
+        let page_a = 0x1000u64;
+        let page_b = 0x2000u64;
+        let k1 = key(0x10, page_a + 0x10);
+        let k2 = key(0x20, page_a + 0x20);
+        let k3 = key(0x30, page_b + 0x30);
+        for k in [k1, k2, k3] {
+            let pa_page = k.pa & !0xFFF;
+            jit.page_index.entry(pa_page).or_default().push(k);
+            jit.cache.insert(
+                k,
+                CachedBlock {
+                    entry_va: 0x8000 + k.pc,
+                    pa_page,
+                },
+            );
+        }
+
+        jit.invalidate(false, 0x3000, &mut ctrl, &mut ps);
+        assert_eq!(jit.cache.len(), 3);
+        assert!(
+            ctrl[CTRL_OFF_EL1_LOOKUP..CTRL_OFF_EL1_LOOKUP + 8]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        jit.invalidate(false, page_a + 0x123, &mut ctrl, &mut ps);
+        assert!(!jit.cache.contains_key(&k1));
+        assert!(!jit.cache.contains_key(&k2));
+        assert!(jit.cache.contains_key(&k3));
+        assert!(!jit.page_index.contains_key(&page_a));
+        assert!(
+            ctrl[CTRL_OFF_EL1_LOOKUP..CTRL_OFF_EL1_LOOKUP + 8]
+                .iter()
+                .all(|&b| b == 0xFF)
+        );
+
+        jit.flush_all(&mut ctrl, &mut ps);
+        assert!(jit.cache.is_empty());
+        assert!(jit.page_index.is_empty());
+    }
 }

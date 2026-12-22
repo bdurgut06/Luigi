@@ -8,7 +8,9 @@ use luigi_mmu::proto::{
     FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, PSTATE_PAN, SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent,
     VcpuPrivState,
 };
-use luigi_mmu::views::{in_window, kernel_va_to_x86, pa_to_physmap, user_va_to_x86};
+use luigi_mmu::views::{
+    CODE_EL0_VA_BASE, CTRL_FAULT_HALF_SIZE, in_window, kernel_va_to_x86, pa_to_physmap, user_va_to_x86,
+};
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, WalkFault, WalkFaultKind, walk};
 
 use crate::arch::{SEL_KERNEL_CS, SEL_KERNEL_DS, host_exit, rdtsc, read_cr2};
@@ -17,8 +19,10 @@ use crate::sysreg;
 use crate::trap::TrapFrame;
 
 fn find_fault_entry(priv_state: &VcpuPrivState, rip: u64) -> Option<luigi_mmu::proto::FaultEntry> {
-    let count = priv_state.fault_count.load(Ordering::Acquire) as usize;
-    let base = priv_state.fault_table_va as *const luigi_mmu::proto::FaultEntry;
+    // EL0 code lives at and above `CODE_EL0_VA_BASE`; each EL has its own sorted half.
+    let el = if rip >= CODE_EL0_VA_BASE { 0usize } else { 1usize };
+    let count = priv_state.fault_count[el].load(Ordering::Acquire) as usize;
+    let base = (priv_state.fault_table_va + (el * CTRL_FAULT_HALF_SIZE) as u64) as *const luigi_mmu::proto::FaultEntry;
     let mut lo = 0usize;
     let mut hi = count;
     while lo < hi {
@@ -429,6 +433,10 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
     let shadow = unsafe { shadow::get() };
     let (root, pcid) = shadow.active_root(true, el, priv_state.tcr_el1, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
     shadow.map_leaf(root, x86_va, gpa, writable, el == 0, use_2m, el0_acc_in_kernel);
+    if el == 1 && (va & (1u64 << 55)) == 0 {
+        // EL1 mapped a TTBR0 low-half address through the kernel root; TTBR0/ASID changes must flush it.
+        shadow.kernel_low_used = true;
+    }
     // A flush earlier in this block invalidates user root slots, so `active_root` may pick a different slot than the
     // one that is loaded. Load it, or the retried access would keep faulting on the old root.
     shadow.load_cr3(root, pcid);

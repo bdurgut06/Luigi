@@ -57,11 +57,13 @@ pub const CTRL_OFF_IST1_STACK: usize = 0x0003_9000;
 pub const CTRL_IST_STACK_SIZE: usize = 0x8000;
 /// `#GP`/`#DF` IST2 stack (32 KiB, `U=0, R/W=1, NX=1`).
 pub const CTRL_OFF_IST2_STACK: usize = 0x0004_1000;
-/// Fault metadata table (4 MiB, `U=0, R/W=1, NX=1`).
+/// Fault metadata table (16 MiB, `U=0, R/W=1, NX=1`), split into EL0 and EL1 halves.
 pub const CTRL_OFF_FAULT_TABLE: usize = 0x0004_9000;
-pub const CTRL_FAULT_TABLE_SIZE: usize = 4 << 20;
+pub const CTRL_FAULT_TABLE_SIZE: usize = 16 << 20;
+/// Size of each per-EL half of the fault metadata table.
+pub const CTRL_FAULT_HALF_SIZE: usize = CTRL_FAULT_TABLE_SIZE / 2;
 /// Page-table pool (28 MiB, `U=0, R/W=1, NX=1`).
-pub const CTRL_OFF_PT_POOL: usize = 0x0044_9000;
+pub const CTRL_OFF_PT_POOL: usize = 0x0104_9000;
 pub const CTRL_PT_POOL_SIZE: usize = 28 << 20;
 
 /// Convenience virtual addresses for control regions.

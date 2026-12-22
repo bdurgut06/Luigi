@@ -7,7 +7,7 @@ use luigi_mmu::proto::{
     sysreg,
 };
 use luigi_mmu::views::pa_to_physmap;
-use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, SCTLR_M, SCTLR_SPAN, par_el1, walk};
+use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, SCTLR_M, SCTLR_SPAN, TCR_A1, par_el1, walk};
 
 use crate::arch::{host_exit, rdtsc};
 use crate::shadow::{self, PhysmapReader};
@@ -507,17 +507,34 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 let shadow = unsafe { shadow::get() };
                 shadow.unpatch_all_chains();
                 shadow::clear_lookup(priv_state.el0_lookup_va);
+                if shadow.kernel_low_used {
+                    shadow.flush_kernel();
+                }
             }
         }
         sysreg::TTBR1_EL1 => {
             let old = priv_state.ttbr1_el1;
             priv_state.ttbr1_el1 = val;
             if old != val {
+                // Compare the base (bits 47:1), ignoring the ASID field (bits 63:48) and the CnP bit (bit 0).
+                let old_base = old & 0x0000_FFFF_FFFF_FFFE;
+                let new_base = val & 0x0000_FFFF_FFFF_FFFE;
                 // SAFETY: single-vCPU stub with IF=0.
                 let shadow = unsafe { shadow::get() };
-                shadow.unpatch_all_chains();
-                shadow.flush_kernel();
-                shadow::clear_lookup(priv_state.el1_lookup_va);
+                if old_base != new_base {
+                    shadow.unpatch_all_chains();
+                    shadow.flush_kernel();
+                    shadow::clear_lookup(priv_state.el1_lookup_va);
+                } else if (priv_state.tcr_el1 & TCR_A1) != 0 && ((old ^ val) >> 48) != 0 {
+                    // Linux writes TTBR1 on every context switch just to change the ASID when TCR_EL1.A1=1;
+                    // treat an ASID-only change like a TTBR0 change.
+                    shadow::clear_soft_tlb(priv_state.soft_tlb_va);
+                    shadow.unpatch_all_chains();
+                    shadow::clear_lookup(priv_state.el0_lookup_va);
+                    if shadow.kernel_low_used {
+                        shadow.flush_kernel();
+                    }
+                }
             }
         }
         sysreg::TCR_EL1 => {

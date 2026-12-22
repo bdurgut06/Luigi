@@ -124,7 +124,9 @@ pub const SOFT_TLB_ENTRIES: usize = 256;
 
 /// Fault recovery metadata record emitted by the host JIT for every guest memory instruction.
 ///
-/// The table at `FAULT_TABLE_VA` is kept sorted by `host_rip` for O(log n) lookup in `#PF`/`#GP`.
+/// The table at `FAULT_TABLE_VA` is split into EL0 and EL1 halves. Each half is appended in increasing
+/// `host_rip` order (code is bump-allocated per EL until a flush) and binary-searched for O(log n) lookup in
+/// `#PF`/`#GP`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FaultEntry {
@@ -166,7 +168,7 @@ pub const FAULT_ATOMIC_CMPXCHG_SET_ZF: u8 = 4;
 pub const FAULT_ATOMIC_CMPXCHG8B: u8 = 5;
 pub const FAULT_ATOMIC_CMPXCHG16B: u8 = 6;
 
-pub const MAX_FAULT_ENTRIES: usize = crate::views::CTRL_FAULT_TABLE_SIZE / core::mem::size_of::<FaultEntry>();
+pub const MAX_FAULT_ENTRIES: usize = crate::views::CTRL_FAULT_HALF_SIZE / core::mem::size_of::<FaultEntry>();
 
 /// Trace event kinds recorded in [`TraceRing`].
 pub const TRACE_TRANSLATE: u32 = 1;
@@ -249,7 +251,8 @@ pub struct VcpuPrivState {
     pub el0_lookup_va: u64,
     pub soft_tlb_va: u64,
     pub fault_table_va: u64,
-    pub fault_count: AtomicU32,
+    /// Sorted entry count per EL half, indexed by EL (0 = EL0, 1 = EL1).
+    pub fault_count: [AtomicU32; 2],
     pub num_ram_regions: u32,
     pub pt_pool_va: u64,
     pub pt_pool_pa: u64,
@@ -510,8 +513,9 @@ pub mod sysreg {
     pub const VAL_MVFR0: u64 = 0x1011_0222;
     pub const VAL_MVFR1: u64 = 0x1211_1111;
     pub const VAL_MVFR2: u64 = 0x0000_0043;
-    /// `CTR_EL0`: DIC=0 (bit 29), IDC=0 (bit 28), DminLine=4, IminLine=4 (64B lines).
-    pub const VAL_CTR_EL0: u64 = 0x0000_0000_8444_8004;
+    /// `CTR_EL0`: IminLine=10 (4 KiB pages, since `IC IVAU` invalidates a whole page), L1Ip=3 (PIPT; the JIT
+    /// cache is keyed by physical address), DminLine=4 (64B), DIC=0, IDC=0.
+    pub const VAL_CTR_EL0: u64 = 0x0000_0000_8444_C00A;
     /// `DCZID_EL0`: BS=4 (64B), DZP=0 (DC ZVA enabled).
     pub const VAL_DCZID_EL0: u64 = 4;
     /// `MIDR_EL1`: ARM Cortex-A53 style dummy implementer/part.

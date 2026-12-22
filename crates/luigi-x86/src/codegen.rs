@@ -1676,6 +1676,8 @@ impl<'a> Emitter<'a> {
                     self.a.mov_imm(Reg::RAX, pc, false);
                     self.a.store(Size::Q, ctx_mem(ctx::PC), Reg::RAX);
                     self.a.store_imm(Size::D, ctx_mem(ctx::EXIT_REASON), exit::CHAIN as i32);
+                    let cross_page = (pc & !0xFFF) != (self.r.entry_pc & !0xFFF);
+                    self.a.store_imm(Size::D, ctx_mem(ctx::EXIT_IMM), cross_page as i32);
                     self.a.lea_label(Reg::RAX, site);
                     self.a.store(Size::Q, ctx_mem(ctx::CHAIN_SITE), Reg::RAX);
                 }

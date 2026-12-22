@@ -20,7 +20,7 @@ const WINDOW_PML4_IDX: usize = 256;
 /// Entries `PDPT[128..512]` (384 GiB starting at `0xFFFF_8020_0000_0000`) are guest-mapped!
 const WINDOW_PDPT_END: usize = 128;
 const USER_ROOT_SLOTS: usize = 16;
-const MAX_CHAINS: usize = 2048;
+const MAX_CHAINS: usize = 65536;
 
 #[derive(Clone, Copy)]
 struct UserRoot {
@@ -67,11 +67,13 @@ pub struct ShadowState {
     kernel_ttbr1_base: u64,
     /// Number of EL0-accessible pages currently installed in `kernel_pml4_pa` (for free PAN toggles).
     pub ttbr1_el0_count: u32,
+    /// Set when EL1 mapped a low-half (TTBR0) address into the kernel shadow root; TTBR0/ASID changes must flush it.
+    pub kernel_low_used: bool,
     user_roots: [UserRoot; USER_ROOT_SLOTS],
     lru_clock: u64,
     features: u64,
     loaded_cr3: u64,
-    /// Recorded direct chain patches so `TLBI`/`IC`/`SCTLR.M` can unlink them atomically.
+    /// Recorded cross-page direct chain patches so `TLBI`/`IC`/`SCTLR.M` can unlink them atomically.
     chains: [ChainRecord; MAX_CHAINS],
     chain_count: usize,
     /// `VcpuPrivState::jit_epoch` the chain records belong to.
@@ -90,6 +92,7 @@ static mut SHADOW: ShadowState = ShadowState {
     kernel_pdpt256_pa: 0,
     kernel_ttbr1_base: 0,
     ttbr1_el0_count: 0,
+    kernel_low_used: false,
     user_roots: [UserRoot::empty(); USER_ROOT_SLOTS],
     lru_clock: 0,
     features: 0,
@@ -129,6 +132,7 @@ impl ShadowState {
         invpcid(self.features, 2, 0, 0);
         self.kernel_ttbr1_base = 0;
         self.ttbr1_el0_count = 0;
+        self.kernel_low_used = false;
         self.lru_clock = 0;
         self.chain_count = 0;
         self.chain_epoch = jit_epoch();
@@ -399,6 +403,7 @@ impl ShadowState {
         self.clear_root_guest_entries(self.flat_pml4_pa, self.flat_pdpt256_pa);
         self.clear_root_guest_entries(self.kernel_pml4_pa, self.kernel_pdpt256_pa);
         self.ttbr1_el0_count = 0;
+        self.kernel_low_used = false;
         for i in 0..USER_ROOT_SLOTS {
             let pa = self.user_roots[i].pml4_pa;
             let pdpt = self.user_roots[i].pdpt256_pa;
@@ -413,6 +418,7 @@ impl ShadowState {
     pub fn flush_kernel(&mut self) {
         self.clear_root_guest_entries(self.kernel_pml4_pa, self.kernel_pdpt256_pa);
         self.ttbr1_el0_count = 0;
+        self.kernel_low_used = false;
         let pcid = if (self.features & FEAT_PCID) != 0 { 2 } else { 0 };
         invpcid(self.features, 1, pcid, 0);
     }
@@ -431,25 +437,32 @@ impl ShadowState {
         }
     }
 
-    /// Patches a direct branch's `rel32` field through `CODE_RW_VA_BASE` and records it for later unpatching.
-    pub fn patch_chain(&mut self, site_va: u64, target_va: u64) {
+    /// Patches a direct branch's `rel32` field through `CODE_RW_VA_BASE`.
+    ///
+    /// `cross_page` records the patch in `chains` so `TLBI`/`IC`/permission changes can unlink it. Same-page chains
+    /// stay patched: both ends share the page's translation and permissions, and entry into the page re-checks at
+    /// the dispatcher, so they never need unlinking.
+    pub fn patch_chain(&mut self, site_va: u64, target_va: u64, cross_page: bool) {
         let Some(rw_va) = code_exec_to_rw(site_va) else {
             return;
         };
         self.drop_stale_chains();
-        if self.chain_count >= MAX_CHAINS {
-            return;
+        if cross_page && self.chain_count >= MAX_CHAINS {
+            // Table full: unlink the old cross-page chains, then record this one instead of giving up.
+            self.unpatch_all_chains();
         }
         // SAFETY: `rw_va` is the supervisor-writable alias of the 4-byte aligned `rel32` field.
         let field = unsafe { AtomicU32::from_ptr(rw_va as *mut u32) };
         let orig = field.load(Ordering::Relaxed);
         let rel = (target_va as i64 - (site_va as i64 + 4)) as i32 as u32;
         field.store(rel, Ordering::Release);
-        self.chains[self.chain_count] = ChainRecord {
-            site_va,
-            orig_rel32: orig,
-        };
-        self.chain_count += 1;
+        if cross_page {
+            self.chains[self.chain_count] = ChainRecord {
+                site_va,
+                orig_rel32: orig,
+            };
+            self.chain_count += 1;
+        }
     }
 
     /// Unlinks every patched chain slot so subsequent branches re-enter the dispatcher and re-check permissions.

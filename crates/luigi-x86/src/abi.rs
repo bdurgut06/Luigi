@@ -25,7 +25,8 @@ pub mod ctx {
     pub const PENDING: i32 = 268;
     /// One of [`super::exit`].
     pub const EXIT_REASON: i32 = 272;
-    /// Immediate of an exception exit.
+    /// Immediate of an exception exit; for [`super::exit::CHAIN`], `1` if the target PC is on a different 4 KiB
+    /// page than the region's entry PC, else `0`.
     pub const EXIT_IMM: i32 = 276;
     /// For [`super::exit::CHAIN`]: host address of the `rel32` field of the `jmp` to patch.
     pub const CHAIN_SITE: i32 = 280;
@@ -62,7 +63,8 @@ pub mod ctx {
 
 /// Exit reasons (`ctx.exit_reason`).
 pub mod exit {
-    /// An unchained direct exit: `ctx.pc` is the target, `ctx.chain_site` the jump to patch.
+    /// An unchained direct exit: `ctx.pc` is the target, `ctx.chain_site` the jump to patch,
+    /// `ctx.exit_imm` is `1` if the target is on a different 4 KiB page than the region entry, else `0`.
     pub const CHAIN: u32 = 1;
     /// An indirect branch missed the lookup table: `ctx.pc` is the target.
     pub const INDIRECT: u32 = 2;

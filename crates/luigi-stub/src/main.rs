@@ -300,11 +300,12 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 let epoch = shadow::jit_epoch();
                 if let Some(target_va) = resolve_block(ps, exit_pc, el) {
                     // Only patch chains when the target stays in the same EL/view, and when translating it did not
-                    // reset the code cache (`site` would then point into new code).
+                    // reset the code cache (`site` would then point into new code). `imm != 0` marks cross-page
+                    // chains, the only ones that need recording for later unlinking.
                     if shadow::jit_epoch() == epoch {
                         // SAFETY: single-vCPU stub with IF=0.
                         let shadow = unsafe { shadow::get() };
-                        shadow.patch_chain(site, target_va);
+                        shadow.patch_chain(site, target_va, imm != 0);
                     }
                     next_code_va = Some(target_va);
                 }
