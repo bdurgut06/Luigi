@@ -363,6 +363,10 @@ impl Builder {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "CAS pair needs address, two expected, two desired, size, and ordering"
+    )]
     pub fn cas_pair(
         &mut self,
         addr: Value,

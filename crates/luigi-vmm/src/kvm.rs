@@ -430,10 +430,7 @@ impl Vcpu {
             return Err(io::Error::last_os_error());
         }
         if r != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("KVM_SET_MSRS set {r} of 1 MSRs"),
-            ));
+            return Err(io::Error::other(format!("KVM_SET_MSRS set {r} of 1 MSRs")));
         }
         Ok(())
     }

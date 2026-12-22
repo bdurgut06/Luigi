@@ -909,10 +909,7 @@ fn simd_three_same_exact(u: bool, q: bool, size: u32, opcode: u32) -> bool {
             false,
             0b00000 | 0b00010 | 0b00100 | 0b01100 | 0b01101 | 0b01110 | 0b01111 | 0b10010 | 0b10011 | 0b10100 | 0b10101,
         ) => bhs,
-        (
-            false,
-            0b00001 | 0b00101 | 0b00110 | 0b00111 | 0b01000 | 0b01001 | 0b01010 | 0b01011 | 0b10000 | 0b10001 | 0b10111,
-        ) => bhs_or_qd,
+        (false, 0b00001 | 0b00101 | 0b00110 | 0b00111 | 0b01000..=0b01011 | 0b10000 | 0b10001 | 0b10111) => bhs_or_qd,
         (false, 0b00011) => true, // AND/BIC/ORR/ORN
         (false, 0b10110) => hs,   // SQDMULH
         // FP (U=0): bit 23 (size[1]) = op variant, bit 22 (size[0]) = sz (0=S, 1=D).
@@ -927,9 +924,7 @@ fn simd_three_same_exact(u: bool, q: bool, size: u32, opcode: u32) -> bool {
         (true, 0b00000 | 0b00010 | 0b00100 | 0b01100 | 0b01101 | 0b01110 | 0b01111 | 0b10010 | 0b10100 | 0b10101) => {
             bhs
         }
-        (true, 0b00001 | 0b00101 | 0b00110 | 0b00111 | 0b01000 | 0b01001 | 0b01010 | 0b01011 | 0b10000 | 0b10001) => {
-            bhs_or_qd
-        }
+        (true, 0b00001 | 0b00101 | 0b00110 | 0b00111 | 0b01000..=0b01011 | 0b10000 | 0b10001) => bhs_or_qd,
         (true, 0b00011) => true,                     // EOR/BSL/BIT/BIF
         (true, 0b10011) => size == 0,                // PMUL
         (true, 0b10110) => hs,                       // SQRDMULH
@@ -1071,11 +1066,11 @@ fn simd_shift_imm_valid(u: bool, q: bool, immh: u32, opcode: u32) -> bool {
     let narrow_ok = immh < 8;
     match (u, opcode) {
         (false, 0b00000 | 0b00010 | 0b00100 | 0b00110 | 0b01010 | 0b01110) => true, // SSHR..SQSHL
-        (false, 0b10000 | 0b10001 | 0b10010 | 0b10011) => narrow_ok,                // SHRN/RSHRN/SQSHRN/SQRSHRN
+        (false, 0b10000..=0b10011) => narrow_ok,                                    // SHRN/RSHRN/SQSHRN/SQRSHRN
         (false, 0b10100) => narrow_ok,                                              // SSHLL
         (false, 0b11100 | 0b11111) => immh >= 4,                                    // SCVTF / FCVTZS
         (true, 0b00000 | 0b00010 | 0b00100 | 0b00110 | 0b01000 | 0b01010 | 0b01100 | 0b01110) => true, // USHR..UQSHL
-        (true, 0b10000 | 0b10001 | 0b10010 | 0b10011) => narrow_ok,                 // SQSHRUN/SQRSHRUN/UQSHRN/UQRSHRN
+        (true, 0b10000..=0b10011) => narrow_ok,                                     // SQSHRUN/SQRSHRUN/UQSHRN/UQRSHRN
         (true, 0b10100) => narrow_ok,                                               // USHLL
         (true, 0b11100 | 0b11111) => immh >= 4,                                     // UCVTF / FCVTZU
         _ => false,
@@ -1191,10 +1186,10 @@ fn decode_simd_scalar(insn: u32) -> Insn {
             let opc = bits(insn, 16, 12);
             let ok = match (u, opc) {
                 (false, 0b00011 | 0b00111 | 0b11010 | 0b11011 | 0b11101) => true,
-                (false, 0b01000 | 0b01001 | 0b01010 | 0b01011) => size == 3, // CMGT/CMEQ/CMLT #0, ABS (D)
+                (false, 0b01000..=0b01011) => size == 3, // CMGT/CMEQ/CMLT #0, ABS (D)
                 (false, 0b01100 | 0b01101 | 0b01110 | 0b11111) => size >= 2, // FCMGT/EQ/LT #0, FRECPX
-                (false, 0b10100) => size < 3,                                // SQXTN
-                (false, 0b11100) => size < 2,                                // FCVTAS
+                (false, 0b10100) => size < 3,            // SQXTN
+                (false, 0b11100) => size < 2,            // FCVTAS
                 (true, 0b00011 | 0b00111 | 0b11010 | 0b11011 | 0b11101) => true,
                 (true, 0b01000 | 0b01001 | 0b01011) => size == 3, // CMGE/CMLE #0, NEG (D)
                 (true, 0b01100 | 0b01101) => size >= 2,           // FCMGE/FCMLE #0
@@ -1262,7 +1257,7 @@ fn decode_simd_scalar(insn: u32) -> Insn {
             (false, 0b11100 | 0b11111) => immh >= 4,
             (true, 0b00000 | 0b00010 | 0b00100 | 0b00110 | 0b01000 | 0b01010) => immh >= 8,
             (true, 0b01100 | 0b01110) => true, // SQSHLU / UQSHL (B/H/S/D)
-            (true, 0b10000 | 0b10001 | 0b10010 | 0b10011) => immh < 8,
+            (true, 0b10000..=0b10011) => immh < 8,
             (true, 0b11100 | 0b11111) => immh >= 4,
             _ => false,
         };

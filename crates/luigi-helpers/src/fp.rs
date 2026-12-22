@@ -318,6 +318,10 @@ fn round_inc(sign: bool, lsb: bool, round_bit: bool, sticky: bool, mode: RMode) 
 
 /// Pack a finite non-zero number `(-1)^sign * (sig / 2^62) * 2^exp` with `sticky` into `fmt`.
 /// `sig` must be normalized (bit 62 set) OR `sig` may have bit 63 set (we renormalize first).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "packing needs format, sign, exp, sig, sticky, fpcr, fpsr, mode, and fz control"
+)]
 fn pack(
     fmt: Fmt,
     sign: bool,
@@ -417,6 +421,10 @@ fn pack(
 }
 
 /// Pack with `u128` significand where implicit 1 is at bit 126 (for exact FMA / mul / add / div / sqrt).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "packing needs format, sign, exp, sig, sticky, fpcr, fpsr, mode, and fz control"
+)]
 fn pack_u128(
     fmt: Fmt,
     sign: bool,
@@ -534,6 +542,10 @@ fn shr_sticky_u128(v: u128, shift: u32) -> (u128, bool) {
 }
 
 /// Exact floating-point add of two normalized non-zero values (with `sig` bit 126 set).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "normalized add needs both operands' sign, exponent, significand, plus fp state"
+)]
 fn add_norm_u128(
     fmt: Fmt,
     sa: bool,
@@ -1249,6 +1261,10 @@ pub fn frint(fmt: Fmt, a: u64, mode: RMode, exact: bool, fpcr: u32, fpsr: &mut u
 }
 
 /// Convert float to signed/unsigned integer (with `fbits` fractional bits for fixed-point).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "fp-to-int needs format, operand, width, signedness, rounding, fbits, and fp state"
+)]
 pub fn fp_to_int(
     fmt: Fmt,
     raw: u64,
@@ -1426,7 +1442,7 @@ const RECIP_EST_TABLE: [u8; 128] = [
 fn recip_est_u8(a: u32) -> u32 {
     let q = (a * 2) + 1;
     let b = (1u32 << 19) / q;
-    let r = (b + 1) / 2;
+    let r = b.div_ceil(2);
     r.clamp(256, 511) - 256
 }
 
@@ -1593,7 +1609,7 @@ pub fn frecpx(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
                 //   if exp == 0: result = sign : 1s(E-1)0 : zeros(F) (i.e. bias-1 = 2^-1? No, 2^(max-1)!)
                 //   else: result = sign : (~exp_bits) : zeros(F)
                 let _ = exp;
-                let exp_raw = ((raw & fmt.exp_mask()) >> fmt.frac_bits()) as u64;
+                let exp_raw = (raw & fmt.exp_mask()) >> fmt.frac_bits();
                 let max_raw = (1u64 << fmt.exp_bits()) - 1;
                 let res_exp = if exp_raw == 0 {
                     max_raw - 1
@@ -1631,7 +1647,7 @@ pub fn urecpe(a: u32) -> u32 {
     }
     let b = ((a >> 23) & 0x1FF) * 2 + 1;
     let r = (1u64 << 19) / b as u64;
-    let r = ((r + 1) / 2) as u32;
+    let r = r.div_ceil(2) as u32;
     r << 23
 }
 

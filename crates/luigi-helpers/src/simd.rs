@@ -419,7 +419,7 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     let vm = state.read_v(rm);
     let vd = state.read_v(rd);
     let datasize = if scalar {
-        if opcode >= 0b11000 && opcode <= 0b11111 && opcode != 0b11011 {
+        if (0b11000..=0b11111).contains(&opcode) && opcode != 0b11011 {
             // Scalar FP three-same uses bit 22 (`size & 1`) for S/D!
             32u32 << (size & 1)
         } else {
@@ -430,9 +430,7 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     } else {
         64
     };
-    let elem_size = if scalar && matches!(opcode, 0b11001 | 0b11010 | 0b11100 | 0b11101 | 0b11110 | 0b11111) {
-        32u32 << (size & 1)
-    } else if !scalar && matches!(opcode, 0b11001 | 0b11010 | 0b11100 | 0b11101 | 0b11110 | 0b11111) {
+    let elem_size = if matches!(opcode, 0b11001 | 0b11010 | 0b11100 | 0b11101 | 0b11110 | 0b11111) {
         32u32 << (size & 1)
     } else {
         esize
@@ -1214,12 +1212,12 @@ fn two_reg_misc_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 
         | (true, 1, 0b11111)                        // FSQRT
         | (false, 1, 0b11111)                       // FRECPX (scalar)
         | (false, 0, 0b01100) // FCMGT #0 (size>>1 == 1)
-    ) || (matches!(opcode, 0b01100 | 0b01101 | 0b01110) && (size & 2) != 0);
+    ) || (matches!(opcode, 0b01100..=0b01110) && (size & 2) != 0);
 
     if is_fp_misc && matches!(opcode, 0b01111 | 0b11000..=0b11111 | 0b01100 | 0b01101 | 0b01110) {
         let is_vec_fp_misc = match opcode {
             0b01111 => (size & 2) != 0,
-            0b01100 | 0b01101 | 0b01110 => (size & 2) != 0,
+            0b01100..=0b01110 => (size & 2) != 0,
             0b11100 => false, // URECPE / URSQRTE (integer)
             0b11000..=0b11111 => true,
             _ => false,
@@ -1679,9 +1677,9 @@ pub fn exec_ext(state: &mut FpState<'_>, insn: u32) -> u64 {
     let nbytes = state.read_v(rn).to_le_bytes();
     let mbytes = state.read_v(rm).to_le_bytes();
     let mut out = [0u8; 16];
-    for i in 0..datasize {
+    for (i, slot) in out.iter_mut().enumerate().take(datasize) {
         let src_i = i + imm4;
-        out[i] = if src_i < datasize {
+        *slot = if src_i < datasize {
             nbytes[src_i]
         } else {
             mbytes[src_i - datasize]

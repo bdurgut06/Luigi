@@ -1108,6 +1108,10 @@ impl Lifter {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "pair load/store needs two target regs, base, addressing mode, and immediate offset"
+    )]
     fn load_store_pair_fp(&mut self, size: u8, load: bool, rt: u8, rt2: u8, rn: u8, mode: PairMode, offset: i64) {
         let base = self.x(rn, true);
         let off = self.b.i64(offset as u64);
@@ -1478,7 +1482,7 @@ impl Lifter {
                     }
                     (0b00, 0b010) | (0b00, 0b011) => {
                         // SCVTF / UCVTF (int -> fp)
-                        let unsigned = (opcode & 1) as u32;
+                        let unsigned = opcode & 1;
                         let val = self.x(rn, false);
                         let imm = (rd as u32) | (ftype << 5) | (unsigned << 7) | ((sf as u32) << 8);
                         self.b.call_helper(HelperId::IntToFp as u16, imm, val, zero);
@@ -1492,7 +1496,7 @@ impl Lifter {
                             (0b10, 0b00) => 2u32, // M
                             _ => 3u32,            // Z
                         };
-                        let unsigned = (opcode & 1) as u32;
+                        let unsigned = opcode & 1;
                         let imm = (rn as u32) | (ftype << 5) | (rm_enc << 7) | (unsigned << 10) | ((sf as u32) << 11);
                         let res = self.b.call_helper(HelperId::FpToInt as u16, imm, zero, zero);
                         let res = if sf { res } else { self.b.trunc(res, Type::I32) };
@@ -1510,13 +1514,13 @@ impl Lifter {
                 let rd = (word & 31) as u8;
                 if matches!(opcode, 0b010 | 0b011) {
                     // SCVTF / UCVTF fixed-point
-                    let unsigned = (opcode & 1) as u32;
+                    let unsigned = opcode & 1;
                     let val = self.x(rn, false);
                     let imm = (rd as u32) | (ftype << 5) | (unsigned << 7) | ((sf as u32) << 8) | (fbits << 9);
                     self.b.call_helper(HelperId::IntToFp as u16, imm, val, zero);
                 } else {
                     // FCVTZS / FCVTZU fixed-point
-                    let unsigned = (opcode & 1) as u32;
+                    let unsigned = opcode & 1;
                     let imm = (rn as u32)
                         | (ftype << 5)
                         | (3u32 << 7) // RZ
