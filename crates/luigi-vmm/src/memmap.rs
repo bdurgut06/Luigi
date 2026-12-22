@@ -18,6 +18,8 @@ pub struct MappedRegion {
     pub x86_gpa: u64,
     pub slot: u32,
     pub readonly: bool,
+    /// KVM tracks guest writes to this region (see `ExternalMachine::set_dirty_log`).
+    pub dirty_log: bool,
 }
 
 /// Tracks up to [`MAX_RAM_REGIONS`] dynamic memory regions registered by an external VMM (e.g. QEMU).
@@ -75,9 +77,17 @@ impl MemMap {
             x86_gpa,
             slot,
             readonly,
+            dirty_log: false,
         };
         self.regions.push(region);
         Ok(region)
+    }
+
+    /// Finds the region matching `(guest_pa, size)` exactly.
+    pub fn find_mut(&mut self, guest_pa: u64, size: u64) -> Option<&mut MappedRegion> {
+        self.regions
+            .iter_mut()
+            .find(|r| r.guest_pa == guest_pa && r.size == size)
     }
 
     /// Removes the region matching `(guest_pa, size)` (or matching `guest_pa` if `size == 0`).

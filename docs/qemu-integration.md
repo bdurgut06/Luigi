@@ -26,10 +26,12 @@ as QEMU requires for new files. It implements:
 | `AccelClass::init_machine` | `luigi_vm_create()` + memory listener registration |
 | `AccelOpsClass::create_vcpu_thread` | vCPU thread → `luigi_vcpu_create()` + run loop |
 | memory listener `region_add/del` | `luigi_mem_map()` / `luigi_mem_unmap()` |
+| memory listener `log_start/stop/sync` | `luigi_mem_set_dirty_log()` / `luigi_mem_get_dirty_log()` (framebuffers, migration) |
+| VM state change handler | `luigi_vm_set_clock_running()`: the guest counter stops while the VM is paused |
+| refused MMIO, sysreg and PSCI exits | `luigi_vcpu_fail_exit()`: raises an external abort or UNDEF in the guest |
 | `cpu_synchronize_state` / `post_reset` / `post_init` | `luigi_vcpu_get_state()` / `luigi_vcpu_set_state()` ↔ `CPUARMState` |
 | IRQ/FIQ line changes from the GIC | `luigi_vcpu_set_irq()` |
 | `kick_vcpu_thread` | `luigi_vcpu_kick()` |
-| migration dirty log | `luigi_mem_dirty_log()` |
 | gdbstub (later) | `luigi_vcpu_set_breakpoint()`, single-step |
 
 ## 2. C ABI (`luigi-ffi`)
@@ -38,19 +40,23 @@ as QEMU requires for new files. It implements:
   and versioned with `LUIGI_ABI_VERSION`.
 - Opaque handles (`LuigiVm*`, `LuigiVcpu*`), plain C structs for register state, and integer error codes. No Rust
   types or panics cross the boundary (`catch_unwind` at every entry point, `panic = "abort"` in release).
-- QEMU provides **callbacks** at VM creation: MMIO, sysreg (`ICC_*`), PSCI, log.
+- There are no callbacks: `luigi_vcpu_run()` returns a `LuigiExit` for MMIO, sysreg (`ICC_*`) and PSCI. QEMU answers
+  with `luigi_vcpu_complete_exit()` or `luigi_vcpu_fail_exit()` and runs the vCPU again.
+- The register state is only precise after a `KICK` or `WFI` exit and after a reset. In the middle of any other exit,
+  complete it, call `luigi_vcpu_kick()` and run until the `KICK` exit first. The QEMU shim does this before it stops a
+  vCPU or runs queued work on it.
 
 ```c
-typedef struct LuigiCallbacks {
-    int  (*mmio_access)(void *opaque, uint64_t pa, void *data, unsigned size, bool is_write);
-    int  (*sysreg_access)(void *opaque, uint32_t vcpu, uint32_t encoding, uint64_t *val, bool is_write);
-    void (*log)(void *opaque, int level, const char *msg);
-} LuigiCallbacks;
-
-LuigiVm   *luigi_vm_create(const LuigiVmConfig *cfg, const LuigiCallbacks *cb, void *opaque);
-int        luigi_mem_map(LuigiVm *vm, uint64_t guest_pa, void *host_va, uint64_t size, uint32_t flags);
+LuigiVm   *luigi_vm_create(const LuigiVmConfig *cfg);
+int        luigi_mem_map(LuigiVm *vm, uint64_t guest_pa, uint8_t *host_va, uint64_t size, uint32_t flags);
+int        luigi_mem_set_dirty_log(LuigiVm *vm, uint64_t guest_pa, uint64_t size, bool enable);
+int        luigi_mem_get_dirty_log(LuigiVm *vm, uint64_t guest_pa, uint64_t size,
+                                   uint64_t *bitmap, size_t words);     /* fetches and clears */
+int        luigi_vm_set_clock_running(LuigiVm *vm, bool running);       /* while no vCPU runs */
 LuigiVcpu *luigi_vcpu_create(LuigiVm *vm, uint32_t index);
 int        luigi_vcpu_run(LuigiVcpu *vcpu, LuigiExit *exit);   /* returns when QEMU must act */
+int        luigi_vcpu_complete_exit(LuigiVcpu *vcpu, uint64_t value);
+int        luigi_vcpu_fail_exit(LuigiVcpu *vcpu, uint64_t esr);  /* the guest takes an exception */
 void       luigi_vcpu_set_irq(LuigiVcpu *vcpu, bool irq, bool fiq);
 void       luigi_vcpu_kick(LuigiVcpu *vcpu);
 ```
@@ -64,20 +70,34 @@ QEMU for MMIO, sysreg, PSCI, WFI and shutdown.
 - **GIC CPU interface** (`ICC_*` system registers) initially exits to QEMU's existing CPU-interface code, as `hvf`
   does. Moving hot registers into the stub is Q6, decided later.
 - **Generic timer:** implemented by Luigi. `CNTVCT_EL0`/`CNTPCT_EL0` are computed from the TSC inside the VM
-  (scaled to the advertised `CNTFRQ_EL0`). Expiry is tracked on the host (timerfd per vCPU), and the timer PPI (27
-  virtual, 30 physical) is asserted into QEMU's GIC.
+  (scaled to the advertised `CNTFRQ_EL0`). The QEMU shim tracks expiry with a `QEMU_CLOCK_VIRTUAL` timer per vCPU and
+  asserts the timer PPI (27 virtual, 30 physical) into QEMU's GIC. Both the counter and that clock stop while the VM is
+  paused.
 - **PSCI** (`HVC` conduit on `virt`): `CPU_ON`, `CPU_OFF`, `SYSTEM_RESET`, `SYSTEM_OFF`, `PSCI_VERSION` and `FEATURES`
-  map to QEMU's existing paths.
+  map to QEMU's existing paths. `CPU_ON` returns NOT_SUPPORTED until M7. A call through the other conduit is UNDEFINED,
+  and a non-zero immediate returns NOT_SUPPORTED.
 
 ## 4. CPU model
 
 - `-cpu max`: the ID registers advertise exactly what Luigi implements (for example `ASIDBits = 8`, `CSV3 = 1`,
   no FEAT_LVA/HAFDBS/MTE/SVE, `CTR_EL0.DIC = 0`), so guests never pick unsupported paths.
+- This is Luigi's one fixed baseline, not QEMU's TCG `max`. Every other `-cpu` model is rejected with an error. `-cpu max`
+  is the default on `virt`, and `-cpu max,cntfrq=<Hz>` sets the counter frequency (default 62.5 MHz).
 - Features the host cannot accelerate are emulated in helpers or hidden, as configured.
 
-## 5. libvirt and virt-manager (research for Q5)
+## 5. Accelerator properties
 
-### 5.1 How libvirt picks the accelerator today
+`-accel luigi,max-insns=1,opt=off` isolates JIT stages when debugging:
+
+| Property | Default | Meaning |
+|---|---|---|
+| `max-insns` | 64 | Maximum number of guest instructions per translated block |
+| `opt` | on | Run the IR optimization passes |
+| `max-regs` | 0 | Number of host registers for the register allocator (0 = all) |
+
+## 6. libvirt and virt-manager (research for Q5)
+
+### 6.1 How libvirt picks the accelerator today
 
 From libvirt master (`src/qemu/qemu_command.c`, `qemuBuildAccelCommandLine`):
 
@@ -89,7 +109,7 @@ From libvirt master (`src/qemu/qemu_command.c`, `qemuBuildAccelCommandLine`):
 - `hvf` support was added as a dedicated domain type in a ~18–20 patch series (2018 proposal, merged in 2022). That
   is the size of work a `luigi` type would need.
 
-### 5.2 What does not work: passing `-accel luigi` through
+### 6.2 What does not work: passing `-accel luigi` through
 
 - `<qemu:commandline><qemu:arg value='-accel'/><qemu:arg value='luigi'/>` adds a **second** `-accel` after
   libvirt's `-accel tcg`. QEMU tries accelerators **in order** and uses the first one that initializes, so TCG
@@ -98,7 +118,7 @@ From libvirt master (`src/qemu/qemu_command.c`, `qemuBuildAccelCommandLine`):
 - `<qemu:capabilities>` only flips libvirt's internal feature flags. It is meant for experiments and cannot change
   the accelerator string.
 
-### 5.3 What works
+### 6.3 What works
 
 **Phase 1 (no libvirt changes): an environment opt-in in the Luigi-patched QEMU.**
 The Luigi QEMU patch accepts `LUIGI_REPLACE_TCG=1`: when set and the target is aarch64, a requested `tcg`
@@ -142,7 +162,7 @@ phase 2 can live as out-of-tree patches, which are larger to maintain than phase
 **Recommendation:** ship phase 1 with M6/M9. Decide on QEMU upstreaming (Q7) once Luigi boots Linux reliably, and
 only then start phase 2.
 
-### 5.4 Sources
+### 6.4 Sources
 
 - libvirt `qemu_command.c` / `qemu_capabilities.c` / `domain_conf.h` (master): https://gitlab.com/libvirt/libvirt
 - libvirt QEMU driver docs (passthrough, `qemu:env`, `qemu:capabilities`): https://libvirt.org/drvqemu.html
@@ -154,7 +174,7 @@ only then start phase 2.
   https://patchew.org/QEMU/20251009075026.505715-1-pbonzini@redhat.com/20251009075026.505715-14-pbonzini@redhat.com
 - virt-manager: https://github.com/virt-manager/virt-manager (`virtinst/capabilities.py`, `virtManager/createvm.py`)
 
-## 6. Compatibility checklist
+## 7. Compatibility checklist
 
 - [ ] Boots UEFI (EDK2 `QEMU_EFI.fd`) and direct `-kernel` Linux
 - [ ] virtio-blk, virtio-net, virtio-gpu, virtio-rng, virtio-console over PCIe and MMIO

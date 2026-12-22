@@ -14,10 +14,10 @@ pub enum ExitCmd {
     /// Request translation of `exit_arg[0]` (guest PC), `exit_arg[1]` (`el`).
     Translate = 1,
     /// MMIO access: `arg[0]` = pa, `arg[1]` = size, `arg[2]` = is_write, `arg[3]` = value;
-    /// response `res[0]` = read value.
+    /// response `res[0]` = read value, `res[1] != 0` = raise a synchronous external abort instead.
     Mmio = 2,
     /// `HVC #imm`: `arg[0]` = imm, `arg[1]` = pc. Host may modify `VcpuContext` regs.
-    /// `res[0] == 0` resume, `1` stop VM cleanly.
+    /// `res[0]` = [`CALL_RESUME`], [`CALL_STOP`] or [`CALL_UNDEF`].
     Hvc = 3,
     /// `SMC #imm`: same convention as `Hvc`.
     Smc = 4,
@@ -28,7 +28,8 @@ pub enum ExitCmd {
     /// `WFI` / `WFE`: `arg[0]` = deadline in ns (`u64::MAX` if no timer armed).
     Wfi = 7,
     /// Forwarded system register access (e.g., GIC `ICC_*`):
-    /// `arg[0]` = sysreg encoding, `arg[1]` = is_write, `arg[2]` = value; `res[0]` = read value.
+    /// `arg[0]` = sysreg encoding, `arg[1]` = is_write, `arg[2]` = value, `arg[3]` = `Rt`; `res[0]` = read value,
+    /// `res[1] != 0` = refuse the access and take a synchronous exception with `ESR_EL1 = res[1]`.
     SysReg = 8,
     /// Code invalidation (`IC IVAU` / `IC IALLU`): `arg[0]` = all (1) or single PA (0), `arg[1]` = PA.
     Invalidate = 9,
@@ -90,6 +91,20 @@ pub const PSTATE_NZCV_MASK: u64 = 0xF000_0000;
 pub const TRANSLATE_OK: u64 = 0;
 pub const TRANSLATE_INSN_ABORT: u64 = 1;
 pub const TRANSLATE_ERROR: u64 = 2;
+
+/// `exit_res[0]` values for `ExitCmd::Hvc` / `ExitCmd::Smc`: resume after the instruction, stop the VM cleanly, or
+/// take an Undefined Instruction exception on it.
+pub const CALL_RESUME: u64 = 0;
+pub const CALL_STOP: u64 = 1;
+pub const CALL_UNDEF: u64 = 2;
+
+/// `VcpuPrivState::physmap_dirty` bits: re-copy the shared window entries, and drop every guest shadow mapping
+/// (needed after an unmap, because shadow leaves may still point at the removed region).
+pub const PHYSMAP_SYNC: u32 = 1 << 0;
+pub const PHYSMAP_FLUSH: u32 = 1 << 1;
+
+/// `ESR_EL1` for an Undefined Instruction exception: EC = 0x00 (Unknown reason), IL = 1.
+pub const ESR_UNDEF: u64 = 1 << 25;
 
 /// Software TLB entry for `LDTR`/`STTR` at EL1 (256 entries = 4 KiB).
 #[repr(C)]
@@ -246,11 +261,13 @@ pub struct VcpuPrivState {
     pub trap_brk_to_host: u8,
     /// Non-zero to forward `HVC` to the host (always 1 in harness / PSCI).
     pub trap_hvc_to_host: u8,
-    /// Non-zero when host mapped/unmapped RAM regions and shadow roots must resync `PDPT[0..128]`.
+    /// `PHYSMAP_*` bits set when the host mapped or unmapped RAM regions.
     pub physmap_dirty: AtomicU32,
     /// `OSLAR_EL1.OSLK` latch bit.
     pub oslk: u32,
-    pub _cfg_pad: [u8; 6],
+    /// Bumped by the host whenever the code cache is reset, so the stub drops chain records into the old code.
+    pub jit_epoch: AtomicU32,
+    pub _cfg_pad: [u8; 2],
 
     // ---- Saved ring-0 RSP while running ring-3 EL0 code ----
     pub el0_saved_rsp: u64,
@@ -293,6 +310,7 @@ pub struct VcpuPrivState {
     pub afsr1_el1: u64,
     pub amair_el1: u64,
     pub csselr_el1: u64,
+    pub mdscr_el1: u64,
     pub cntfrq_el0: u64,
     pub cntkctl_el1: u64,
     pub cntvoff_el2: u64,
@@ -453,7 +471,7 @@ pub mod sysreg {
     pub const CNTV_CTL_EL0: u16 = enc(3, 3, 14, 3, 1);
     pub const CNTV_CVAL_EL0: u16 = enc(3, 3, 14, 3, 2);
 
-    // Debug/MDSCR stub (read 0 / ignore write).
+    // Debug registers. `MDSCR_EL1` is stored but has no effect; the others read 0 / ignore writes.
     pub const MDSCR_EL1: u16 = enc(2, 0, 0, 2, 2);
     pub const OSLAR_EL1: u16 = enc(2, 0, 1, 0, 4);
     pub const OSLSR_EL1: u16 = enc(2, 0, 1, 1, 4);

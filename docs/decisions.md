@@ -140,7 +140,7 @@ Full analysis: [memory §4](memory-and-mmu.md#4-privilege--permission-mapping-de
 (ring 3 vs. an EL0-at-ring-0 option), and the exhaustive tests that the window is unreachable.
 
 ### P-2: libvirt/virt-manager integration (former Q5)
-Research and plan: [QEMU integration §5](qemu-integration.md#5-libvirt-and-virt-manager-research-for-q5).
+Research and plan: [QEMU integration §6](qemu-integration.md#6-libvirt-and-virt-manager-research-for-q5).
 - Passing `-accel luigi` through libvirt **does not work** (libvirt always emits its own `-accel tcg` first, and
   QEMU uses the first accelerator that initializes).
 - **Phase 1:** the Luigi-patched QEMU honours `LUIGI_REPLACE_TCG=1`, set per domain with libvirt's `<qemu:env>`.

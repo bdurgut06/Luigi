@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, Once};
 
 use luigi_jit::Context;
 use luigi_mmu::proto::{
-    ExitCmd, FEAT_FSGSBASE, FEAT_INVPCID, FEAT_PCID, FEAT_SMEP, LUIGI_EXIT_PORT, PSTATE_DAIF_MASK, PSTATE_EL1H,
-    PSTATE_NZCV_MASK, RAM_FLAG_READONLY, RamRegion, VcpuPrivState, sysreg,
+    CALL_UNDEF, ESR_UNDEF, ExitCmd, FEAT_FSGSBASE, FEAT_INVPCID, FEAT_PCID, FEAT_SMEP, LUIGI_EXIT_PORT, PHYSMAP_FLUSH,
+    PHYSMAP_SYNC, PSTATE_DAIF_MASK, PSTATE_EL1H, PSTATE_NZCV_MASK, RAM_FLAG_READONLY, RamRegion, VcpuPrivState, sysreg,
 };
 use luigi_mmu::views::{
     CODE_EL1_SIZE, CODE_GPA_BASE, CODE_RW_SIZE, CTRL_GPA_BASE, CTRL_OFF_CTX, CTRL_OFF_PRIV, CTRL_OFF_PT_POOL,
@@ -15,8 +15,11 @@ use luigi_mmu::views::{
 };
 
 use crate::jit_service::JitService;
-use crate::kvm::{KVM_MEM_READONLY, Kvm, KvmExit, KvmRegs, KvmSegment, KvmUserspaceMemoryRegion, KvmXcr, KvmXcrs, Vcpu, Vm};
-use crate::memmap::MemMap;
+use crate::kvm::{
+    KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, Kvm, KvmExit, KvmRegs, KvmSegment, KvmUserspaceMemoryRegion, KvmXcr,
+    KvmXcrs, Vcpu, Vm,
+};
+use crate::memmap::{MappedRegion, MemMap};
 use crate::pagetable::{self, HOST_PT_POOL_PAGES};
 use crate::{MmapBuf, STUB_IMAGE, VmmError, code_seg, data_seg, elf};
 
@@ -51,6 +54,15 @@ pub struct VcpuState {
     pub cntp_ctl_el0: u64,
     pub cntp_cval_el0: u64,
     pub cntfrq_el0: u64,
+    pub contextidr_el1: u64,
+    pub par_el1: u64,
+    pub amair_el1: u64,
+    pub afsr0_el1: u64,
+    pub afsr1_el1: u64,
+    pub csselr_el1: u64,
+    pub cntkctl_el1: u64,
+    pub mdscr_el1: u64,
+    pub oslsr_el1: u64,
 }
 
 /// Reason [`ExternalMachine::run_until_exit`] returned control to the external VMM.
@@ -64,6 +76,7 @@ pub enum VmmExit {
     },
     Sysreg {
         reg: u16,
+        rt: u8,
         is_write: bool,
         val: u64,
     },
@@ -94,8 +107,8 @@ pub enum VmmExit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingExit {
-    MmioRead,
-    SysregRead,
+    Mmio,
+    Sysreg,
     Psci,
 }
 
@@ -206,6 +219,8 @@ pub struct ExternalMachine {
     features: u64,
     cntfrq_hz: u64,
     pending_exit: Option<PendingExit>,
+    /// Host TSC at which the guest counter was frozen by [`ExternalMachine::set_clock_running`].
+    clock_stopped_at: Option<u64>,
     kick_state: Arc<Mutex<Option<KickTargets>>>,
 }
 
@@ -352,6 +367,7 @@ impl ExternalMachine {
             features,
             cntfrq_hz: config.cntfrq_hz,
             pending_exit: None,
+            clock_stopped_at: None,
             kick_state,
         };
 
@@ -509,10 +525,24 @@ impl ExternalMachine {
         if ps.tsc_freq_hz == 0 {
             return 0;
         }
-        // SAFETY: `rdtsc` is always available on x86-64.
-        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let tsc = self.clock_stopped_at.unwrap_or_else(host_tsc);
         let delta = tsc.wrapping_sub(ps.tsc_boot) as u128;
         ((delta * ps.cntfrq_el0 as u128) / ps.tsc_freq_hz as u128) as u64
+    }
+
+    /// Freezes or resumes the guest counter (`CNTPCT_EL0`/`CNTVCT_EL0`), so that guest time does not advance while
+    /// the VMM has the machine paused. Must not be called while the vCPU runs. Repeated calls have no effect.
+    pub fn set_clock_running(&mut self, running: bool) {
+        match (running, self.clock_stopped_at) {
+            (false, None) => self.clock_stopped_at = Some(host_tsc()),
+            (true, Some(stopped_at)) => {
+                let paused = host_tsc().wrapping_sub(stopped_at);
+                let ps = self.priv_state_mut();
+                ps.tsc_boot = ps.tsc_boot.wrapping_add(paused);
+                self.clock_stopped_at = None;
+            }
+            _ => {}
+        }
     }
 
     pub fn context(&self) -> &Context {
@@ -550,15 +580,9 @@ impl ExternalMachine {
         let region = self
             .memmap
             .insert(guest_pa, host_va as usize, size, readonly)
-            .map_err(|e| VmmError::Elf(e.into()))?;
+            .map_err(|e| VmmError::Invalid(e.into()))?;
 
-        let kvm_region = KvmUserspaceMemoryRegion {
-            slot: region.slot,
-            flags: if readonly { KVM_MEM_READONLY } else { 0 },
-            guest_phys_addr: region.x86_gpa,
-            memory_size: region.size,
-            userspace_addr: region.host_ptr as u64,
-        };
+        let kvm_region = kvm_region(&region);
         // SAFETY: caller guarantees `host_va` remains valid until unmapped or dropped.
         if let Err(e) = unsafe { self.vm.set_user_memory_region(&kvm_region) } {
             self.memmap.remove(region.guest_pa, region.size);
@@ -586,7 +610,7 @@ impl ExternalMachine {
             // SAFETY: removing the slot we just added on error rollback.
             let _ = unsafe { self.vm.set_user_memory_region(&empty) };
             self.memmap.remove(region.guest_pa, region.size);
-            VmmError::Elf(e.into())
+            VmmError::Invalid(e.into())
         })?;
         self.host_pt_used = new_used;
         self.sync_ram_regions_to_priv();
@@ -596,9 +620,7 @@ impl ExternalMachine {
     /// Unmaps a previously mapped guest physical memory region.
     pub fn unmap_memory(&mut self, guest_pa: u64, size: u64) -> Result<(), VmmError> {
         let Some(region) = self.memmap.remove(guest_pa, size) else {
-            return Err(VmmError::Elf(format!(
-                "no mapped region at guest_pa={guest_pa:#x} size={size:#x}"
-            )));
+            return Err(no_region(guest_pa, size));
         };
 
         let new_used = pagetable::unmap_physmap_region(
@@ -609,7 +631,7 @@ impl ExternalMachine {
             region.guest_pa,
             region.size,
         )
-        .map_err(|e| VmmError::Elf(e.into()))?;
+        .map_err(|e| VmmError::Invalid(e.into()))?;
         self.host_pt_used = new_used;
 
         let empty = KvmUserspaceMemoryRegion {
@@ -623,7 +645,46 @@ impl ExternalMachine {
         unsafe { self.vm.set_user_memory_region(&empty)? };
 
         self.sync_ram_regions_to_priv();
-        self.flush_jit();
+        // Shadow leaves may still map the region, and the vCPU may be stopped inside a block (e.g. an MMIO exit).
+        self.priv_state()
+            .physmap_dirty
+            .fetch_or(PHYSMAP_FLUSH, Ordering::AcqRel);
+        self.request_jit_flush();
+        Ok(())
+    }
+
+    /// Starts or stops tracking guest writes to the mapped region `[guest_pa, guest_pa + size)`.
+    pub fn set_dirty_log(&mut self, guest_pa: u64, size: u64, enable: bool) -> Result<(), VmmError> {
+        let region = self
+            .memmap
+            .find_mut(guest_pa, size)
+            .ok_or_else(|| no_region(guest_pa, size))?;
+        if region.dirty_log == enable {
+            return Ok(());
+        }
+        let updated = MappedRegion {
+            dirty_log: enable,
+            ..*region
+        };
+        // SAFETY: only the flags of an existing slot change; its host mapping stays the same.
+        unsafe { self.vm.set_user_memory_region(&kvm_region(&updated))? };
+        *region = updated;
+        Ok(())
+    }
+
+    /// Fetches and clears the dirty bitmap (one bit per 4 KiB page, little-endian `u64` words) of the mapped region
+    /// `[guest_pa, guest_pa + size)`. Dirty logging must be enabled for it.
+    pub fn get_dirty_log(&mut self, guest_pa: u64, size: u64, bitmap: &mut [u64]) -> Result<(), VmmError> {
+        let region = *self
+            .memmap
+            .find_mut(guest_pa, size)
+            .ok_or_else(|| no_region(guest_pa, size))?;
+        if !region.dirty_log {
+            return Err(VmmError::Invalid(format!(
+                "dirty logging is off for guest_pa={guest_pa:#x} size={size:#x}"
+            )));
+        }
+        self.vm.get_dirty_log(region.slot, region.size / 4096, bitmap)?;
         Ok(())
     }
 
@@ -645,14 +706,21 @@ impl ExternalMachine {
         for (i, r) in regions.iter().enumerate() {
             ps.ram_regions[i] = *r;
         }
-        ps.physmap_dirty.store(1, Ordering::Release);
+        ps.physmap_dirty.fetch_or(PHYSMAP_SYNC, Ordering::AcqRel);
     }
 
-    pub fn flush_jit(&mut self) {
+    /// Drops all translated code. Only for a vCPU that is about to restart; see [`Self::request_jit_flush`].
+    fn flush_jit(&mut self) {
         let ctrl = self.ctrl_mem.as_slice_mut();
         // SAFETY: disjoint offsets `CTRL_OFF_PRIV` vs lookup/fault tables inside `ctrl`.
         let ps = unsafe { &mut *(ctrl.as_mut_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
         self.jit.flush_all(ctrl, ps);
+    }
+
+    /// Makes the vCPU leave its current block early and translate everything it runs after that again.
+    fn request_jit_flush(&mut self) {
+        self.jit.request_flush(self.ctrl_mem.as_slice_mut());
+        self.context().request_stop();
     }
 
     pub fn set_irq_lines(&self, irq: bool, fiq: bool, timer_en_mask: u64) {
@@ -700,6 +768,15 @@ impl ExternalMachine {
             cntp_ctl_el0: ps.cntp_ctl_el0,
             cntp_cval_el0: ps.cntp_cval_el0,
             cntfrq_el0: ps.cntfrq_el0,
+            contextidr_el1: ps.contextidr_el1,
+            par_el1: ps.par_el1,
+            amair_el1: ps.amair_el1,
+            afsr0_el1: ps.afsr0_el1,
+            afsr1_el1: ps.afsr1_el1,
+            csselr_el1: ps.csselr_el1,
+            cntkctl_el1: ps.cntkctl_el1,
+            mdscr_el1: ps.mdscr_el1,
+            oslsr_el1: OSLSR_OSLM | ((ps.oslk as u64 & 1) << 1),
         }
     }
 
@@ -744,9 +821,19 @@ impl ExternalMachine {
         if state.cntfrq_el0 != 0 {
             ps.cntfrq_el0 = state.cntfrq_el0;
         }
+        ps.contextidr_el1 = state.contextidr_el1;
+        ps.par_el1 = state.par_el1;
+        ps.amair_el1 = state.amair_el1;
+        ps.afsr0_el1 = state.afsr0_el1;
+        ps.afsr1_el1 = state.afsr1_el1;
+        ps.csselr_el1 = state.csselr_el1;
+        ps.cntkctl_el1 = state.cntkctl_el1;
+        ps.mdscr_el1 = state.mdscr_el1;
+        ps.oslk = ((state.oslsr_el1 >> 1) & 1) as u32;
         if needs_flush {
-            ps.physmap_dirty.store(1, Ordering::Release);
-            self.flush_jit();
+            ps.physmap_dirty
+                .fetch_or(PHYSMAP_SYNC | PHYSMAP_FLUSH, Ordering::AcqRel);
+            self.request_jit_flush();
         }
     }
 
@@ -790,6 +877,11 @@ impl ExternalMachine {
         ps.tpidrro_el0 = 0;
         ps.tpidr_el1 = 0;
         ps.par_el1 = 0;
+        ps.amair_el1 = 0;
+        ps.afsr0_el1 = 0;
+        ps.afsr1_el1 = 0;
+        ps.csselr_el1 = 0;
+        ps.mdscr_el1 = 0;
         ps.cntfrq_el0 = cntfrq;
         ps.cntkctl_el1 = 0;
         ps.cntv_ctl_el0 = 0;
@@ -800,7 +892,7 @@ impl ExternalMachine {
         ps.irq_pending.store(0, Ordering::Release);
         ps.host_stop.store(0, Ordering::Release);
         ps.pt_pool_used = HOST_PT_POOL_PAGES;
-        ps.physmap_dirty.store(1, Ordering::Release);
+        ps.physmap_dirty.fetch_or(PHYSMAP_SYNC, Ordering::AcqRel);
 
         self.flush_jit();
 
@@ -834,13 +926,27 @@ impl ExternalMachine {
 
     /// Provides the host's response value for the last exit (MMIO read, sysreg read, or PSCI stop flag).
     pub fn complete_exit(&mut self, value: u64) {
-        if let Some(kind) = self.pending_exit.take() {
-            match kind {
-                PendingExit::MmioRead | PendingExit::SysregRead | PendingExit::Psci => {
-                    self.priv_state_mut().exit_res[0] = value;
-                }
-            }
+        if self.pending_exit.take().is_some() {
+            self.priv_state_mut().exit_res[0] = value;
         }
+    }
+
+    /// Refuses the last exit instead of completing it, so that the guest takes an exception on that instruction:
+    ///
+    /// - MMIO: a synchronous external abort (`esr` is ignored).
+    /// - System register: a synchronous exception with `ESR_EL1 = esr`, or Undefined Instruction if `esr == 0`.
+    /// - `HVC`/`SMC`: Undefined Instruction (`esr` is ignored).
+    pub fn fail_exit(&mut self, esr: u64) -> Result<(), VmmError> {
+        let Some(kind) = self.pending_exit.take() else {
+            return Err(VmmError::Invalid("no exit is waiting for a response".into()));
+        };
+        let res = &mut self.priv_state_mut().exit_res;
+        match kind {
+            PendingExit::Mmio => res[1] = 1,
+            PendingExit::Sysreg => res[1] = if esr == 0 { ESR_UNDEF } else { esr },
+            PendingExit::Psci => res[0] = CALL_UNDEF,
+        }
+        Ok(())
     }
 
     /// Runs the vCPU until an external exit event occurs (handling `Translate`, `Invalidate`, and `TraceFlush`
@@ -864,6 +970,16 @@ impl ExternalMachine {
         result
     }
 
+    /// Makes the stub exit with `Stop` at the next block boundary, reported as [`VmmExit::Kick`].
+    fn request_kick_exit(&self) {
+        let mut guard = self.kick_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = guard.as_mut() {
+            t.kicked = true;
+        }
+        self.priv_state().host_stop.store(1, Ordering::Release);
+        self.context().request_stop();
+    }
+
     fn take_kicked(&self) -> bool {
         let mut guard = self.kick_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = guard.as_mut() {
@@ -878,10 +994,10 @@ impl ExternalMachine {
         loop {
             match self.vcpu.run()? {
                 KvmExit::Intr => {
-                    self.priv_state().host_stop.store(0, Ordering::Release);
-                    self.context().clear_stop();
-                    self.take_kicked();
-                    return Ok(VmmExit::Kick);
+                    // The signal can land in the middle of a block, where guest registers still live in host
+                    // registers. Keep going to the next block boundary (`Stop` below), so that the VMM always sees a
+                    // consistent state.
+                    self.request_kick_exit();
                 }
                 KvmExit::IoOut {
                     port: LUIGI_EXIT_PORT,
@@ -923,7 +1039,7 @@ impl ExternalMachine {
                             let size = ps.exit_arg[1] as u8;
                             let is_write = ps.exit_arg[2] != 0;
                             let val = ps.exit_arg[3];
-                            self.pending_exit = if is_write { None } else { Some(PendingExit::MmioRead) };
+                            self.pending_exit = Some(PendingExit::Mmio);
                             return Ok(VmmExit::Mmio {
                                 pa,
                                 size,
@@ -936,8 +1052,9 @@ impl ExternalMachine {
                             let reg = ps.exit_arg[0] as u16;
                             let is_write = ps.exit_arg[1] != 0;
                             let val = ps.exit_arg[2];
-                            self.pending_exit = if is_write { None } else { Some(PendingExit::SysregRead) };
-                            return Ok(VmmExit::Sysreg { reg, is_write, val });
+                            let rt = ps.exit_arg[3] as u8;
+                            self.pending_exit = Some(PendingExit::Sysreg);
+                            return Ok(VmmExit::Sysreg { reg, rt, is_write, val });
                         }
                         ExitCmd::Hvc => {
                             let ps = self.priv_state();
@@ -1007,6 +1124,35 @@ impl ExternalMachine {
                 other => return Err(VmmError::UnexpectedExit(other)),
             }
         }
+    }
+}
+
+/// `OSLSR_EL1.OSLM` value for "OS lock implemented".
+const OSLSR_OSLM: u64 = 0x8;
+
+fn host_tsc() -> u64 {
+    // SAFETY: `rdtsc` is always available on x86-64.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+fn no_region(guest_pa: u64, size: u64) -> VmmError {
+    VmmError::Invalid(format!("no mapped region at guest_pa={guest_pa:#x} size={size:#x}"))
+}
+
+fn kvm_region(region: &MappedRegion) -> KvmUserspaceMemoryRegion {
+    let mut flags = 0;
+    if region.readonly {
+        flags |= KVM_MEM_READONLY;
+    }
+    if region.dirty_log {
+        flags |= KVM_MEM_LOG_DIRTY_PAGES;
+    }
+    KvmUserspaceMemoryRegion {
+        slot: region.slot,
+        flags,
+        guest_phys_addr: region.x86_gpa,
+        memory_size: region.size,
+        userspace_addr: region.host_ptr as u64,
     }
 }
 

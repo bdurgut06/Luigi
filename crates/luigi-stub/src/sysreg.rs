@@ -2,8 +2,9 @@
 //! and generic timer calculations.
 
 use luigi_mmu::proto::{
-    ExitCmd, PSTATE_D, PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H, PSTATE_EL1T, PSTATE_F, PSTATE_I, PSTATE_M_MASK,
-    PSTATE_NZCV_MASK, PSTATE_PAN, TRACE_EXCEPTION, TRACE_SYSREG, TRACE_TLBI, TraceEvent, VcpuPrivState, sysreg,
+    ESR_UNDEF, ExitCmd, PSTATE_D, PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H, PSTATE_EL1T, PSTATE_F, PSTATE_I,
+    PSTATE_M_MASK, PSTATE_NZCV_MASK, PSTATE_PAN, TRACE_EXCEPTION, TRACE_SYSREG, TRACE_TLBI, TraceEvent, VcpuPrivState,
+    sysreg,
 };
 use luigi_mmu::views::pa_to_physmap;
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, SCTLR_M, SCTLR_SPAN, par_el1, walk};
@@ -133,7 +134,7 @@ fn set_pc(priv_state: &VcpuPrivState, pc: u64) {
 fn sync_timer_to_host(priv_state: &mut VcpuPrivState) {
     priv_state.exit_arg[0] = next_timer_wait_ns(priv_state);
     priv_state.exit_arg[2] = timer_ppi_mask(priv_state);
-    host_exit(ExitCmd::TimerSync);
+    host_exit(priv_state, ExitCmd::TimerSync);
 }
 
 #[inline]
@@ -196,6 +197,12 @@ pub fn take_exception(priv_state: &mut VcpuPrivState, vec_offset: u64, esr: u64,
     });
 }
 
+/// Takes an Undefined Instruction exception on the instruction at `pc`.
+pub fn take_undef(priv_state: &mut VcpuPrivState, pc: u64) {
+    let off = sync_vec_offset(priv_state);
+    take_exception(priv_state, off, ESR_UNDEF, pc);
+}
+
 /// Computes the vector offset for a synchronous exception or IRQ from the current EL.
 pub fn sync_vec_offset(priv_state: &VcpuPrivState) -> u64 {
     match priv_state.pstate & PSTATE_M_MASK {
@@ -251,6 +258,26 @@ fn trap_sysreg_undef(priv_state: &mut VcpuPrivState, pc: u64) {
     take_exception(priv_state, off, esr, pc);
 }
 
+/// Forwards a system register access to the host. Returns the read value (0 for writes), or `None` if the host
+/// refused the access and the exception it asked for was taken.
+fn forward_sysreg(priv_state: &mut VcpuPrivState, reg: u16, rt: u8, write: Option<u64>, pc: u64) -> Option<u64> {
+    priv_state.exit_arg[0] = reg as u64;
+    priv_state.exit_arg[1] = write.is_some() as u64;
+    priv_state.exit_arg[2] = write.unwrap_or(0);
+    priv_state.exit_arg[3] = rt as u64;
+    priv_state.exit_arg[4] = timer_ppi_mask(priv_state);
+    priv_state.exit_res[0] = 0;
+    priv_state.exit_res[1] = 0;
+    host_exit(priv_state, ExitCmd::SysReg);
+    let esr = priv_state.exit_res[1];
+    if esr != 0 {
+        let off = sync_vec_offset(priv_state);
+        take_exception(priv_state, off, esr, pc);
+        return None;
+    }
+    Some(priv_state.exit_res[0])
+}
+
 /// Handles `MRS Xt, sysreg` (non-NZCV).
 pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
     let reg = (imm >> 5) as u16;
@@ -262,12 +289,10 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
     }
 
     let val = if sysreg::is_icc(reg) {
-        priv_state.exit_arg[0] = reg as u64;
-        priv_state.exit_arg[1] = 0; // read
-        priv_state.exit_arg[2] = 0;
-        priv_state.exit_arg[4] = timer_ppi_mask(priv_state);
-        host_exit(ExitCmd::SysReg);
-        priv_state.exit_res[0]
+        let Some(val) = forward_sysreg(priv_state, reg, rt, None, pc) else {
+            return;
+        };
+        val
     } else {
         match reg {
             sysreg::MIDR_EL1 => priv_state.midr_el1,
@@ -367,7 +392,8 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 priv_state.cntp_cval_el0.wrapping_sub(read_cntpct(priv_state)) as i32 as i64 as u64
             }
             sysreg::OSLSR_EL1 => 0x8 | ((priv_state.oslk as u64 & 1) << 1),
-            sysreg::MDSCR_EL1 | sysreg::OSDLR_EL1 => 0,
+            sysreg::MDSCR_EL1 => priv_state.mdscr_el1,
+            sysreg::OSDLR_EL1 => 0,
             // Debug registers (op0=2, op1=0) and PMU registers (op0=3, crn=9) RAZ at EL1.
             r if ((r >> 14) & 3) == 2 && ((r >> 11) & 7) == 0 => 0,
             r if ((r >> 14) & 3) == 3 && ((r >> 7) & 0xF) == 9 => 0,
@@ -401,12 +427,9 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
 
     let val = read_x(priv_state, rt);
     if sysreg::is_icc(reg) {
-        priv_state.exit_arg[0] = reg as u64;
-        priv_state.exit_arg[1] = 1; // write
-        priv_state.exit_arg[2] = val;
-        priv_state.exit_arg[4] = timer_ppi_mask(priv_state);
-        host_exit(ExitCmd::SysReg);
-        set_pc(priv_state, pc.wrapping_add(4));
+        if forward_sysreg(priv_state, reg, rt, Some(val), pc).is_some() {
+            set_pc(priv_state, pc.wrapping_add(4));
+        }
         return;
     }
 
@@ -555,7 +578,8 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             sync_timer_to_host(priv_state);
         }
         sysreg::OSLAR_EL1 => priv_state.oslk = (val & 1) as u32,
-        sysreg::MDSCR_EL1 | sysreg::ACTLR_EL1 => {}
+        sysreg::MDSCR_EL1 => priv_state.mdscr_el1 = val,
+        sysreg::ACTLR_EL1 => {}
         r if ((r >> 14) & 3) == 2 && ((r >> 11) & 7) == 0 => {}
         r if ((r >> 14) & 3) == 3 && ((r >> 7) & 0xF) == 9 => {}
         _ => {
@@ -765,7 +789,7 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             }
             priv_state.exit_arg[0] = is_all as u64;
             priv_state.exit_arg[1] = target_pa;
-            host_exit(ExitCmd::Invalidate);
+            host_exit(priv_state, ExitCmd::Invalidate);
         }
         // ---- DC ZVA (CRn = 7, CRm = 4, op1 = 3, op2 = 1) ----
         (7, 4) if op1 == 3 && op2 == 1 => {

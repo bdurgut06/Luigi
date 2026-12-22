@@ -11,8 +11,8 @@ use core::sync::atomic::Ordering;
 
 use luigi_helpers as _;
 use luigi_mmu::proto::{
-    ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, TRACE_TRANSLATE, TRANSLATE_INSN_ABORT, TRANSLATE_OK, TraceEvent,
-    VcpuPrivState,
+    CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, TRACE_TRANSLATE, TRANSLATE_INSN_ABORT,
+    TRANSLATE_OK, TraceEvent, VcpuPrivState,
 };
 use luigi_mmu::views::{EL0_HELPER_VA, KERNEL_GS_BASE, PRIV_VA, USER_GS_BASE, USER_TBI_MASK};
 
@@ -142,7 +142,7 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
 
     ps.exit_arg[0] = pc;
     ps.exit_arg[1] = el as u64;
-    arch::host_exit(ExitCmd::Translate);
+    arch::host_exit(ps, ExitCmd::Translate);
 
     let status = ps.exit_res[0];
     match status {
@@ -207,15 +207,16 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
     let mut next_code_va: Option<u64> = None;
 
     loop {
-        if ps.physmap_dirty.swap(0, Ordering::AcqRel) != 0 {
-            // SAFETY: single-vCPU stub with IF=0.
-            let shadow = unsafe { shadow::get() };
-            shadow.sync_window_pdpt();
-        }
+        // Clear `pending` before reading any request word. A kick stores its request first and `pending` second, so
+        // a kick that is missed below leaves `pending` set and the next block exits straight away.
+        ctx_clear_pending(ctx);
+
+        // SAFETY: single-vCPU stub with IF=0.
+        unsafe { shadow::get() }.apply_physmap_changes(ps);
 
         if ps.host_stop.swap(0, Ordering::AcqRel) != 0 {
             next_code_va = None;
-            arch::host_exit(ExitCmd::Stop);
+            arch::host_exit(ps, ExitCmd::Stop);
             continue;
         }
 
@@ -265,7 +266,6 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
             arch::wrgsbase(0);
         }
 
-        ctx_clear_pending(ctx);
         let run_status = if el == 0 {
             ctx_write_u64(ctx, CTX_LOOKUP, ps.el0_lookup_va);
             ctx_write_u64(ctx, CTX_EPILOGUE, ps.el0_epilogue_va);
@@ -301,11 +301,15 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         match reason {
             EXIT_CHAIN => {
                 let site = ctx_read_u64(ctx, CTX_CHAIN_SITE);
+                let epoch = shadow::jit_epoch();
                 if let Some(target_va) = resolve_block(ps, exit_pc, el) {
-                    // Only patch chains when the target stays in the same EL/view.
-                    // SAFETY: single-vCPU stub with IF=0.
-                    let shadow = unsafe { shadow::get() };
-                    shadow.patch_chain(site, target_va);
+                    // Only patch chains when the target stays in the same EL/view, and when translating it did not
+                    // reset the code cache (`site` would then point into new code).
+                    if shadow::jit_epoch() == epoch {
+                        // SAFETY: single-vCPU stub with IF=0.
+                        let shadow = unsafe { shadow::get() };
+                        shadow.patch_chain(site, target_va);
+                    }
                     next_code_va = Some(target_va);
                 }
             }
@@ -314,6 +318,8 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
             }
             EXIT_PENDING => {}
             EXIT_EXCEPTION => match exc_idx {
+                // `HVC` and `SMC` are always UNDEFINED at EL0, so user code can never reach PSCI.
+                EXC_HVC | EXC_SMC if el == 0 => sysreg::take_undef(ps, exit_pc),
                 EXC_SVC => {
                     let esr = (0x15u64 << 26) | (1 << 25) | (imm as u64 & 0xFFFF);
                     let off = sysreg::sync_vec_offset(ps);
@@ -324,12 +330,8 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                         ps.exit_arg[0] = imm as u64;
                         ps.exit_arg[1] = exit_pc;
                         ps.exit_arg[2] = sysreg::timer_ppi_mask(ps);
-                        arch::host_exit(ExitCmd::Hvc);
-                        if ps.exit_res[0] != 0 {
-                            arch::host_exit(ExitCmd::Stop);
-                        } else {
-                            ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
-                        }
+                        arch::host_exit(ps, ExitCmd::Hvc);
+                        finish_call(ps, ctx, exit_pc);
                     } else {
                         let esr = (0x16u64 << 26) | (1 << 25) | (imm as u64 & 0xFFFF);
                         let off = sysreg::sync_vec_offset(ps);
@@ -339,18 +341,14 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 EXC_SMC => {
                     ps.exit_arg[0] = imm as u64;
                     ps.exit_arg[1] = exit_pc;
-                    arch::host_exit(ExitCmd::Smc);
-                    if ps.exit_res[0] != 0 {
-                        arch::host_exit(ExitCmd::Stop);
-                    } else {
-                        ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
-                    }
+                    arch::host_exit(ps, ExitCmd::Smc);
+                    finish_call(ps, ctx, exit_pc);
                 }
                 EXC_BRK => {
                     if ps.trap_brk_to_host != 0 {
                         ps.exit_arg[0] = imm as u64;
                         ps.exit_arg[1] = exit_pc;
-                        arch::host_exit(ExitCmd::Brk);
+                        arch::host_exit(ps, ExitCmd::Brk);
                     } else {
                         let esr = (0x3Cu64 << 26) | (1 << 25) | (imm as u64 & 0xFFFF);
                         let off = sysreg::sync_vec_offset(ps);
@@ -360,26 +358,23 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 EXC_HLT => {
                     ps.exit_arg[0] = imm as u64;
                     ps.exit_arg[1] = exit_pc;
-                    arch::host_exit(ExitCmd::Hlt);
+                    arch::host_exit(ps, ExitCmd::Hlt);
                 }
-                EXC_UNDEF => {
-                    let esr = 1u64 << 25; // EC = 0x00 (Unknown reason), IL = 1
-                    let off = sysreg::sync_vec_offset(ps);
-                    sysreg::take_exception(ps, off, esr, exit_pc);
-                }
+                EXC_UNDEF => sysreg::take_undef(ps, exit_pc),
                 EXC_WFI => {
                     let irq_word = ps.irq_pending.load(Ordering::Acquire);
                     let external = (irq_word & 3) != 0;
                     let timer_en = ((irq_word >> 8) & 3) as u64;
                     let timer_pending = (sysreg::timer_ppi_mask(ps) & timer_en) != 0;
+                    // Step over the instruction first: the host may read or replace the state while the vCPU waits.
+                    ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
                     if !external && !timer_pending {
                         let wait_ns = sysreg::next_timer_wait_ns(ps);
                         ps.exit_arg[0] = wait_ns;
                         ps.exit_arg[1] = exit_pc;
                         ps.exit_arg[2] = sysreg::timer_ppi_mask(ps);
-                        arch::host_exit(ExitCmd::Wfi);
+                        arch::host_exit(ps, ExitCmd::Wfi);
                     }
-                    ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
                 }
                 EXC_INSN_ABORT => {
                     let ec: u64 = if el == 0 { 0x20 } else { 0x21 };
@@ -402,6 +397,15 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
             },
             _ => panic!("unknown exit reason {reason} at pc={exit_pc:#x}"),
         }
+    }
+}
+
+/// Applies the host's response to an `HVC`/`SMC` exit at `pc`.
+fn finish_call(ps: &mut VcpuPrivState, ctx: u64, pc: u64) {
+    match ps.exit_res[0] {
+        CALL_RESUME => ctx_write_u64(ctx, CTX_PC, pc.wrapping_add(4)),
+        CALL_UNDEF => sysreg::take_undef(ps, pc),
+        _ => arch::host_exit(ps, ExitCmd::Stop),
     }
 }
 
@@ -430,7 +434,7 @@ fn panic(info: &PanicInfo) -> ! {
     };
     let _ = write!(w, "{info}");
     ps.panic_len = w.len as u32;
-    arch::host_exit(ExitCmd::Panic);
+    arch::host_exit(ps, ExitCmd::Panic);
     loop {
         // SAFETY: `hlt` stops the vCPU after reporting the panic to the host.
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };

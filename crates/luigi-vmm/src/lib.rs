@@ -79,6 +79,8 @@ impl Default for MachineConfig {
 pub enum VmmError {
     Io(io::Error),
     Elf(String),
+    /// The VMM asked for something invalid, e.g. an unusable memory region.
+    Invalid(String),
     StubPanic(String),
     UnexpectedExit(KvmExit),
 }
@@ -88,6 +90,7 @@ impl fmt::Display for VmmError {
         match self {
             VmmError::Io(e) => write!(f, "KVM I/O error: {e}"),
             VmmError::Elf(e) => write!(f, "stub ELF error: {e}"),
+            VmmError::Invalid(msg) => write!(f, "{msg}"),
             VmmError::StubPanic(msg) => write!(f, "luigi-stub panic: {msg}"),
             VmmError::UnexpectedExit(exit) => write!(f, "unexpected KVM exit: {exit:?}"),
         }

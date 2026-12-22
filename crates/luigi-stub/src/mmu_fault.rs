@@ -9,7 +9,7 @@ use luigi_mmu::proto::{
     VcpuPrivState,
 };
 use luigi_mmu::views::{in_window, kernel_va_to_x86, pa_to_physmap, user_va_to_x86};
-use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, WalkFault, walk};
+use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, WalkFault, WalkFaultKind, walk};
 
 use crate::arch::{SEL_KERNEL_CS, SEL_KERNEL_DS, host_exit, rdtsc, read_cr2};
 use crate::shadow::{self, PhysmapReader};
@@ -66,14 +66,29 @@ fn reconstruct_va(frame: &TrapFrame, entry: &luigi_mmu::proto::FaultEntry) -> u6
         .wrapping_add(entry.disp as i64 as u64)
 }
 
-fn do_mmio(priv_state: &mut VcpuPrivState, pa: u64, size: u8, is_write: bool, val: u64) -> u64 {
+/// `DFSC` of a synchronous external abort that is not on a translation table walk.
+const FSC_EXTERNAL_ABORT: u32 = 0x10;
+/// `DFSC` of an atomic or exclusive access to memory that does not support it.
+const FSC_UNSUPPORTED_ATOMIC: u32 = 0x35;
+
+/// Forwards an MMIO access to the host. Returns the read value, or the `DFSC` to report if the access failed.
+fn do_mmio(priv_state: &mut VcpuPrivState, pa: u64, size: u8, is_write: bool, val: u64) -> Result<u64, u32> {
     priv_state.exit_arg[0] = pa;
     priv_state.exit_arg[1] = size as u64;
     priv_state.exit_arg[2] = is_write as u64;
     priv_state.exit_arg[3] = val;
     priv_state.exit_arg[4] = sysreg::timer_ppi_mask(priv_state);
-    host_exit(ExitCmd::Mmio);
-    priv_state.exit_res[0]
+    priv_state.exit_res[0] = 0;
+    priv_state.exit_res[1] = 0;
+    host_exit(priv_state, ExitCmd::Mmio);
+    // The access may have changed the memory map (e.g. flash switching modes), and the rest of this block must not
+    // use the old one.
+    // SAFETY: single-vCPU stub with IF=0.
+    unsafe { shadow::get() }.apply_physmap_changes(priv_state);
+    if priv_state.exit_res[1] != 0 {
+        return Err(FSC_EXTERNAL_ABORT);
+    }
+    Ok(priv_state.exit_res[0])
 }
 
 fn store_value_from_frame(frame: &TrapFrame, entry: &luigi_mmu::proto::FaultEntry) -> u64 {
@@ -130,16 +145,16 @@ fn inject_data_abort(
     va: u64,
     guest_pc: u64,
     is_write: bool,
-    fault: WalkFault,
+    fsc: u32,
 ) {
     let from_el = priv_state.active_el;
     let ec: u64 = if from_el == 0 { 0x24 } else { 0x25 };
-    let esr = (ec << 26) | (1 << 25) | ((is_write as u64) << 6) | (fault.fsc() as u64);
+    let esr = (ec << 26) | (1 << 25) | ((is_write as u64) << 6) | (fsc as u64);
     priv_state.far_el1 = va;
     priv_state.trace.push(TraceEvent {
         tsc: rdtsc(),
         kind: TRACE_MMU_FAULT,
-        extra: (fault.fsc() << 8) | ((is_write as u32) << 1) | (from_el as u32),
+        extra: (fsc << 8) | ((is_write as u32) << 1) | (from_el as u32),
         a: va,
         b: guest_pc,
     });
@@ -179,7 +194,7 @@ fn emulate_slow_access(
         let walk_res = match res {
             Ok(w) => w,
             Err(fault) => {
-                inject_data_abort(priv_state, frame, va, entry.guest_pc, is_write, fault);
+                inject_data_abort(priv_state, frame, va, entry.guest_pc, is_write, fault.fsc());
                 return;
             }
         };
@@ -207,15 +222,21 @@ fn emulate_slow_access(
                     va,
                     entry.guest_pc,
                     true,
-                    luigi_mmu::walk::WalkFault {
-                        kind: luigi_mmu::walk::WalkFaultKind::Alignment,
+                    WalkFault {
+                        kind: WalkFaultKind::Alignment,
                         level: 1,
-                    },
+                    }
+                    .fsc(),
                 );
                 return;
             }
             complete_atomic_physmap(frame, entry, walk_res.pa);
             frame.rip = entry.next_rip;
+            return;
+        }
+        if entry.atomic_op != FAULT_ATOMIC_NONE && !is_any_ram {
+            // Devices cannot do atomics, and this path would turn one into a plain (up to 16-byte) store.
+            inject_data_abort(priv_state, frame, va, entry.guest_pc, true, FSC_UNSUPPORTED_ATOMIC);
             return;
         }
 
@@ -227,12 +248,20 @@ fn emulate_slow_access(
                 let val = read_physmap(walk_res.pa, size);
                 finish_load(frame, entry, val);
             }
-        } else if is_write {
-            let val = store_value_from_frame(frame, entry);
-            do_mmio(priv_state, walk_res.pa, size, true, val);
         } else {
-            let val = do_mmio(priv_state, walk_res.pa, size, false, 0);
-            finish_load(frame, entry, val);
+            let out = if is_write {
+                store_value_from_frame(frame, entry)
+            } else {
+                0
+            };
+            match do_mmio(priv_state, walk_res.pa, size, is_write, out) {
+                Ok(val) if !is_write => finish_load(frame, entry, val),
+                Ok(_) => {}
+                Err(fsc) => {
+                    inject_data_abort(priv_state, frame, va, entry.guest_pc, is_write, fsc);
+                    return;
+                }
+            }
         }
         frame.rip = entry.next_rip;
         return;
@@ -254,7 +283,7 @@ fn emulate_slow_access(
         let walk_res = match res {
             Ok(w) => w,
             Err(fault) => {
-                inject_data_abort(priv_state, frame, bva, entry.guest_pc, is_write, fault);
+                inject_data_abort(priv_state, frame, bva, entry.guest_pc, is_write, fault.fsc());
                 return;
             }
         };
@@ -264,10 +293,14 @@ fn emulate_slow_access(
             } else {
                 val_in |= read_physmap(walk_res.pa, 1) << (i * 8);
             }
-        } else if is_write {
-            do_mmio(priv_state, walk_res.pa, 1, true, (val_out >> (i * 8)) & 0xFF);
         } else {
-            val_in |= (do_mmio(priv_state, walk_res.pa, 1, false, 0) & 0xFF) << (i * 8);
+            match do_mmio(priv_state, walk_res.pa, 1, is_write, (val_out >> (i * 8)) & 0xFF) {
+                Ok(val) => val_in |= (val & 0xFF) << (i * 8),
+                Err(fsc) => {
+                    inject_data_abort(priv_state, frame, bva, entry.guest_pc, is_write, fsc);
+                    return;
+                }
+            }
         }
     }
     if !is_write {
@@ -307,8 +340,9 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
             };
             // SAFETY: single-vCPU stub with IF=0.
             let shadow = unsafe { shadow::get() };
-            let (root, _) = shadow.active_root(false, 1, 0, 0);
+            let (root, pcid) = shadow.active_root(false, 1, 0, 0);
             shadow.map_leaf(root, va, gpa, !ro, false, false, false);
+            shadow.load_cr3(root, pcid);
             return; // Retry the faulting instruction natively!
         }
         // MMIO, ROM write, or cross-page boundary.
@@ -331,7 +365,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
     let walk_res = match res {
         Ok(w) => w,
         Err(fault) => {
-            inject_data_abort(priv_state, frame, va, entry.guest_pc, is_write, fault);
+            inject_data_abort(priv_state, frame, va, entry.guest_pc, is_write, fault.fsc());
             return;
         }
     };
@@ -377,8 +411,11 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
 
     // SAFETY: single-vCPU stub with IF=0.
     let shadow = unsafe { shadow::get() };
-    let (root, _) = shadow.active_root(true, el, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
+    let (root, pcid) = shadow.active_root(true, el, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
     shadow.map_leaf(root, x86_va, gpa, writable, el == 0, use_2m, el0_acc_in_kernel);
+    // A flush earlier in this block invalidates user root slots, so `active_root` may pick a different slot than the
+    // one that is loaded. Load it, or the retried access would keep faulting on the old root.
+    shadow.load_cr3(root, pcid);
     // Return to retry the guest load/store natively!
 }
 

@@ -2,7 +2,7 @@
 
 use core::arch::asm;
 
-use luigi_mmu::proto::{ExitCmd, FEAT_INVPCID, FEAT_PCID, LUIGI_EXIT_PORT};
+use luigi_mmu::proto::{ExitCmd, FEAT_INVPCID, FEAT_PCID, LUIGI_EXIT_PORT, VcpuPrivState};
 use luigi_mmu::views::{GDT_VA, IDT_VA, IST1_STACK_TOP_VA, IST2_STACK_TOP_VA, STUB_STACK_TOP_VA};
 
 // Segment selectors matching `init_gdt_tss`.
@@ -18,14 +18,19 @@ const IA32_FMASK: u32 = 0xC000_0084;
 const EFER_SCE: u64 = 1 << 0;
 
 /// Issues a synchronous hypercall exit to the host VMM via `out dx, al`.
+///
+/// The host reads and writes `priv_state` during the exit. Its address is passed to the `asm!` block so the compiler
+/// knows: without that, it may assume that nothing else touches the exclusively borrowed struct, and reuse values from
+/// before the exit (such as a stale `exit_res`) in optimized builds.
 #[inline]
-pub fn host_exit(cmd: ExitCmd) {
+pub fn host_exit(priv_state: &mut VcpuPrivState, cmd: ExitCmd) {
     // SAFETY: `LUIGI_EXIT_PORT` is handled exclusively by the host VMM as our hypercall channel.
     unsafe {
         asm!(
             "out dx, al",
             in("dx") LUIGI_EXIT_PORT,
             in("al") cmd as u8,
+            in("rsi") core::ptr::from_mut(priv_state),
             options(nostack, preserves_flags),
         );
     }

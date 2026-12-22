@@ -2,8 +2,8 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use luigi_mmu::proto::{FEAT_PCID, VcpuPrivState};
-use luigi_mmu::views::{code_exec_to_rw, pa_to_physmap};
+use luigi_mmu::proto::{FEAT_PCID, PHYSMAP_FLUSH, VcpuPrivState};
+use luigi_mmu::views::{PRIV_VA, code_exec_to_rw, pa_to_physmap};
 
 use crate::arch::{invpcid, read_cr3, write_cr3};
 
@@ -73,6 +73,8 @@ pub struct ShadowState {
     /// Recorded direct chain patches so `TLBI`/`IC`/`SCTLR.M` can unlink them atomically.
     chains: [ChainRecord; MAX_CHAINS],
     chain_count: usize,
+    /// `VcpuPrivState::jit_epoch` the chain records belong to.
+    chain_epoch: u32,
 }
 
 static mut SHADOW: ShadowState = ShadowState {
@@ -96,6 +98,7 @@ static mut SHADOW: ShadowState = ShadowState {
         orig_rel32: 0,
     }; MAX_CHAINS],
     chain_count: 0,
+    chain_epoch: 0,
 };
 
 /// Returns mutable access to the single-vCPU shadow page-table manager.
@@ -118,6 +121,16 @@ impl ShadowState {
         self.flat_pdpt256_pa = priv_state.window_pdpt_pa;
         self.features = priv_state.features;
         self.loaded_cr3 = read_cr3() & (PTE_ADDR_MASK | 0xFFF);
+
+        // After a vCPU reset the flat root still points at tables from the previous run, but `pool_used` was just
+        // rewound and those pages are about to be reused. Drop the old entries before allocating anything.
+        self.clear_root_guest_entries(self.flat_pml4_pa, self.flat_pdpt256_pa);
+        invpcid(self.features, 2, 0, 0);
+        self.kernel_ttbr1_base = 0;
+        self.ttbr1_el0_count = 0;
+        self.lru_clock = 0;
+        self.chain_count = 0;
+        self.chain_epoch = jit_epoch();
 
         let pml4_256_flags = PTE_P | PTE_RW | PTE_US;
         let (k_pml4, k_pdpt) = self.new_root_with_window(pml4_256_flags);
@@ -365,6 +378,21 @@ impl ShadowState {
         invpcid(self.features, 2, 0, 0);
     }
 
+    /// Applies pending host memory-map changes (`VcpuPrivState::physmap_dirty`).
+    ///
+    /// This may drop the currently loaded root's mappings; the next guest access faults and maps them again.
+    pub fn apply_physmap_changes(&mut self, priv_state: &VcpuPrivState) {
+        let dirty = priv_state.physmap_dirty.swap(0, Ordering::AcqRel);
+        if dirty == 0 {
+            return;
+        }
+        self.sync_window_pdpt();
+        if (dirty & PHYSMAP_FLUSH) != 0 {
+            self.flush_all();
+            clear_soft_tlb(priv_state.soft_tlb_va);
+        }
+    }
+
     /// Flushes `flat`, `kernel`, and all `user` shadow roots and resets the PT pool.
     pub fn flush_all(&mut self) {
         self.clear_root_guest_entries(self.flat_pml4_pa, self.flat_pdpt256_pa);
@@ -407,6 +435,7 @@ impl ShadowState {
         let Some(rw_va) = code_exec_to_rw(site_va) else {
             return;
         };
+        self.drop_stale_chains();
         if self.chain_count >= MAX_CHAINS {
             return;
         }
@@ -424,6 +453,7 @@ impl ShadowState {
 
     /// Unlinks every patched chain slot so subsequent branches re-enter the dispatcher and re-check permissions.
     pub fn unpatch_all_chains(&mut self) {
+        self.drop_stale_chains();
         for i in (0..self.chain_count).rev() {
             let rec = self.chains[i];
             if let Some(rw_va) = code_exec_to_rw(rec.site_va) {
@@ -434,6 +464,21 @@ impl ShadowState {
         }
         self.chain_count = 0;
     }
+
+    /// Forgets chain records from before the last code-cache reset: their sites now hold unrelated new code.
+    fn drop_stale_chains(&mut self) {
+        let epoch = jit_epoch();
+        if self.chain_epoch != epoch {
+            self.chain_epoch = epoch;
+            self.chain_count = 0;
+        }
+    }
+}
+
+/// Current code-cache generation, bumped by the host on every reset of the cache.
+pub fn jit_epoch() -> u32 {
+    // SAFETY: `PRIV_VA` is mapped for the whole lifetime of the stub, and the field is atomic.
+    unsafe { (*core::ptr::addr_of!((*(PRIV_VA as *const VcpuPrivState)).jit_epoch)).load(Ordering::Acquire) }
 }
 
 /// `PhysReader` reading guest physical memory through the window's linear physmap.

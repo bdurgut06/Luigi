@@ -1,4 +1,4 @@
-//! End-to-end KVM test exercising the `luigi-ffi` C ABI (`LUIGI_ABI_VERSION = 1`).
+//! End-to-end KVM test exercising the `luigi-ffi` C ABI (`LUIGI_ABI_VERSION = 2`).
 
 use std::ptr;
 

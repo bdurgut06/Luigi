@@ -39,6 +39,7 @@ pub struct JitService {
     el0_used: usize,
     cache: HashMap<CacheKey, CachedBlock>,
     fault_entries: Vec<FaultEntry>,
+    flush_requested: bool,
     pub translations: u64,
     pub host_bytes: u64,
     pub invalidations: u64,
@@ -80,6 +81,7 @@ impl JitService {
             el0_used: CODE_EL0_ALLOC_START,
             cache: HashMap::new(),
             fault_entries: Vec::new(),
+            flush_requested: false,
             translations: 0,
             host_bytes: 0,
             invalidations: 0,
@@ -87,11 +89,24 @@ impl JitService {
     }
 
     pub fn flush_all(&mut self, ctrl: &mut [u8], priv_state: &mut VcpuPrivState) {
+        self.flush_requested = false;
+        priv_state.jit_epoch.fetch_add(1, Ordering::AcqRel);
         self.el1_used = 0;
         self.el0_used = CODE_EL0_ALLOC_START;
         self.cache.clear();
         self.fault_entries.clear();
         priv_state.fault_count.store(0, Ordering::Release);
+        clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL1_LOOKUP);
+        clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL0_LOOKUP);
+    }
+
+    /// Asks for [`Self::flush_all`] at the next translation request.
+    ///
+    /// Use this while the vCPU may be stopped in the middle of a translated block (for example in an MMIO exit): the
+    /// rest of the block still needs its code and fault entries. Lookups miss right away, so every block entered
+    /// after this one is translated again.
+    pub fn request_flush(&mut self, ctrl: &mut [u8]) {
+        self.flush_requested = true;
         clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL1_LOOKUP);
         clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL0_LOOKUP);
     }
@@ -126,6 +141,9 @@ impl JitService {
         mem: &dyn PhysMem,
         priv_state: &mut VcpuPrivState,
     ) -> (u64, u64) {
+        if self.flush_requested {
+            self.flush_all(ctrl, priv_state);
+        }
         if !pc.is_multiple_of(4) {
             return (TRANSLATE_INSN_ABORT, 0x21); // Alignment fault
         }

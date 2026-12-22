@@ -6,12 +6,12 @@
 use std::cell::RefCell;
 use std::ffi::{CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use luigi_vmm::{ExternalConfig, ExternalMachine, KickHandle, VcpuState, VmmExit};
 
 /// Version of the C ABI described by `luigi.h`. Bump it on every incompatible change.
-pub const LUIGI_ABI_VERSION: u32 = 1;
+pub const LUIGI_ABI_VERSION: u32 = 2;
 
 /// Flag for [`luigi_mem_map`] indicating a read-only RAM/ROM region.
 pub const LUIGI_MEM_READONLY: u32 = 1 << 0;
@@ -113,6 +113,7 @@ pub struct LuigiExit {
     pub addr_or_reg: u64,
     pub value: u64,
     pub pc: u64,
+    /// `Sysreg`: the `Rt` register number. `Wfi`/`TimerSync`: the asserted timer PPI mask.
     pub extra: u64,
 }
 
@@ -133,7 +134,7 @@ impl Default for LuigiExit {
 
 /// Architectural arm64 vCPU state synchronized with QEMU's `CPUARMState`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LuigiVcpuState {
     pub x: [u64; 31],
     pub sp: u64,
@@ -163,6 +164,15 @@ pub struct LuigiVcpuState {
     pub cntp_ctl_el0: u64,
     pub cntp_cval_el0: u64,
     pub cntfrq_el0: u64,
+    pub contextidr_el1: u64,
+    pub par_el1: u64,
+    pub amair_el1: u64,
+    pub afsr0_el1: u64,
+    pub afsr1_el1: u64,
+    pub csselr_el1: u64,
+    pub cntkctl_el1: u64,
+    pub mdscr_el1: u64,
+    pub oslsr_el1: u64,
 }
 
 impl From<VcpuState> for LuigiVcpuState {
@@ -196,6 +206,15 @@ impl From<VcpuState> for LuigiVcpuState {
             cntp_ctl_el0: s.cntp_ctl_el0,
             cntp_cval_el0: s.cntp_cval_el0,
             cntfrq_el0: s.cntfrq_el0,
+            contextidr_el1: s.contextidr_el1,
+            par_el1: s.par_el1,
+            amair_el1: s.amair_el1,
+            afsr0_el1: s.afsr0_el1,
+            afsr1_el1: s.afsr1_el1,
+            csselr_el1: s.csselr_el1,
+            cntkctl_el1: s.cntkctl_el1,
+            mdscr_el1: s.mdscr_el1,
+            oslsr_el1: s.oslsr_el1,
         }
     }
 }
@@ -231,6 +250,15 @@ impl From<LuigiVcpuState> for VcpuState {
             cntp_ctl_el0: s.cntp_ctl_el0,
             cntp_cval_el0: s.cntp_cval_el0,
             cntfrq_el0: s.cntfrq_el0,
+            contextidr_el1: s.contextidr_el1,
+            par_el1: s.par_el1,
+            amair_el1: s.amair_el1,
+            afsr0_el1: s.afsr0_el1,
+            afsr1_el1: s.afsr1_el1,
+            csselr_el1: s.csselr_el1,
+            cntkctl_el1: s.cntkctl_el1,
+            mdscr_el1: s.mdscr_el1,
+            oslsr_el1: s.oslsr_el1,
         }
     }
 }
@@ -331,14 +359,7 @@ pub unsafe extern "C" fn luigi_mem_map(
         // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
         let vm_ref = unsafe { &*vm };
         let readonly = (flags & LUIGI_MEM_READONLY) != 0;
-        let mut machine = match vm_ref.inner.machine.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                vm_ref.inner.kick.kick();
-                vm_ref.inner.machine.lock().map_err(|_| "vm mutex poisoned".to_string())?
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err("vm mutex poisoned".to_string()),
-        };
+        let mut machine = lock_machine(&vm_ref.inner)?;
         // SAFETY: caller guarantees `host_va` remains valid for `size` bytes while mapped.
         unsafe { machine.map_memory(guest_pa, host_va, size, readonly) }.map_err(|e| e.to_string())
     })
@@ -356,15 +377,86 @@ pub unsafe extern "C" fn luigi_mem_unmap(vm: *mut LuigiVm, guest_pa: u64, size: 
         }
         // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
         let vm_ref = unsafe { &*vm };
-        let mut machine = match vm_ref.inner.machine.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                vm_ref.inner.kick.kick();
-                vm_ref.inner.machine.lock().map_err(|_| "vm mutex poisoned".to_string())?
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err("vm mutex poisoned".to_string()),
-        };
+        let mut machine = lock_machine(&vm_ref.inner)?;
         machine.unmap_memory(guest_pa, size).map_err(|e| e.to_string())
+    })
+}
+
+/// Locks the machine, kicking the vCPU out of [`luigi_vcpu_run`] if it is running.
+fn lock_machine(inner: &VmInner) -> Result<MutexGuard<'_, ExternalMachine>, String> {
+    match inner.machine.try_lock() {
+        Ok(g) => Ok(g),
+        Err(TryLockError::WouldBlock) => {
+            inner.kick.kick();
+            inner.machine.lock().map_err(|_| "vm mutex poisoned".to_string())
+        }
+        Err(TryLockError::Poisoned(_)) => Err("vm mutex poisoned".to_string()),
+    }
+}
+
+/// Starts (`enable = true`) or stops tracking guest writes to a region previously mapped with [`luigi_mem_map`].
+/// `guest_pa` and `size` must match the mapping exactly.
+///
+/// # Safety
+/// `vm` must be a valid handle returned by [`luigi_vm_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn luigi_mem_set_dirty_log(vm: *mut LuigiVm, guest_pa: u64, size: u64, enable: bool) -> i32 {
+    catch_i32(|| {
+        if vm.is_null() {
+            return Err("luigi_mem_set_dirty_log: null vm".into());
+        }
+        // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
+        let vm_ref = unsafe { &*vm };
+        lock_machine(&vm_ref.inner)?
+            .set_dirty_log(guest_pa, size, enable)
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Fetches and clears the dirty bitmap of a mapped region that has dirty tracking enabled.
+///
+/// `bitmap` receives one bit per 4 KiB page (bit `n % 64` of word `n / 64` is page `n`) and must hold `words` words,
+/// at least `size / 4096` bits.
+///
+/// # Safety
+/// `vm` must be a valid handle returned by [`luigi_vm_create`], and `bitmap` must be writable for `words` words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn luigi_mem_get_dirty_log(
+    vm: *mut LuigiVm,
+    guest_pa: u64,
+    size: u64,
+    bitmap: *mut u64,
+    words: usize,
+) -> i32 {
+    catch_i32(|| {
+        if vm.is_null() || bitmap.is_null() {
+            return Err("luigi_mem_get_dirty_log: null pointer".into());
+        }
+        // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
+        let vm_ref = unsafe { &*vm };
+        // SAFETY: checked non-null; caller guarantees `words` writable words.
+        let bitmap = unsafe { std::slice::from_raw_parts_mut(bitmap, words) };
+        lock_machine(&vm_ref.inner)?
+            .get_dirty_log(guest_pa, size, bitmap)
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Freezes (`running = false`) or resumes the guest counter and timers, so that guest time stands still while the
+/// VMM has the machine paused. Call it only while no vCPU is inside [`luigi_vcpu_run`]. The counter starts running.
+///
+/// # Safety
+/// `vm` must be a valid handle returned by [`luigi_vm_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn luigi_vm_set_clock_running(vm: *mut LuigiVm, running: bool) -> i32 {
+    catch_i32(|| {
+        if vm.is_null() {
+            return Err("luigi_vm_set_clock_running: null vm".into());
+        }
+        // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
+        let vm_ref = unsafe { &*vm };
+        lock_machine(&vm_ref.inner)?.set_clock_running(running);
+        Ok(())
     })
 }
 
@@ -462,11 +554,12 @@ pub unsafe extern "C" fn luigi_vcpu_run(vcpu: *mut LuigiVcpu, out_exit: *mut Lui
                 value: val,
                 ..LuigiExit::default()
             },
-            VmmExit::Sysreg { reg, is_write, val } => LuigiExit {
+            VmmExit::Sysreg { reg, rt, is_write, val } => LuigiExit {
                 kind: LuigiExitKind::Sysreg,
                 is_write: is_write as u8,
                 addr_or_reg: reg as u64,
                 value: val,
+                extra: rt as u64,
                 ..LuigiExit::default()
             },
             VmmExit::Psci { imm, pc, is_smc } => LuigiExit {
@@ -543,7 +636,36 @@ pub unsafe extern "C" fn luigi_vcpu_complete_exit(vcpu: *mut LuigiVcpu, value: u
     })
 }
 
+/// Refuses the pending exit instead of completing it, so the guest takes an exception on that instruction:
+/// a synchronous external abort for MMIO, a synchronous exception with `ESR_EL1 = esr` for a system register access
+/// (`esr = 0` means Undefined Instruction), and Undefined Instruction for a PSCI exit. `esr` is only used for
+/// system registers.
+///
+/// # Safety
+/// `vcpu` must be a valid non-null handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn luigi_vcpu_fail_exit(vcpu: *mut LuigiVcpu, esr: u64) -> i32 {
+    catch_i32(|| {
+        if vcpu.is_null() {
+            return Err("luigi_vcpu_fail_exit: null vcpu".into());
+        }
+        // SAFETY: checked non-null.
+        let vcpu_ref = unsafe { &*vcpu };
+        let mut machine = vcpu_ref
+            .inner
+            .machine
+            .lock()
+            .map_err(|_| "vm mutex poisoned".to_string())?;
+        machine.fail_exit(esr).map_err(|e| e.to_string())
+    })
+}
+
 /// Reads the architectural arm64 vCPU state into `out_state`.
+///
+/// The state is only precise when the vCPU stands between two instructions: after a `Kick` or `Wfi` exit, after a
+/// reset, or before the first run. Other exits happen in the middle of an instruction (and MMIO in the middle of a
+/// translated block), so complete them, call [`luigi_vcpu_kick`] and run until the `Kick` exit first. The same
+/// applies to [`luigi_vcpu_set_state`]. At a PSCI exit the general-purpose registers are up to date as well.
 ///
 /// # Safety
 /// `vcpu` and `out_state` must be valid non-null pointers.

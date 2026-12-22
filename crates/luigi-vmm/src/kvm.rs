@@ -12,6 +12,7 @@ const KVM_GET_VCPU_MMAP_SIZE: libc::c_ulong = 0xAE04;
 const KVM_GET_SUPPORTED_CPUID: libc::c_ulong = 0xC008_AE05;
 const KVM_CREATE_VCPU: libc::c_ulong = 0xAE41;
 const KVM_SET_USER_MEMORY_REGION: libc::c_ulong = 0x4020_AE46;
+const KVM_GET_DIRTY_LOG: libc::c_ulong = 0x4010_AE42;
 const KVM_RUN: libc::c_ulong = 0xAE80;
 const KVM_SET_REGS: libc::c_ulong = 0x4090_AE82;
 const KVM_GET_SREGS: libc::c_ulong = 0x8138_AE83;
@@ -27,6 +28,7 @@ const KVM_VCPU_TSC_OFFSET: u64 = 0;
 
 pub const KVM_API_VERSION: i32 = 12;
 
+pub const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
 pub const KVM_MEM_READONLY: u32 = 1 << 1;
 
 pub const KVM_EXIT_IO: u32 = 2;
@@ -37,6 +39,13 @@ pub const KVM_EXIT_INTR: u32 = 10;
 pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
 
 pub const KVM_EXIT_IO_OUT: u8 = 1;
+
+#[repr(C)]
+struct KvmDirtyLog {
+    slot: u32,
+    padding: u32,
+    dirty_bitmap: u64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -296,6 +305,24 @@ impl Vm {
     pub unsafe fn set_user_memory_region(&self, region: &KvmUserspaceMemoryRegion) -> io::Result<()> {
         // SAFETY: caller guarantees the backing memory outlives the VM slot.
         let r = unsafe { libc::ioctl(self.fd.as_raw_fd(), KVM_SET_USER_MEMORY_REGION, region) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Fetches and clears the dirty bitmap of `slot`, which holds `pages` 4 KiB pages.
+    pub fn get_dirty_log(&self, slot: u32, pages: u64, bitmap: &mut [u64]) -> io::Result<()> {
+        if (bitmap.len() as u64) < pages.div_ceil(64) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let log = KvmDirtyLog {
+            slot,
+            padding: 0,
+            dirty_bitmap: bitmap.as_mut_ptr() as u64,
+        };
+        // SAFETY: `bitmap` is writable and holds one bit for every page of the slot (checked above).
+        let r = unsafe { libc::ioctl(self.fd.as_raw_fd(), KVM_GET_DIRTY_LOG, &log) };
         if r < 0 {
             return Err(io::Error::last_os_error());
         }
