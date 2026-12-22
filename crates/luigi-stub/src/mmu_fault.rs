@@ -169,6 +169,32 @@ fn inject_data_abort(
     frame.rflags = 0x002;
 }
 
+/// Raises an alignment fault and returns true if `entry` is an unaligned atomic access.
+fn abort_unaligned_atomic(
+    priv_state: &mut VcpuPrivState,
+    frame: &mut TrapFrame,
+    entry: &luigi_mmu::proto::FaultEntry,
+    va: u64,
+    is_write: bool,
+) -> bool {
+    if entry.atomic_op == FAULT_ATOMIC_NONE || (va & (entry.size as u64 - 1)) == 0 {
+        return false;
+    }
+    inject_data_abort(
+        priv_state,
+        frame,
+        va,
+        entry.guest_pc,
+        is_write,
+        WalkFault {
+            kind: WalkFaultKind::Alignment,
+            level: 1,
+        }
+        .fsc(),
+    );
+    true
+}
+
 /// Completes a guest memory access byte-by-byte when it crosses a page boundary or hits `#GP`/`int 0x80`.
 fn emulate_slow_access(
     priv_state: &mut VcpuPrivState,
@@ -180,6 +206,10 @@ fn emulate_slow_access(
 ) {
     let is_write = (entry.flags & FAULT_WRITE) != 0;
     let size = entry.size;
+    // Alignment faults take priority over translation faults.
+    if abort_unaligned_atomic(priv_state, frame, entry, va, is_write) {
+        return;
+    }
     let pan = (priv_state.pstate & PSTATE_PAN) != 0 && !unpriv;
     let cfg = mmu_cfg(priv_state);
     let kind = if is_write { AccessKind::Write } else { AccessKind::Read };
@@ -200,6 +230,18 @@ fn emulate_slow_access(
         };
 
         let is_writable_ram = priv_state.is_ram_writable(walk_res.pa, size as u64);
+
+        if entry.atomic_op != FAULT_ATOMIC_NONE {
+            // Aligned atomics never cross a page. Devices and read-only RAM cannot perform them.
+            if !is_writable_ram {
+                inject_data_abort(priv_state, frame, va, entry.guest_pc, is_write, FSC_UNSUPPORTED_ATOMIC);
+                return;
+            }
+            complete_atomic_physmap(frame, entry, walk_res.pa);
+            frame.rip = entry.next_rip;
+            return;
+        }
+
         let is_any_ram = priv_state.is_ram(walk_res.pa, size as u64);
 
         // Cache single-page RAM translations for `LDTR`/`STTR` in the software TLB.
@@ -210,34 +252,6 @@ fn emulate_slow_access(
             let host_page = pa_to_physmap(walk_res.pa & !0xFFF);
             // SAFETY: `idx < 256` inside the dedicated 4 KiB `CTRL_OFF_SOFT_TLB` page.
             unsafe { table.add(idx).write(SoftTlbEntry { tag, host_page }) };
-        }
-
-        if entry.atomic_op != FAULT_ATOMIC_NONE && is_writable_ram {
-            if (entry.atomic_op == FAULT_ATOMIC_CMPXCHG16B && (walk_res.pa & 15) != 0)
-                || (entry.atomic_op == FAULT_ATOMIC_CMPXCHG8B && (walk_res.pa & 7) != 0)
-            {
-                inject_data_abort(
-                    priv_state,
-                    frame,
-                    va,
-                    entry.guest_pc,
-                    true,
-                    WalkFault {
-                        kind: WalkFaultKind::Alignment,
-                        level: 1,
-                    }
-                    .fsc(),
-                );
-                return;
-            }
-            complete_atomic_physmap(frame, entry, walk_res.pa);
-            frame.rip = entry.next_rip;
-            return;
-        }
-        if entry.atomic_op != FAULT_ATOMIC_NONE && !is_any_ram {
-            // Devices cannot do atomics, and this path would turn one into a plain (up to 16-byte) store.
-            inject_data_abort(priv_state, frame, va, entry.guest_pc, true, FSC_UNSUPPORTED_ATOMIC);
-            return;
         }
 
         if if is_write { is_writable_ram } else { is_any_ram } {
@@ -268,6 +282,7 @@ fn emulate_slow_access(
     }
 
     // Cross-page access: walk and transfer byte-by-byte.
+    debug_assert_eq!(entry.atomic_op, FAULT_ATOMIC_NONE);
     let val_out = if is_write {
         store_value_from_frame(frame, entry)
     } else {
@@ -326,6 +341,9 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
 
     let va = reconstruct_va(frame, &entry);
     let is_write = (entry.flags & FAULT_WRITE) != 0;
+    if abort_unaligned_atomic(priv_state, frame, &entry, va, is_write) {
+        return;
+    }
     let mmu_on = priv_state.active_mmu != 0;
     let el = priv_state.active_el;
     let cfg = mmu_cfg(priv_state);

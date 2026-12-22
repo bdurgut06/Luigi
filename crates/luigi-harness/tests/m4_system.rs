@@ -100,6 +100,12 @@ fn run_kernel(name: &str, expected_banner: &str) -> String {
 
 #[test]
 #[ignore = "requires /dev/kvm and clang+lld"]
+fn m4_asid_a1_cow() {
+    run_kernel("asid_a1_cow", "ASID_A1_COW_PASS");
+}
+
+#[test]
+#[ignore = "requires /dev/kvm and clang+lld"]
 fn m4_el_exceptions() {
     run_kernel("el_exceptions", "EL_EXC_PASS");
 }

@@ -230,7 +230,8 @@ address must be the arm64 VA.
 ## 6. TLB maintenance & ASIDs
 
 - Luigi advertises **8-bit ASIDs** (`ID_AA64MMFR0_EL1.ASIDBits = 0`). Each active ASID gets a user-view root with
-  its own **PCID**, so `TTBR0` writes are a no-flush CR3 switch. Roots are recycled LRU.
+  its own **PCID**, so `TTBR0` writes are a no-flush CR3 switch. Roots are recycled LRU. The ASID comes from the TTBR
+  selected by `TCR_EL1.A1`: the top byte of `TTBR1_EL1` when `A1 = 1` (as Linux uses), otherwise of `TTBR0_EL1`.
 - One kernel-view root per distinct `TTBR1` value (Linux uses one).
 - `ID_AA64PFR0_EL1.CSV3 = 1` is advertised, so the guest kernel does not enable KPTI, which would double its
   address-space switches.

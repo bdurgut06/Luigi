@@ -141,7 +141,7 @@ pub struct FaultEntry {
     pub scale: u8,
     /// Destination register (load) or source register (store), or `NO_REG` if immediate store.
     pub val_reg: u8,
-    /// Access width in bytes: `1`, `2`, `4`, `8`, or `16`.
+    /// Access width in bytes: `1`, `2`, `4`, or `8`; `16` only for the atomic pair operation `CMPXCHG16B`.
     pub size: u8,
     pub flags: u8,
     /// `FAULT_ATOMIC_*` kind (`0` = plain load/store).

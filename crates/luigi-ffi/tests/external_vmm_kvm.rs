@@ -18,6 +18,7 @@ const DATA: u64 = RAM + 0x10_0000;
 const RAM2: u64 = 0x8000_0000;
 const REGION_SIZE: usize = 4 << 20;
 const MMIO: u64 = 0x0900_0000;
+const ROM: u64 = 0x9000_0000;
 
 const TWO_MIB: usize = 2 << 20;
 /// `HVC #7` in the exception handler reports a taken exception.
@@ -113,6 +114,11 @@ impl TestVm {
     fn write64(&self, pa: u64, val: u64) {
         // SAFETY: inside guest RAM, and the vCPU is not running.
         unsafe { self.host_ptr(pa).cast::<u64>().write_volatile(val) };
+    }
+
+    fn read64(&self, pa: u64) -> u64 {
+        // SAFETY: inside guest RAM, and the vCPU is not running.
+        unsafe { self.host_ptr(pa).cast::<u64>().read_volatile() }
     }
 
     fn code(&self, pa: u64, words: &[u32]) {
@@ -384,6 +390,61 @@ fn atomics_on_mmio_abort_instead_of_storing() {
         let st = t.run_to_hvc(HANDLER_IMM);
         assert_eq!(st.x[10] & 0x3F, 0x35, "esr={:#x}", st.x[10]);
         assert_eq!((st.x[11], st.x[12]), (MMIO, RAM));
+    }
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn atomics_must_be_aligned_and_writable() {
+    let t = TestVm::new();
+    let rom = alloc_region();
+    let sentinel = 0xAAAA_BBBB_CCCC_DDDD;
+    // SAFETY: `rom` is a live RW mapping owned by this test, and the vCPU is not running.
+    unsafe { rom.cast::<u64>().write_volatile(sentinel) };
+    // SAFETY: valid vm, and `rom` stays mapped for the whole test.
+    check(unsafe { luigi_mem_map(t.vm, ROM, rom, REGION_SIZE as u64, LUIGI_MEM_READONLY) });
+
+    let ldadd = 0xF824_0025; // ldadd x4, x5, [x1]
+    let casp = 0x4824_7C26; // casp x4, x5, x6, x7, [x1]
+
+    // An LSE atomic crossing a page boundary faults on alignment and stores nothing.
+    let cross = DATA + 0xFFC;
+    let before_lo = 0x1111_1111_1111_1111;
+    let before_hi = 0x2222_2222_2222_2222;
+    t.write64(DATA + 0xFF8, before_lo);
+    t.write64(DATA + 0x1000, before_hi);
+    t.reset();
+    t.code(RAM, &[ldadd, HVC0]);
+    t.start_at(RAM, &[(1, cross), (4, 1), (5, 1)]);
+    let st = t.run_to_hvc(HANDLER_IMM);
+    assert_eq!((st.x[10] >> 26) & 0x3F, 0x25, "esr={:#x}", st.x[10]);
+    assert_eq!(st.x[10] & 0x3F, 0x21, "esr={:#x}", st.x[10]);
+    assert_eq!((st.x[11], st.x[12]), (cross, RAM));
+    assert_eq!(t.read64(DATA + 0xFF8), before_lo);
+    assert_eq!(t.read64(DATA + 0x1000), before_hi);
+
+    // Misaligned atomics on device memory fault on alignment without an MMIO exit.
+    for (insn, addr) in [(ldadd, MMIO + 4), (casp, MMIO + 8)] {
+        t.reset();
+        t.code(RAM, &[insn, HVC0]);
+        t.start_at(RAM, &[(1, addr), (4, 1), (5, 1)]);
+        let st = t.run_to_hvc(HANDLER_IMM);
+        assert_eq!((st.x[10] >> 26) & 0x3F, 0x25, "esr={:#x}", st.x[10]);
+        assert_eq!(st.x[10] & 0x3F, 0x21, "esr={:#x}", st.x[10]);
+        assert_eq!((st.x[11], st.x[12]), (addr, RAM));
+    }
+
+    // An aligned atomic on read-only RAM aborts and leaves it unchanged.
+    for insn in [ldadd, casp] {
+        t.reset();
+        t.code(RAM, &[insn, HVC0]);
+        t.start_at(RAM, &[(1, ROM), (4, 1), (5, 1)]);
+        let st = t.run_to_hvc(HANDLER_IMM);
+        assert_eq!((st.x[10] >> 26) & 0x3F, 0x25, "esr={:#x}", st.x[10]);
+        assert_eq!(st.x[10] & 0x3F, 0x35, "esr={:#x}", st.x[10]);
+        assert_eq!((st.x[11], st.x[12]), (ROM, RAM));
+        // SAFETY: `rom` is still mapped and exclusively owned by this test.
+        assert_eq!(unsafe { rom.cast::<u64>().read_volatile() }, sentinel);
     }
 }
 
