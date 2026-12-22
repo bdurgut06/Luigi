@@ -3,44 +3,40 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Result;
 
-fn wait_for(rx: &mpsc::Receiver<Vec<u8>>, transcript: &mut String, needle: &str, timeout: Duration) -> Result {
-    let deadline = Instant::now() + timeout;
-    while !transcript.contains(needle) {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(format!(
-                "timed out waiting for `{needle}` after {timeout:?}\n--- console tail ---\n{}",
-                tail(transcript, 2000)
-            ));
-        }
-        let rem = deadline - now;
-        match rx.recv_timeout(rem.min(Duration::from_millis(500))) {
-            Ok(chunk) => {
-                let s = String::from_utf8_lossy(&chunk);
-                print!("{s}");
-                let _ = std::io::stdout().flush();
-                transcript.push_str(&s);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if transcript.contains(needle) {
-                    return Ok(());
-                }
-                return Err(format!(
-                    "QEMU stdout closed before `{needle}` appeared\n--- console tail ---\n{}",
-                    tail(transcript, 2000)
-                ));
+const END_TAG: &str = "LUIGI_END";
+const FIRST_APPEND: &str = "console=ttyAMA0 rdinit=/bin/sh earlycon=pl011,0x09000000";
+const INIT_APPEND: &str = "console=ttyAMA0 earlycon=pl011,0x09000000";
+
+/// Finds the first `<LUIGI_END:status>` marker in `text`, returning its start byte and status.
+fn find_end_marker(text: &str) -> Option<(usize, i32)> {
+    let needle = format!("<{END_TAG}:");
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(&needle) {
+        let start = from + rel;
+        let digits_start = start + needle.len();
+        let digits_len = text[digits_start..].bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let digits_end = digits_start + digits_len;
+            if text[digits_end..].starts_with('>')
+                && let Ok(status) = text[digits_start..digits_end].parse()
+            {
+                return Some((start, status));
             }
         }
+        from = digits_start;
     }
-    Ok(())
+    None
+}
+
+fn has_line(output: &str, expected: &str) -> bool {
+    output.lines().any(|line| line.trim() == expected)
 }
 
 fn tail(s: &str, max_bytes: usize) -> &str {
@@ -54,10 +50,206 @@ fn tail(s: &str, max_bytes: usize) -> &str {
     &s[start..]
 }
 
-fn send_cmd(stdin: &mut impl Write, cmd: &str) -> Result {
-    write!(stdin, "{cmd}\r")
-        .and_then(|()| stdin.flush())
-        .map_err(|e| format!("failed to write command `{cmd}` to QEMU stdin: {e}"))
+struct Console {
+    child: Child,
+    stdin: ChildStdin,
+    rx: mpsc::Receiver<Vec<u8>>,
+    reader: Option<thread::JoinHandle<()>>,
+    transcript: String,
+    start: Instant,
+}
+
+impl Console {
+    fn spawn(
+        qemu: &Path,
+        kernel: &Path,
+        initrd: &Path,
+        accel: &str,
+        append: &str,
+        disk: Option<&Path>,
+    ) -> Result<Self> {
+        let mut cmd = Command::new(qemu);
+        cmd.args([
+            "-M",
+            "virt,gic-version=3,virtualization=off,secure=off",
+            "-accel",
+            accel,
+            "-cpu",
+            "max",
+            "-smp",
+            "1",
+            "-m",
+            "512M",
+            "-nographic",
+            "-no-reboot",
+            "-kernel",
+        ])
+        .arg(kernel)
+        .arg("-initrd")
+        .arg(initrd)
+        .arg("-append")
+        .arg(append);
+        if let Some(disk) = disk {
+            cmd.args([
+                "-drive",
+                &format!("if=none,id=d0,format=raw,file={}", disk.display()),
+                "-device",
+                "virtio-blk-pci,drive=d0",
+                "-netdev",
+                "user,id=n0",
+                "-device",
+                "virtio-net-pci,netdev=n0",
+            ]);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+
+        let start = Instant::now();
+        let mut child = cmd.spawn().map_err(|e| format!("failed to spawn QEMU: {e}"))?;
+        let stdin = child.stdin.take().ok_or("missing QEMU stdin")?;
+        let mut stdout = child.stdout.take().ok_or("missing QEMU stdout")?;
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let reader = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            rx,
+            reader: Some(reader),
+            transcript: String::new(),
+            start,
+        })
+    }
+
+    fn join_reader(&mut self) {
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn send(&mut self, line: &str) -> Result {
+        write!(self.stdin, "{line}\r")
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("failed to write `{line}` to QEMU stdin: {e}"))
+    }
+
+    /// Reads console output until `check` returns `Some`, updating `transcript`.
+    fn wait_until<T>(&mut self, timeout: Duration, what: &str, mut check: impl FnMut(&str) -> Option<T>) -> Result<T> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(value) = check(&self.transcript) {
+                return Ok(value);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "timed out waiting for {what} after {timeout:?}\n--- console tail ---\n{}",
+                    tail(&self.transcript, 2000)
+                ));
+            }
+            match self.rx.recv_timeout((deadline - now).min(Duration::from_millis(500))) {
+                Ok(chunk) => {
+                    let s = String::from_utf8_lossy(&chunk);
+                    print!("{s}");
+                    let _ = std::io::stdout().flush();
+                    self.transcript.push_str(&s);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(value) = check(&self.transcript) {
+                        return Ok(value);
+                    }
+                    return Err(format!(
+                        "QEMU stdout closed before {what} appeared\n--- console tail ---\n{}",
+                        tail(&self.transcript, 2000)
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Waits for `needle` at or after `offset` and returns the offset just past it.
+    fn wait_for(&mut self, offset: usize, needle: &str, timeout: Duration) -> Result<usize> {
+        self.wait_until(timeout, &format!("`{needle}`"), |t| {
+            t.get(offset..)
+                .and_then(|s| s.find(needle))
+                .map(|i| offset + i + needle.len())
+        })
+    }
+
+    /// Runs a shell step, waits for its end marker and returns the step output.
+    fn run_step(&mut self, step: &str, cmd: &str, timeout: Duration) -> Result<String> {
+        let offset = self.transcript.len();
+        let line = format!("{cmd}; printf '\\n<%s:%s>\\n' {END_TAG} $?");
+        self.send(&line).map_err(|e| format!("step `{step}`: {e}"))?;
+        let (start, status) = self.wait_until(timeout, &format!("end marker for step `{step}`"), |t| {
+            let slice = t.get(offset..)?;
+            find_end_marker(slice).map(|(start, status)| (offset + start, status))
+        })?;
+        let output = self.transcript[offset..start].to_owned();
+        if output.contains("Segmentation fault") {
+            return Err(format!(
+                "step `{step}` reported Segmentation fault\n--- step output ---\n{}",
+                output.trim_end()
+            ));
+        }
+        if status != 0 {
+            return Err(format!(
+                "step `{step}` failed with status {status}\n--- step output ---\n{}",
+                output.trim_end()
+            ));
+        }
+        Ok(output)
+    }
+
+    fn power_off(mut self, timeout: Duration) -> Result {
+        self.send("poweroff -f")?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.join_reader();
+                    if status.success() {
+                        return Ok(());
+                    }
+                    return Err(format!("QEMU exited with non-zero status after poweroff: {status}"));
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    self.join_reader();
+                    return Err(format!("QEMU did not exit within {timeout:?} after poweroff -f"));
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                Err(e) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    self.join_reader();
+                    return Err(format!("waiting for QEMU failed: {e}"));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.join_reader();
+    }
 }
 
 fn ensure_disk(path: &Path, size_bytes: u64) -> Result {
@@ -66,7 +258,115 @@ fn ensure_disk(path: &Path, size_bytes: u64) -> Result {
         .map_err(|e| format!("cannot size {}: {e}", path.display()))
 }
 
-pub fn linux_boot(target_dir: &Path) -> Result {
+fn check_uname(console: &mut Console, step: &str) -> Result {
+    let output = console.run_step(step, "uname -m", Duration::from_secs(15))?;
+    if !has_line(&output, "aarch64") {
+        return Err(format!("{step} did not print a line exactly `aarch64`:\n{output}"));
+    }
+    Ok(())
+}
+
+fn first_boot(mut console: Console) -> Result {
+    // Wait for initial BusyBox prompt from rdinit=/bin/sh (`~ #`).
+    console.wait_for(0, "~ #", Duration::from_secs(90))?;
+    println!("first shell prompt after {:.2?}", console.start.elapsed());
+
+    // Install BusyBox applets inside Alpine's raw initramfs (since /init didn't run).
+    console.run_step(
+        "busybox --install",
+        "/bin/busybox mkdir -p /usr/bin /usr/sbin /sbin && /bin/busybox --install -s",
+        Duration::from_secs(15),
+    )?;
+
+    console.run_step(
+        "mount pseudo-filesystems",
+        "mount -t proc proc /proc && mount -t sysfs sys /sys && mount -t devtmpfs dev /dev",
+        Duration::from_secs(20),
+    )?;
+
+    check_uname(&mut console, "uname -m")?;
+
+    // Load virtio drivers present in initramfs-virt, each in its own step.
+    for module in ["virtio_pci", "virtio_blk", "virtio_net"] {
+        let step = format!("modprobe {module}");
+        console.run_step(&step, &step, Duration::from_secs(30))?;
+    }
+
+    // Require virtio devices to have probed.
+    console.run_step(
+        "virtio devices present",
+        "i=0; while [ \"$i\" -lt 10 ]; do \
+         [ -e /sys/block/vda ] && [ -e /sys/class/net/eth0 ] && break; \
+         i=$((i+1)); sleep 1; done; \
+         [ -e /sys/block/vda ] && [ -e /sys/class/net/eth0 ]",
+        Duration::from_secs(30),
+    )?;
+
+    // Check /proc/cpuinfo features.
+    console.run_step(
+        "cpuinfo Features",
+        "grep -i '^Features' /proc/cpuinfo",
+        Duration::from_secs(15),
+    )?;
+
+    // virtio-blk-pci write/sync/readback check.
+    let output = console.run_step(
+        "virtio-blk readback",
+        "printf 'LUIGI_BLK_OK_%s' 1234567890 | dd of=/dev/vda bs=512 count=1 conv=sync 2>/dev/null && \
+         sync && printf 'BLK_%s:%s\\n' RD \"$(dd if=/dev/vda bs=23 count=1 2>/dev/null)\"",
+        Duration::from_secs(30),
+    )?;
+    if !has_line(&output, "BLK_RD:LUIGI_BLK_OK_1234567890") {
+        return Err(format!("virtio-blk readback mismatch:\n{output}"));
+    }
+
+    // Process fork/exec/copy-on-write stress.
+    let output = console.run_step(
+        "fork/exec stress",
+        "fail=0; i=0; while [ \"$i\" -lt 100 ]; do \
+         /bin/busybox true || fail=$((fail+1)); i=$((i+1)); done; \
+         printf 'STRESS_FAIL:%s\\n' \"$fail\"",
+        Duration::from_secs(60),
+    )?;
+    if !has_line(&output, "STRESS_FAIL:0") {
+        return Err(format!("fork/exec stress reported failures:\n{output}"));
+    }
+
+    // Userspace FP + SHA256 check.
+    let output = console.run_step(
+        "awk sqrt",
+        "printf 'FP_%s:%s\\n' RES \"$(awk 'BEGIN { printf \"%.6f\", sqrt(2.0)*3.14159265 }')\"",
+        Duration::from_secs(15),
+    )?;
+    if !has_line(&output, "FP_RES:4.442883") {
+        return Err(format!("awk sqrt mismatch:\n{output}"));
+    }
+
+    let output = console.run_step(
+        "sha256sum",
+        "printf 'SHA_%s:%s\\n' RES \"$(printf 'luigi' | sha256sum | cut -d' ' -f1)\"",
+        Duration::from_secs(15),
+    )?;
+    if !has_line(
+        &output,
+        "SHA_RES:5839ecdfd43bc7467f77cba4a40ea64c8ee5f986f61cf16a0e024ed2225891a4",
+    ) {
+        return Err(format!("sha256sum mismatch:\n{output}"));
+    }
+
+    // Clean PSCI poweroff.
+    console.power_off(Duration::from_secs(15))
+}
+
+fn second_boot(mut console: Console) -> Result {
+    // Alpine's real /init with no boot media drops to an emergency recovery shell.
+    let init_text = console.wait_for(0, "emergency recovery shell launched", Duration::from_secs(180))?;
+    console.wait_for(init_text, "~ #", Duration::from_secs(15))?;
+    check_uname(&mut console, "initramfs uname -m")?;
+    console.power_off(Duration::from_secs(15))
+}
+
+pub fn linux_boot(target_dir: &Path, accel: &str) -> Result {
     let qemu = target_dir.join("qemu-build").join("qemu-system-aarch64");
     let kernel = target_dir.join("linux").join("vmlinuz-virt");
     let initrd = target_dir.join("linux").join("initramfs-virt");
@@ -79,147 +379,56 @@ pub fn linux_boot(target_dir: &Path) -> Result {
     }
     ensure_disk(&disk, 16 << 20)?;
 
-    let mut cmd = Command::new(&qemu);
-    cmd.args([
-        "-M",
-        "virt,gic-version=3,virtualization=off,secure=off",
-        "-accel",
-        "luigi",
-        "-cpu",
-        "max",
-        "-smp",
-        "1",
-        "-m",
-        "512M",
-        "-nographic",
-        "-no-reboot",
-        "-kernel",
-    ])
-    .arg(&kernel)
-    .arg("-initrd")
-    .arg(&initrd)
-    .args([
-        "-append",
-        "console=ttyAMA0 rdinit=/bin/sh earlycon=pl011,0x09000000",
-        "-drive",
-        &format!("if=none,id=d0,format=raw,file={}", disk.display()),
-        "-device",
-        "virtio-blk-pci,drive=d0",
-        "-netdev",
-        "user,id=n0",
-        "-device",
-        "virtio-net-pci,netdev=n0",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::inherit());
+    let console = Console::spawn(&qemu, &kernel, &initrd, accel, FIRST_APPEND, Some(&disk))?;
+    first_boot(console)?;
 
-    let mut child = cmd.spawn().map_err(|e| format!("failed to spawn QEMU: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("missing QEMU stdin")?;
-    let mut stdout = child.stdout.take().ok_or("missing QEMU stdout")?;
+    let console = Console::spawn(&qemu, &kernel, &initrd, accel, INIT_APPEND, None)?;
+    second_boot(console)?;
 
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let reader = thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        loop {
-            match stdout.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    let mut transcript = String::new();
-    let res = (|| -> Result {
-        // Wait for initial BusyBox prompt from rdinit=/bin/sh (`~ #`).
-        wait_for(&rx, &mut transcript, "~ #", Duration::from_secs(90))?;
-
-        // Install BusyBox applets inside Alpine's raw initramfs (since /init didn't run).
-        send_cmd(
-            &mut stdin,
-            "mkdir -p /usr/bin /usr/sbin /sbin; /bin/busybox --install -s; printf 'BB_%s\\n' OK",
-        )?;
-        wait_for(&rx, &mut transcript, "BB_OK", Duration::from_secs(15))?;
-
-        send_cmd(
-            &mut stdin,
-            "mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev; printf 'MNT_%s\\n' OK",
-        )?;
-        wait_for(&rx, &mut transcript, "MNT_OK", Duration::from_secs(20))?;
-
-        send_cmd(&mut stdin, "uname -a; printf 'UN_%s\\n' OK")?;
-        wait_for(&rx, &mut transcript, "UN_OK", Duration::from_secs(15))?;
-        if !transcript.contains("aarch64") {
-            return Err("uname -a did not report aarch64".into());
-        }
-
-        // Load virtio drivers present in initramfs-virt.
-        send_cmd(
-            &mut stdin,
-            "modprobe virtio_pci 2>/dev/null || true; modprobe virtio_blk 2>/dev/null || true; modprobe virtio_net 2>/dev/null || true; sleep 1; printf 'MOD_%s\\n' OK",
-        )?;
-        wait_for(&rx, &mut transcript, "MOD_OK", Duration::from_secs(30))?;
-
-        // Check /proc/cpuinfo features.
-        send_cmd(&mut stdin, "grep -i Features /proc/cpuinfo; printf 'CPU_%s\\n' OK")?;
-        wait_for(&rx, &mut transcript, "CPU_OK", Duration::from_secs(15))?;
-
-        // virtio-blk-pci write/sync/readback check.
-        send_cmd(
-            &mut stdin,
-            "printf 'LUIGI_BLK_OK_1234567890' | dd of=/dev/vda bs=512 count=1 conv=sync 2>/dev/null; sync; printf 'BLK_%s:%s\\n' RD \"$(dd if=/dev/vda bs=23 count=1 2>/dev/null)\"",
-        )?;
-        wait_for(
-            &rx,
-            &mut transcript,
-            "BLK_RD:LUIGI_BLK_OK_1234567890",
-            Duration::from_secs(30),
-        )?;
-
-        // virtio-net-pci probe check.
-        send_cmd(&mut stdin, "ls /sys/class/net; printf 'NET_%s\\n' OK")?;
-        wait_for(&rx, &mut transcript, "NET_OK", Duration::from_secs(15))?;
-        if !transcript.contains("eth0") {
-            return Err("eth0 not found in /sys/class/net".into());
-        }
-
-        // Userspace FP + SHA256 check.
-        send_cmd(
-            &mut stdin,
-            "printf 'FP_%s:%s\\n' RES \"$(awk 'BEGIN { printf \"%.6f\", sqrt(2.0)*3.14159265 }')\"",
-        )?;
-        wait_for(&rx, &mut transcript, "FP_RES:4.44288", Duration::from_secs(15))?;
-
-        send_cmd(
-            &mut stdin,
-            "printf 'SHA_%s:%s\\n' RES \"$(printf 'luigi' | sha256sum | cut -d' ' -f1)\"",
-        )?;
-        wait_for(
-            &rx,
-            &mut transcript,
-            "SHA_RES:5839ecdfd43bc7467f77cba4a40ea64c8ee5f986f61cf16a0e024ed2225891a4",
-            Duration::from_secs(15),
-        )?;
-
-        // Clean PSCI poweroff.
-        send_cmd(&mut stdin, "poweroff -f")?;
-        Ok(())
-    })();
-
-    if res.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|e| format!("wait failed: {e}"))?;
-    let _ = reader.join();
-    res?;
-
-    if !status.success() {
-        return Err(format!("QEMU exited with non-zero status: {status}"));
-    }
-    println!("\nlinux-boot: PASS (shell, virtio-blk, virtio-net, FP/crypto, PSCI poweroff)");
+    println!("\nlinux-boot: PASS (shell, virtio-blk, virtio-net, FP/crypto, stress, PSCI poweroff, /init)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ECHOED: &str = "uname -m; printf '\\n<%s:%s>\\n' LUIGI_END $?\r\n";
+
+    #[test]
+    fn echoed_command_does_not_match_marker() {
+        let text = format!("{ECHOED}aarch64\r\n");
+        assert_eq!(find_end_marker(&text), None);
+    }
+
+    #[test]
+    fn wrapped_echo_does_not_match_marker() {
+        let wrapped = "printf '\\n<%s:%s>\\n'\r\nLUIGI_END $?\r\n";
+        assert_eq!(find_end_marker(wrapped), None);
+    }
+
+    #[test]
+    fn parses_non_zero_status() {
+        let text = "something failed\r\n<LUIGI_END:7>\r\n";
+        let (start, status) = find_end_marker(text).unwrap();
+        assert_eq!(status, 7);
+        assert_eq!(&text[..start], "something failed\r\n");
+    }
+
+    #[test]
+    fn marker_split_across_chunks() {
+        let mut transcript = String::from("out\r\n<LUIGI_E");
+        assert_eq!(find_end_marker(&transcript), None);
+        transcript.push_str("ND:0>\r\n");
+        assert_eq!(find_end_marker(&transcript).map(|(_, status)| status), Some(0));
+    }
+
+    #[test]
+    fn stale_marker_before_offset_is_ignored() {
+        let transcript = "stale\r\n<LUIGI_END:0>\r\nnew\r\n<LUIGI_END:9>\r\n";
+        let offset = "stale\r\n<LUIGI_END:0>\r\n".len();
+        let (start, status) = find_end_marker(&transcript[offset..]).unwrap();
+        assert_eq!(status, 9);
+        assert_eq!(&transcript[offset..][..start], "new\r\n");
+    }
 }
