@@ -170,6 +170,43 @@ pub const FAULT_ATOMIC_CMPXCHG16B: u8 = 6;
 
 pub const MAX_FAULT_ENTRIES: usize = crate::views::CTRL_FAULT_HALF_SIZE / core::mem::size_of::<FaultEntry>();
 
+/// Direct-mapped shared block map entry: a guest block's PC, packed view/PA key, and host address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockMapEntry {
+    pub pc: u64,
+    pub pa_key: u64,
+    /// Host entry address; `0` means empty.
+    pub host: u64,
+}
+
+pub const BLOCK_MAP_ENTRIES: usize = 1 << 17;
+pub const BLOCK_MAP_SIZE: usize = BLOCK_MAP_ENTRIES * core::mem::size_of::<BlockMapEntry>();
+
+/// Packs the full guest physical address (`pa < 2^48`) with the translation view fields in the free high bits.
+#[inline]
+pub const fn block_pa_key(pa: u64, el: u8, mmu_on: bool, tbi: bool, fp_en: bool) -> u64 {
+    (pa & 0x0000_FFFF_FFFF_FFFF)
+        | ((el as u64) << 48)
+        | ((mmu_on as u64) << 56)
+        | ((tbi as u64) << 57)
+        | ((fp_en as u64) << 58)
+}
+
+/// Direct-mapped slot index: cheap multiplicative hash of `pc >> 2` mixed with `pa_key`.
+#[inline]
+pub const fn block_map_index(pc: u64, pa_key: u64) -> usize {
+    let h = ((pc >> 2) ^ pa_key).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> (64 - 17)) as usize
+}
+
+/// Whether FP/SIMD is enabled at `el` by `CPACR_EL1.FPEN` (`0b11` for EL0; `0b01`/`0b11` for EL1).
+#[inline]
+pub const fn fp_enabled(cpacr_el1: u64, el: u8) -> bool {
+    let fpen = (cpacr_el1 >> 20) & 3;
+    if el == 0 { fpen == 3 } else { fpen == 1 || fpen == 3 }
+}
+
 /// Trace event kinds recorded in [`TraceRing`].
 pub const TRACE_TRANSLATE: u32 = 1;
 pub const TRACE_EXCEPTION: u32 = 2;
@@ -341,6 +378,9 @@ const _: () = {
     assert!(core::mem::size_of::<VcpuPrivState>() <= crate::views::CTRL_PRIV_SIZE);
     assert!(core::mem::size_of::<FaultEntry>() == 40);
     assert!(core::mem::size_of::<SoftTlbEntry>() == 16);
+    assert!(core::mem::size_of::<BlockMapEntry>() == 24);
+    assert!(crate::views::CTRL_OFF_BLOCK_MAP.is_multiple_of(4096));
+    assert!(crate::views::CTRL_OFF_BLOCK_MAP + BLOCK_MAP_SIZE <= crate::views::CTRL_SIZE);
 };
 
 impl VcpuPrivState {

@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use luigi_mmu::proto::{
-    FAULT_IMM, FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, FaultEntry,
-    MAX_FAULT_ENTRIES, TRANSLATE_ERROR, TRANSLATE_INSN_ABORT, TRANSLATE_OK, VcpuPrivState,
+    BLOCK_MAP_SIZE, BlockMapEntry, FAULT_IMM, FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX,
+    FAULT_WRITE, FaultEntry, MAX_FAULT_ENTRIES, TRANSLATE_ERROR, TRANSLATE_INSN_ABORT, TRANSLATE_OK, VcpuPrivState,
+    block_map_index, block_pa_key, fp_enabled,
 };
 use luigi_mmu::views::{
     CODE_EL0_ALLOC_START, CODE_EL0_SIZE, CODE_EL0_VA_BASE, CODE_EL1_SIZE, CODE_EL1_VA_BASE, CTRL_FAULT_HALF_SIZE,
-    CTRL_OFF_EL0_LOOKUP, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE,
+    CTRL_OFF_BLOCK_MAP, CTRL_OFF_EL0_LOOKUP, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE,
 };
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, PhysReader, walk};
 use luigi_x86::{Config, MemMode};
@@ -98,6 +99,7 @@ impl JitService {
         self.page_index.clear();
         priv_state.fault_count[0].store(0, Ordering::Release);
         priv_state.fault_count[1].store(0, Ordering::Release);
+        clear_block_map(ctrl);
         clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL1_LOOKUP);
         clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL0_LOOKUP);
     }
@@ -109,6 +111,7 @@ impl JitService {
     /// after this one is translated again.
     pub fn request_flush(&mut self, ctrl: &mut [u8]) {
         self.flush_requested = true;
+        clear_block_map(ctrl);
         clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL1_LOOKUP);
         clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL0_LOOKUP);
     }
@@ -126,6 +129,8 @@ impl JitService {
         let mut removed = false;
         for key in keys {
             if self.cache.remove(&key).is_some() {
+                let pa_key = block_pa_key(key.pa, key.el, key.mmu_on, key.tbi, key.fp_en);
+                clear_block_map_key(ctrl, key.pc, pa_key);
                 removed = true;
             }
         }
@@ -166,8 +171,7 @@ impl JitService {
         };
         let mmu_on = cfg.mmu_enabled();
         let tbi = cfg.tbi0();
-        let fpen = (priv_state.cpacr_el1 >> 20) & 3;
-        let fp_en = if el == 0 { fpen == 3 } else { fpen == 1 || fpen == 3 };
+        let fp_en = fp_enabled(priv_state.cpacr_el1, el);
 
         // Walk guest page tables and check execute permissions (P-1).
         let pa = if mmu_on {
@@ -193,7 +197,9 @@ impl JitService {
             tbi,
             fp_en,
         };
+        let pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en);
         if let Some(hit) = self.cache.get(&key) {
+            write_block_map_entry(ctrl, pc, pa_key, hit.entry_va);
             write_lookup_entry(ctrl, el, pc, hit.entry_va);
             return (TRANSLATE_OK, hit.entry_va);
         }
@@ -265,6 +271,7 @@ impl JitService {
         };
         self.page_index.entry(block.pa_page).or_default().push(key);
         self.cache.insert(key, block);
+        write_block_map_entry(ctrl, pc, pa_key, entry_va);
         write_lookup_entry(ctrl, el, pc, entry_va);
         self.translations += 1;
         self.host_bytes += compiled.code.len() as u64;
@@ -364,6 +371,44 @@ fn clear_lookup_in_ctrl(ctrl: &mut [u8], off: usize) {
     }
 }
 
+fn block_map_entry_off(idx: usize) -> usize {
+    CTRL_OFF_BLOCK_MAP + idx * std::mem::size_of::<BlockMapEntry>()
+}
+
+fn write_block_map_entry(ctrl: &mut [u8], pc: u64, pa_key: u64, host: u64) {
+    let idx = block_map_index(pc, pa_key);
+    let off = block_map_entry_off(idx);
+    ctrl[off..off + 8].copy_from_slice(&pc.to_le_bytes());
+    ctrl[off + 8..off + 16].copy_from_slice(&pa_key.to_le_bytes());
+    ctrl[off + 16..off + 24].copy_from_slice(&host.to_le_bytes());
+}
+
+fn read_block_map_entry(ctrl: &[u8], idx: usize) -> BlockMapEntry {
+    let off = block_map_entry_off(idx);
+    BlockMapEntry {
+        pc: u64::from_le_bytes(ctrl[off..off + 8].try_into().unwrap()),
+        pa_key: u64::from_le_bytes(ctrl[off + 8..off + 16].try_into().unwrap()),
+        host: u64::from_le_bytes(ctrl[off + 16..off + 24].try_into().unwrap()),
+    }
+}
+
+fn clear_block_map_entry(ctrl: &mut [u8], idx: usize) {
+    let off = block_map_entry_off(idx);
+    ctrl[off..off + std::mem::size_of::<BlockMapEntry>()].fill(0);
+}
+
+fn clear_block_map_key(ctrl: &mut [u8], pc: u64, pa_key: u64) {
+    let idx = block_map_index(pc, pa_key);
+    let entry = read_block_map_entry(ctrl, idx);
+    if entry.pc == pc && entry.pa_key == pa_key {
+        clear_block_map_entry(ctrl, idx);
+    }
+}
+
+fn clear_block_map(ctrl: &mut [u8]) {
+    ctrl[CTRL_OFF_BLOCK_MAP..CTRL_OFF_BLOCK_MAP + BLOCK_MAP_SIZE].fill(0);
+}
+
 fn write_lookup_entry(ctrl: &mut [u8], el: u8, pc: u64, entry_va: u64) {
     let table_off = if el == 0 {
         CTRL_OFF_EL0_LOOKUP
@@ -380,7 +425,7 @@ fn write_lookup_entry(ctrl: &mut [u8], el: u8, pc: u64, entry_va: u64) {
 mod tests {
     use super::*;
 
-    use luigi_mmu::views::{CTRL_FAULT_HALF_SIZE, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE};
+    use luigi_mmu::views::{CTRL_FAULT_HALF_SIZE, CTRL_OFF_BLOCK_MAP, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE};
     use luigi_x86::FaultSite;
 
     fn zeroed_priv() -> Box<VcpuPrivState> {
@@ -389,7 +434,7 @@ mod tests {
     }
 
     fn test_ctrl() -> Vec<u8> {
-        vec![0u8; CTRL_OFF_FAULT_TABLE + CTRL_FAULT_HALF_SIZE + 4096]
+        vec![0u8; CTRL_OFF_BLOCK_MAP + BLOCK_MAP_SIZE]
     }
 
     fn fault_site(rip_offset: usize, guest_pc: u64) -> FaultSite {
@@ -491,6 +536,8 @@ mod tests {
         let k3 = key(0x30, page_b + 0x30);
         for k in [k1, k2, k3] {
             let pa_page = k.pa & !0xFFF;
+            let pa_key = block_pa_key(k.pa, k.el, k.mmu_on, k.tbi, k.fp_en);
+            write_block_map_entry(&mut ctrl, k.pc, pa_key, 0x8000 + k.pc);
             jit.page_index.entry(pa_page).or_default().push(k);
             jit.cache.insert(
                 k,
@@ -500,6 +547,14 @@ mod tests {
                 },
             );
         }
+        let key_of = |k: &CacheKey| block_pa_key(k.pa, k.el, k.mmu_on, k.tbi, k.fp_en);
+        let idx1 = block_map_index(k1.pc, key_of(&k1));
+        let idx2 = block_map_index(k2.pc, key_of(&k2));
+        let idx3 = block_map_index(k3.pc, key_of(&k3));
+        assert!(
+            idx1 != idx2 && idx1 != idx3 && idx2 != idx3,
+            "hash collision in test setup"
+        );
 
         jit.invalidate(false, 0x3000, &mut ctrl, &mut ps);
         assert_eq!(jit.cache.len(), 3);
@@ -508,6 +563,7 @@ mod tests {
                 .iter()
                 .all(|&b| b == 0)
         );
+        assert_eq!(read_block_map_entry(&ctrl, idx1).host, 0x8000 + k1.pc);
 
         jit.invalidate(false, page_a + 0x123, &mut ctrl, &mut ps);
         assert!(!jit.cache.contains_key(&k1));
@@ -519,9 +575,72 @@ mod tests {
                 .iter()
                 .all(|&b| b == 0xFF)
         );
+        assert_eq!(read_block_map_entry(&ctrl, idx1).host, 0);
+        assert_eq!(read_block_map_entry(&ctrl, idx2).host, 0);
+        let e3 = read_block_map_entry(&ctrl, idx3);
+        assert_eq!(e3.host, 0x8000 + k3.pc);
+        assert_eq!(e3.pa_key, key_of(&k3));
+        assert_eq!(e3.pc, k3.pc);
 
         jit.flush_all(&mut ctrl, &mut ps);
         assert!(jit.cache.is_empty());
         assert!(jit.page_index.is_empty());
+        assert_eq!(read_block_map_entry(&ctrl, idx3).host, 0);
+    }
+
+    #[test]
+    fn block_pa_key_distinguishes_fields() {
+        let base_pa = 0x0000_1234_5678_9ABC;
+        let mut seen = std::collections::HashSet::new();
+        for el in [0u8, 1, 0x5A, 0xFF] {
+            for mmu_on in [false, true] {
+                for tbi in [false, true] {
+                    for fp_en in [false, true] {
+                        for pa in [base_pa, base_pa | (1 << 47)] {
+                            let key = block_pa_key(pa, el, mmu_on, tbi, fp_en);
+                            assert_eq!(key & 0x0000_FFFF_FFFF_FFFF, pa & 0x0000_FFFF_FFFF_FFFF);
+                            assert!(seen.insert(key), "duplicate packed key {key:#x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn translate_fills_block_map_and_resets_clear_it() {
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0;
+        let mut ctrl = test_ctrl();
+        let code = 0xf9400020u32.to_le_bytes(); // ldr x0, [x1]
+        let mem = SlicePhysMem {
+            ram: &code,
+            ram_base: 0,
+        };
+        let mut code_rw = vec![0u8; 4096];
+        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len());
+        let pa_key = block_pa_key(0, 1, false, false, false);
+        let idx = block_map_index(0, pa_key);
+
+        let (status, entry_va) = jit.translate(0, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
+        assert_eq!(status, TRANSLATE_OK);
+        let entry = read_block_map_entry(&ctrl, idx);
+        assert_eq!(entry.pc, 0);
+        assert_eq!(entry.pa_key, pa_key);
+        assert_eq!(entry.host, entry_va);
+
+        // A cache hit rewrites the map entry too.
+        clear_block_map(&mut ctrl);
+        let (status, hit_va) = jit.translate(0, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
+        assert_eq!(status, TRANSLATE_OK);
+        assert_eq!(hit_va, entry_va);
+        assert_eq!(read_block_map_entry(&ctrl, idx).host, entry_va);
+
+        jit.request_flush(&mut ctrl);
+        assert_eq!(read_block_map_entry(&ctrl, idx).host, 0);
+
+        write_block_map_entry(&mut ctrl, 0, pa_key, entry_va);
+        jit.flush_all(&mut ctrl, &mut ps);
+        assert_eq!(read_block_map_entry(&ctrl, idx).host, 0);
     }
 }

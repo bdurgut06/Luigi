@@ -65,6 +65,8 @@ pub const CTRL_FAULT_HALF_SIZE: usize = CTRL_FAULT_TABLE_SIZE / 2;
 /// Page-table pool (28 MiB, `U=0, R/W=1, NX=1`).
 pub const CTRL_OFF_PT_POOL: usize = 0x0104_9000;
 pub const CTRL_PT_POOL_SIZE: usize = 28 << 20;
+/// Direct-mapped shared block map (3 MiB, `U=0, R/W=1, NX=1`), right after the PT pool.
+pub const CTRL_OFF_BLOCK_MAP: usize = CTRL_OFF_PT_POOL + CTRL_PT_POOL_SIZE;
 
 /// Convenience virtual addresses for control regions.
 pub const CTX_VA: u64 = CTRL_VA_BASE + CTRL_OFF_CTX as u64;
@@ -82,6 +84,7 @@ pub const IST1_STACK_TOP_VA: u64 = CTRL_VA_BASE + (CTRL_OFF_IST1_STACK + CTRL_IS
 pub const IST2_STACK_TOP_VA: u64 = CTRL_VA_BASE + (CTRL_OFF_IST2_STACK + CTRL_IST_STACK_SIZE) as u64;
 pub const FAULT_TABLE_VA: u64 = CTRL_VA_BASE + CTRL_OFF_FAULT_TABLE as u64;
 pub const PT_POOL_VA: u64 = CTRL_VA_BASE + CTRL_OFF_PT_POOL as u64;
+pub const BLOCK_MAP_VA: u64 = CTRL_VA_BASE + CTRL_OFF_BLOCK_MAP as u64;
 
 /// Translated EL1 code cache (32 MiB, `U=0, R/W=0, NX=0`).
 pub const CODE_EL1_VA_BASE: u64 = 0xFFFF_8000_1000_0000;
