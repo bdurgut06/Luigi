@@ -522,10 +522,12 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 // SAFETY: single-vCPU stub with IF=0.
                 let shadow = unsafe { shadow::get() };
                 if old_base != new_base {
+                    shadow::clear_soft_tlb(priv_state.soft_tlb_va);
                     shadow.unpatch_all_chains();
                     shadow.flush_kernel();
                     shadow::clear_lookup(priv_state.el1_lookup_va);
-                } else if (priv_state.tcr_el1 & TCR_A1) != 0 && ((old ^ val) >> 48) != 0 {
+                }
+                if (priv_state.tcr_el1 & TCR_A1) != 0 && ((old ^ val) >> 48) != 0 {
                     // Linux writes TTBR1 on every context switch just to change the ASID when TCR_EL1.A1=1;
                     // treat an ASID-only change like a TTBR0 change.
                     shadow::clear_soft_tlb(priv_state.soft_tlb_va);

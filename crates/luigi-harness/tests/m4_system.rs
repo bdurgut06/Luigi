@@ -131,6 +131,12 @@ fn m4_permissions_p1() {
 
 #[test]
 #[ignore = "requires /dev/kvm and clang+lld"]
+fn m4_soft_tlb() {
+    run_kernel("soft_tlb", "SOFT_TLB_PASS");
+}
+
+#[test]
+#[ignore = "requires /dev/kvm and clang+lld"]
 fn m4_timer_uart_gic() {
     run_kernel("timer_uart_gic", "TIMER_UART_GIC_PASS");
 }

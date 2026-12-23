@@ -1665,7 +1665,7 @@ impl<'a> Emitter<'a> {
         self.a.mov_rr(Size::Q, Reg::RAX, Reg::RDX);
         self.a.alu_ri(Alu::And, Size::Q, Reg::RAX, -4096);
         let tag_flags = ((is_write as i32) << 1) | 1;
-        self.a.alu_ri(Alu::Or, Size::D, Reg::RAX, tag_flags);
+        self.a.alu_ri(Alu::Or, Size::Q, Reg::RAX, tag_flags);
         self.a.alu_rm(Alu::Cmp, Size::Q, Reg::RAX, Mem::base(Reg::RCX, 0));
         self.a.jcc(Cc::Ne, miss);
 
