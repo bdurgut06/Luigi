@@ -200,7 +200,12 @@ When the vCPU needs a translation for `(view, ASID, EL, PC)`, the host:
 4. On success, it reuses an existing translation for that PC and **physical** address if one exists, and otherwise
    translates.
 
-Translations are keyed by `(guest PC, guest PA, EL, MMU enabled, TBI0, FPEN)`. **Lookup entries** (VA →
+Translations are keyed by `(guest PC, guest PA, EL, MMU enabled, TBI0, FPEN)`. For EL0 the key holds only the PC's
+page offset: user code is **relocatable**, so all virtual addresses that map a physical page share its translations.
+Without this, address randomization makes every new process translate the same libraries again. Relocatable code
+reads its page's address from `ctx.pc_page`, fault entries hold page offsets, and a direct branch to another page
+probes the lookup table instead of being chained, since the next page can differ between mappings. EL1 code keeps
+absolute addresses. **Lookup entries** (VA →
 translation) are per `(view, ASID, EL)` and are dropped by `TLBI`, so the next execution re-walks and re-checks
 permissions. Blocks never cross a guest page, so one check covers a block. Same-page direct chains are never
 unlinked; cross-page chains are recorded and unlinked on `TLBI`, `TTBR` and other translation-state changes. On a

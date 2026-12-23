@@ -118,3 +118,14 @@ fn vectors_three_registers_unoptimized() {
         ..Options::default()
     });
 }
+
+#[test]
+fn vectors_relocatable() {
+    for optimize in [true, false] {
+        run_vectors(Options {
+            optimize,
+            relocatable: true,
+            ..Options::default()
+        });
+    }
+}

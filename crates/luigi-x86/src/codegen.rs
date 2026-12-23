@@ -1724,7 +1724,7 @@ impl<'a> Emitter<'a> {
             self.a.bind(label);
             match stub {
                 Stub::Chain { pc, site } => {
-                    self.a.mov_imm(Reg::RAX, pc, false);
+                    self.load_pc(pc);
                     self.a.store(Size::Q, ctx_mem(ctx::PC), Reg::RAX);
                     self.a.store_imm(Size::D, ctx_mem(ctx::EXIT_REASON), exit::CHAIN as i32);
                     let cross_page = (pc & !0xFFF) != (self.r.entry_pc & !0xFFF);
@@ -1738,7 +1738,7 @@ impl<'a> Emitter<'a> {
                         .store_imm(Size::D, ctx_mem(ctx::EXIT_REASON), exit::INDIRECT as i32);
                 }
                 Stub::Pending => {
-                    self.a.mov_imm(Reg::RAX, self.r.entry_pc, false);
+                    self.load_pc(self.r.entry_pc);
                     self.a.store(Size::Q, ctx_mem(ctx::PC), Reg::RAX);
                     self.a
                         .store_imm(Size::D, ctx_mem(ctx::EXIT_REASON), exit::PENDING as i32);
@@ -1851,6 +1851,11 @@ impl<'a> Emitter<'a> {
                         self.a.store(Size::Q, m, r);
                     }
                 }
+            }
+            Inst::GetPcPage => {
+                let d = self.dst(v);
+                self.a.load(Size::Q, d, ctx_mem(ctx::PC_PAGE));
+                self.finish(v, d);
             }
             Inst::GetFpcr => {
                 let d = self.dst(v);
@@ -2106,6 +2111,12 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
+            // The same code may run at several addresses, and what is mapped at an offset outside this page differs
+            // between them, so such an exit cannot be chained.
+            Inst::ExitDirect { pc } if self.r.relocatable && pc >= 0x1000 => {
+                self.load_pc(pc);
+                self.exit_to_rax();
+            }
             Inst::ExitDirect { pc } => {
                 // The rel32 field is 4-byte aligned so the runtime can patch it with one atomic store.
                 self.a.align(4, 1);
@@ -2118,21 +2129,11 @@ impl<'a> Emitter<'a> {
             }
             Inst::ExitIndirect { target } => {
                 self.move_into(Reg::RAX, target);
-                self.a.mov_rr(Size::Q, Reg::RCX, Reg::RAX);
-                self.a.shift_ri(ShiftOp::Shr, Size::Q, Reg::RCX, 2);
-                self.a
-                    .alu_ri(Alu::And, Size::D, Reg::RCX, (abi::LOOKUP_ENTRIES - 1) as i32);
-                self.a.shift_ri(ShiftOp::Shl, Size::D, Reg::RCX, 4);
-                self.a.alu_rm(Alu::Add, Size::Q, Reg::RCX, ctx_mem(ctx::LOOKUP));
-                self.a.alu_rm(Alu::Cmp, Size::Q, Reg::RAX, Mem::base(Reg::RCX, 0));
-                let miss = self.a.new_label();
-                self.a.jcc(Cc::Ne, miss);
-                self.a.jmp_indirect(Mem::base(Reg::RCX, 8));
-                self.stubs.push((miss, Stub::Indirect));
+                self.exit_to_rax();
             }
             Inst::ExitException { kind, pc, imm } => {
                 let index = ExceptionKind::ALL.iter().position(|&k| k == kind).expect("listed") as u32;
-                self.a.mov_imm(Reg::RAX, pc, false);
+                self.load_pc(pc);
                 self.a.store(Size::Q, ctx_mem(ctx::PC), Reg::RAX);
                 self.a.store_imm(
                     Size::D,
@@ -2144,6 +2145,39 @@ impl<'a> Emitter<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Loads the guest address that `pc` (an address stored in the region) stands for into `rax`.
+    fn load_pc(&mut self, pc: u64) {
+        if !self.r.relocatable {
+            self.a.mov_imm(Reg::RAX, pc, false);
+            return;
+        }
+        // Offsets come from direct branches, which reach at most 128 MiB.
+        let offset = i32::try_from(pc as i64).expect("branch offset fits in 32 bits");
+        self.a.load(Size::Q, Reg::RAX, ctx_mem(ctx::PC_PAGE));
+        if offset != 0 {
+            self.a.alu_ri(Alu::Add, Size::Q, Reg::RAX, offset);
+        }
+    }
+
+    /// Leaves the region to the guest address in `rax`, through the lookup table.
+    fn exit_to_rax(&mut self) {
+        self.a.mov_rr(Size::Q, Reg::RCX, Reg::RAX);
+        self.a.shift_ri(ShiftOp::Shr, Size::Q, Reg::RCX, 2);
+        self.a
+            .alu_ri(Alu::And, Size::D, Reg::RCX, (abi::LOOKUP_ENTRIES - 1) as i32);
+        self.a.shift_ri(ShiftOp::Shl, Size::D, Reg::RCX, 4);
+        self.a.alu_rm(Alu::Add, Size::Q, Reg::RCX, ctx_mem(ctx::LOOKUP));
+        self.a.alu_rm(Alu::Cmp, Size::Q, Reg::RAX, Mem::base(Reg::RCX, 0));
+        let miss = self.a.new_label();
+        self.a.jcc(Cc::Ne, miss);
+        if self.r.relocatable {
+            self.a.alu_ri(Alu::And, Size::Q, Reg::RAX, -0x1000);
+            self.a.store(Size::Q, ctx_mem(ctx::PC_PAGE), Reg::RAX);
+        }
+        self.a.jmp_indirect(Mem::base(Reg::RCX, 8));
+        self.stubs.push((miss, Stub::Indirect));
     }
 
     /// Zero-extends the low `ty.bits()` bits of `d` in place (for `i1`/`i8`/`i16` results of wider operations).

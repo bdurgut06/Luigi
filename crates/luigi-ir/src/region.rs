@@ -13,6 +13,10 @@ use crate::types::{
 pub struct Region {
     /// Guest address of the first instruction.
     pub entry_pc: u64,
+    /// True if the region can run at any page-aligned displacement. Its guest addresses (`entry_pc`, instruction
+    /// PCs and the `pc` of exits) are then wrapping offsets from the start of the page that holds its entry, and
+    /// [`Inst::GetPcPage`] gives the address of that page.
+    pub relocatable: bool,
     insts: Vec<InstData>,
     /// Guest PC corresponding to each instruction in `insts`.
     inst_pcs: Vec<u64>,
@@ -23,9 +27,20 @@ impl Region {
     pub fn new(entry_pc: u64) -> Region {
         Region {
             entry_pc,
+            relocatable: false,
             insts: Vec::new(),
             inst_pcs: Vec::new(),
             blocks: vec![Vec::new()],
+        }
+    }
+
+    /// The guest address that `pc` (an address stored in this region) stands for when the region's entry is at
+    /// guest address `entry`.
+    pub fn resolve_pc(&self, entry: u64, pc: u64) -> u64 {
+        if self.relocatable {
+            (entry & !0xFFF).wrapping_add(pc)
+        } else {
+            pc
         }
     }
 
@@ -198,6 +213,23 @@ impl Builder {
             current: Block::ENTRY,
             current_pc: entry_pc,
         }
+    }
+
+    /// A builder for a relocatable region ([`Region::relocatable`]) whose entry is `page_offset` bytes into a page.
+    pub fn new_relocatable(page_offset: u64) -> Builder {
+        let mut b = Builder::new(page_offset);
+        b.region.relocatable = true;
+        b
+    }
+
+    /// The `i64` guest address that `pc` stands for (see [`Region::resolve_pc`]).
+    pub fn pc_value(&mut self, pc: u64) -> Value {
+        let offset = self.i64(pc);
+        if !self.region.relocatable {
+            return offset;
+        }
+        let page = self.push_value(Inst::GetPcPage, Type::I64);
+        self.add(page, offset)
     }
 
     /// Sets the guest PC recorded for subsequent emitted instructions.

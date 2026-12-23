@@ -131,6 +131,12 @@ fn m4_permissions_p1() {
 
 #[test]
 #[ignore = "requires /dev/kvm and clang+lld"]
+fn m4_shared_code() {
+    run_kernel("shared_code", "SHARED_CODE_PASS");
+}
+
+#[test]
+#[ignore = "requires /dev/kvm and clang+lld"]
 fn m4_soft_tlb() {
     run_kernel("soft_tlb", "SOFT_TLB_PASS");
 }

@@ -45,7 +45,8 @@ pub fn print(region: &Region) -> String {
         None => format!("?{}", v.0),
     };
 
-    let mut out = format!("region {:#x}\n", region.entry_pc);
+    let suffix = if region.relocatable { " relocatable" } else { "" };
+    let mut out = format!("region {:#x}{suffix}\n", region.entry_pc);
     for b in region.blocks() {
         let _ = writeln!(out, "b{}:", b.0);
         for &v in region.block_insts(b) {
@@ -272,7 +273,13 @@ pub fn parse(text: &str) -> Result<Region, ParseError> {
                 if region.is_some() {
                     return Err(fail("second region header".into()));
                 }
-                region = Some(Region::new(parse_u64(pc).map_err(fail)?));
+                let (pc, relocatable) = match pc.strip_suffix(" relocatable") {
+                    Some(pc) => (pc.trim(), true),
+                    None => (*pc, false),
+                };
+                let mut r = Region::new(parse_u64(pc).map_err(fail)?);
+                r.relocatable = relocatable;
+                region = Some(r);
             }
             Line::Label(name) => {
                 let r = region.as_mut().ok_or_else(|| fail("missing `region` header".into()))?;
@@ -441,6 +448,10 @@ fn parse_inst(body: &str, values: &HashMap<&str, Value>, blocks: &HashMap<&str, 
                 hi,
                 value: val(ops[2])?,
             }
+        }
+        "get_pc_page" => {
+            want(0)?;
+            Inst::GetPcPage
         }
         "get_fpcr" => {
             want(0)?;

@@ -33,6 +33,8 @@ enum Slot {
     Reg(GuestReg),
     Flags,
     VregHalf(u8, bool),
+    /// Never written, so every read after the first is forwarded.
+    PcPage,
     Fpcr,
     Fpsr,
 }
@@ -42,6 +44,7 @@ fn slot_read(inst: &Inst) -> Option<Slot> {
         Inst::GetReg { reg } => Some(Slot::Reg(reg)),
         Inst::GetFlags => Some(Slot::Flags),
         Inst::GetVregHalf { reg, hi } => Some(Slot::VregHalf(reg, hi)),
+        Inst::GetPcPage => Some(Slot::PcPage),
         Inst::GetFpcr => Some(Slot::Fpcr),
         Inst::GetFpsr => Some(Slot::Fpsr),
         _ => None,
@@ -60,7 +63,7 @@ fn slot_write(inst: &Inst) -> Option<(Slot, Value)> {
 }
 
 fn is_fp_slot(slot: Slot) -> bool {
-    !matches!(slot, Slot::Reg(_))
+    !matches!(slot, Slot::Reg(_) | Slot::PcPage)
 }
 
 /// Applies a substitution map (value → replacement, possibly chained) to every operand.

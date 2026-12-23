@@ -13,6 +13,7 @@ macro_rules! visit_args {
             | Inst::GetReg { .. }
             | Inst::GetFlags
             | Inst::GetVregHalf { .. }
+            | Inst::GetPcPage
             | Inst::GetFpcr
             | Inst::GetFpsr
             | Inst::GetCasOld { .. }
@@ -169,6 +170,9 @@ pub enum Inst {
         hi: bool,
         value: Value,
     },
+    /// The guest address of the page that the region is running from (`i64`). Only in relocatable regions; see
+    /// [`crate::Region::relocatable`].
+    GetPcPage,
     /// Reads `FPCR` zero-extended to `i64`.
     GetFpcr,
     /// Writes `FPCR` (low 32 bits).
@@ -453,6 +457,7 @@ impl Inst {
             Inst::SetFlags { .. } => "set_flags",
             Inst::GetVregHalf { .. } => "get_vreg_half",
             Inst::SetVregHalf { .. } => "set_vreg_half",
+            Inst::GetPcPage => "get_pc_page",
             Inst::GetFpcr => "get_fpcr",
             Inst::SetFpcr { .. } => "set_fpcr",
             Inst::GetFpsr => "get_fpsr",

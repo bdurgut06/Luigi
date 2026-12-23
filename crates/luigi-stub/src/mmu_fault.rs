@@ -28,9 +28,15 @@ fn find_fault_entry(priv_state: &VcpuPrivState, rip: u64) -> Option<luigi_mmu::p
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         // SAFETY: host writes sorted entries before bumping `fault_count` with Release ordering.
-        let entry = unsafe { base.add(mid).read() };
+        let mut entry = unsafe { base.add(mid).read() };
         match entry.host_rip.cmp(&rip) {
-            core::cmp::Ordering::Equal => return Some(entry),
+            core::cmp::Ordering::Equal => {
+                if el == 0 {
+                    let pc_page = crate::ctx_read_u64(priv_state.ctx_va, crate::CTX_PC_PAGE);
+                    entry.guest_pc = pc_page.wrapping_add(entry.guest_pc);
+                }
+                return Some(entry);
+            }
             core::cmp::Ordering::Less => lo = mid + 1,
             core::cmp::Ordering::Greater => hi = mid,
         }

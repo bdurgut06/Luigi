@@ -38,6 +38,8 @@ pub struct Context {
     /// Old pair returned by `CASP` (`Inst::CasPair`).
     pub cas_old_lo: u64,
     pub cas_old_hi: u64,
+    /// Guest address of the page that relocatable code runs from.
+    pub pc_page: u64,
 }
 
 impl Default for Context {
@@ -65,6 +67,7 @@ impl Default for Context {
             _excl_pad: [0; 7],
             cas_old_lo: 0,
             cas_old_hi: 0,
+            pc_page: 0,
         }
     }
 }
@@ -91,6 +94,7 @@ const _: () = {
     assert!(offset_of!(Context, excl_size) == ctx::EXCL_SIZE as usize);
     assert!(offset_of!(Context, cas_old_lo) == ctx::CAS_OLD_LO as usize);
     assert!(offset_of!(Context, cas_old_hi) == ctx::CAS_OLD_HI as usize);
+    assert!(offset_of!(Context, pc_page) == ctx::PC_PAGE as usize);
     assert!(size_of::<Context>() == ctx::SIZE.next_multiple_of(16));
 };
 

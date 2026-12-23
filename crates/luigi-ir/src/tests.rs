@@ -203,3 +203,41 @@ fn builder_builds_verifiable_ir() {
     assert_eq!(state.flags(), 0b1001);
     assert_eq!(state.pc, 0x1004);
 }
+
+struct NoMemory;
+
+impl Memory for NoMemory {
+    fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), Fault> {
+        unreachable!()
+    }
+    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Fault> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn relocatable_region() {
+    let mut b = Builder::new_relocatable(0x10);
+    let v = b.pc_value(0x1ff8);
+    b.set_reg(GuestReg::X(0), v);
+    b.exit_direct(0u64.wrapping_sub(4));
+    let r = b.finish();
+    verify(&r).unwrap();
+    let text = text::print(&r);
+    assert!(text.starts_with("region 0x10 relocatable\n"), "{text}");
+    assert_eq!(text::print(&text::parse(&text).unwrap()), text);
+
+    for page in [0x5000u64, 0xAAAA_0000_1000] {
+        let mut state = GuestState {
+            pc: page + 0x10,
+            ..GuestState::default()
+        };
+        interp::run(&r, &mut state, &mut NoMemory);
+        assert_eq!(state.regs[0], page + 0x1ff8);
+        assert_eq!(state.pc, page - 4);
+    }
+
+    let mut absolute = r.clone();
+    absolute.relocatable = false;
+    assert!(verify(&absolute).is_err());
+}

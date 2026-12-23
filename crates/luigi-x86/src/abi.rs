@@ -50,7 +50,10 @@ pub mod ctx {
     /// Old pair returned by `CASP` (`Inst::CasPair`).
     pub const CAS_OLD_LO: i32 = 872;
     pub const CAS_OLD_HI: i32 = 880;
-    pub const SIZE: usize = 888;
+    /// Guest address of the page that a relocatable region runs from. The dispatcher sets it before entering
+    /// translated code, and relocatable regions update it when they leave their page.
+    pub const PC_PAGE: i32 = 888;
+    pub const SIZE: usize = 896;
 
     pub const fn reg(index: usize) -> i32 {
         REGS + 8 * index as i32

@@ -12,7 +12,8 @@ use core::sync::atomic::Ordering;
 use luigi_helpers as _;
 use luigi_mmu::proto::{
     BlockMapEntry, CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, TRACE_TRANSLATE,
-    TRANSLATE_INSN_ABORT, TRANSLATE_OK, TraceEvent, VcpuPrivState, block_map_index, block_pa_key, fp_enabled,
+    TRANSLATE_INSN_ABORT, TRANSLATE_OK, TraceEvent, VcpuPrivState, block_key_pc, block_map_index, block_pa_key,
+    fp_enabled,
 };
 use luigi_mmu::views::{
     BLOCK_MAP_VA, EL0_HELPER_VA, EL0_LOOKUP_RW_VA, EL0_LOOKUP_VA, KERNEL_GS_BASE, PRIV_VA, USER_GS_BASE, USER_TBI_MASK,
@@ -39,6 +40,7 @@ const CTX_VREGS: u64 = 320;
 const CTX_FPCR: u64 = 832;
 const CTX_FPSR: u64 = 836;
 const CTX_FLAG_N: u64 = 264;
+pub(crate) const CTX_PC_PAGE: u64 = 888;
 
 const EXIT_CHAIN: u32 = 1;
 const EXIT_INDIRECT: u32 = 2;
@@ -189,11 +191,12 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
         if let Some(pa) = pa {
             let fp_en = fp_enabled(ps.cpacr_el1, el);
             let pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en);
-            let idx = block_map_index(pc, pa_key);
+            let key_pc = block_key_pc(pc, el);
+            let idx = block_map_index(key_pc, pa_key);
             // SAFETY: `BLOCK_MAP_VA` is a page-aligned supervisor-mapped control region with
             // `BLOCK_MAP_ENTRIES` entries.
             let entry = unsafe { (BLOCK_MAP_VA as *const BlockMapEntry).add(idx).read() };
-            if entry.host != 0 && entry.pc == pc && entry.pa_key == pa_key {
+            if entry.host != 0 && entry.pc == key_pc && entry.pa_key == pa_key {
                 lookup_store(lookup_va, pc, entry.host);
                 return Some(entry.host);
             }
@@ -324,6 +327,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         }
 
         let run_status = if el == 0 {
+            ctx_write_u64(ctx, CTX_PC_PAGE, pc & !0xFFF);
             ctx_write_u64(ctx, CTX_LOOKUP, ps.el0_lookup_va);
             ctx_write_u64(ctx, CTX_EPILOGUE, ps.el0_epilogue_va);
             ctx_write_u64(ctx, CTX_HELPER_FN, EL0_HELPER_VA);

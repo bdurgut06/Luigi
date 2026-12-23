@@ -29,8 +29,27 @@ pub fn lift_block_with_fp(
     fp_enabled: bool,
     fetch: &mut dyn FnMut(u64) -> Option<u32>,
 ) -> Region {
-    let mut lifter = Lifter { b: Builder::new(pc) };
-    let mut pc = pc;
+    lift(Builder::new(pc), max_insns, fp_enabled, fetch)
+}
+
+/// Like [`lift_block_with_fp`], but the region is relocatable ([`Region::relocatable`]): it can run wherever a
+/// page with the same contents is mapped.
+pub fn lift_block_relocatable(
+    pc: u64,
+    max_insns: usize,
+    fp_enabled: bool,
+    fetch: &mut dyn FnMut(u64) -> Option<u32>,
+) -> Region {
+    let page = pc & !(PAGE_SIZE - 1);
+    let builder = Builder::new_relocatable(pc - page);
+    lift(builder, max_insns, fp_enabled, &mut |offset| {
+        fetch(page.wrapping_add(offset))
+    })
+}
+
+fn lift(builder: Builder, max_insns: usize, fp_enabled: bool, fetch: &mut dyn FnMut(u64) -> Option<u32>) -> Region {
+    let mut pc = builder.region().entry_pc;
+    let mut lifter = Lifter { b: builder };
     for i in 0..max_insns.max(1) {
         if i > 0 && pc.is_multiple_of(PAGE_SIZE) {
             break;
@@ -147,11 +166,11 @@ impl Lifter {
         let next = pc.wrapping_add(4);
         match insn {
             Insn::Adr { rd, offset } => {
-                let v = self.b.i64(pc.wrapping_add(offset as u64));
+                let v = self.b.pc_value(pc.wrapping_add(offset as u64));
                 self.set(rd, v, false);
             }
             Insn::Adrp { rd, offset } => {
-                let v = self.b.i64((pc & !0xfff).wrapping_add(offset as u64));
+                let v = self.b.pc_value((pc & !0xfff).wrapping_add(offset as u64));
                 self.set(rd, v, false);
             }
             Insn::AddSubImm {
@@ -219,7 +238,7 @@ impl Lifter {
                 return true;
             }
             Insn::Bl { offset } => {
-                let ret = self.b.i64(next);
+                let ret = self.b.pc_value(next);
                 self.b.set_reg(GuestReg::X(30), ret);
                 self.b.exit_direct(pc.wrapping_add(offset as u64));
                 return true;
@@ -261,7 +280,7 @@ impl Lifter {
             Insn::BranchReg { op, rn } => {
                 let target = self.x(rn, false);
                 if op == BranchRegOp::Blr {
-                    let ret = self.b.i64(next);
+                    let ret = self.b.pc_value(next);
                     self.b.set_reg(GuestReg::X(30), ret);
                 }
                 self.b.exit_indirect(target);
@@ -583,7 +602,7 @@ impl Lifter {
                 }
             }
             Insn::LoadLiteral { kind, rt, offset } => {
-                let addr = self.b.i64(pc.wrapping_add(offset as u64));
+                let addr = self.b.pc_value(pc.wrapping_add(offset as u64));
                 let v = match kind {
                     LiteralKind::Prefetch => return false,
                     LiteralKind::W => self.b.load(Type::I32, addr, Ordering::Plain),
@@ -786,7 +805,7 @@ impl Lifter {
                 offset,
             } => self.load_store_pair_fp(size, load, rt, rt2, rn, mode, offset),
             Insn::LoadLiteralFp { size, rt, offset } => {
-                let addr = self.b.i64(pc.wrapping_add(offset as u64));
+                let addr = self.b.pc_value(pc.wrapping_add(offset as u64));
                 self.load_fp_at(size, rt, addr);
             }
             Insn::SimdLoadStoreStruct { word } => self.lift_simd_struct_ls(word),

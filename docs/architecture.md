@@ -103,7 +103,9 @@ device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
   direct-mapped block map (`BlockMapEntry` in `luigi-mmu`) before taking a `TRANSLATE` exit.
 - **Chaining:** direct branches to translated blocks are patched to jump directly. The stub patches chain slots
   through a supervisor-only RW alias, so no exit is needed; same-page chains are never unlinked, while cross-page
-  chains are recorded and unlinked on `TLBI`, `TTBR` and other translation-state changes. Indirect branches (`BR`,
+  chains are recorded and unlinked on `TLBI`, `TTBR` and other translation-state changes. EL0 code chains only
+  inside a page, because its translations are shared between virtual addresses
+  ([memory §4.5](memory-and-mmu.md)). Indirect branches (`BR`,
   `RET`) use an inline hash lookup plus a return-address prediction stack.
 - **Interrupt checks:** a single flag test at block entry. QEMU (via the host) sets the flag in the shared
   context block. A pending IRQ makes the stub perform arm64 exception entry to `VBAR_EL1`. The same flag also

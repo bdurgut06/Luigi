@@ -31,11 +31,14 @@ pub struct Options {
     /// Fill the indirect-branch lookup table.
     pub lookup: bool,
     pub cache_size: usize,
+    /// Translate code so that it can run at any page-aligned displacement, as `luigi-vmm` does for EL0.
+    pub relocatable: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
         Options {
+            relocatable: false,
             codegen: Config::default(),
             max_insns: 64,
             optimize: true,
@@ -219,7 +222,12 @@ impl Jit {
         if let Some(&host) = self.blocks.get(&pc) {
             return Ok(host);
         }
-        let mut region = luigi_a64::lift_block(pc, self.options.max_insns, &mut |a| mem.fetch(a));
+        let fetch = &mut |a| mem.fetch(a);
+        let mut region = if self.options.relocatable {
+            luigi_a64::lift_block_relocatable(pc, self.options.max_insns, true, fetch)
+        } else {
+            luigi_a64::lift_block(pc, self.options.max_insns, fetch)
+        };
         if self.options.optimize {
             luigi_opt::optimize(&mut region);
         }
@@ -245,6 +253,7 @@ impl Jit {
         ctx.epilogue = self.epilogue;
         ctx.helper_fn = self.helper_trampoline;
         ctx.exit_reason = 0;
+        ctx.pc_page = ctx.pc & !0xFFF;
         self.stats.dispatches += 1;
         // SAFETY: `entry` is the trampoline built in `new`, with the C calling convention of
         // `extern "sysv64" fn(*mut Context, u64)`. `host` is a translation in the cache (or the trampoline's

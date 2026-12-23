@@ -220,6 +220,8 @@ fn step(region: &Region, v: Value, vals: &mut [u128], state: &mut GuestState, me
             state.vregs[reg as usize][hi as usize] = get(vals, value) as u64;
             return Step::Next;
         }
+        // `state.pc` keeps the entry address until the region exits.
+        Inst::GetPcPage => (state.pc & !0xFFF) as u128,
         Inst::GetFpcr => state.fpcr as u128,
         Inst::SetFpcr { value } => {
             state.fpcr = get(vals, value) as u32;
@@ -426,7 +428,7 @@ fn step(region: &Region, v: Value, vals: &mut [u128], state: &mut GuestState, me
         Inst::Br { target } => return Step::Goto(target),
         Inst::CondBr { cond, then, els } => return Step::Goto(if get(vals, cond) != 0 { then } else { els }),
         Inst::ExitDirect { pc } => {
-            state.pc = pc;
+            state.pc = region.resolve_pc(state.pc, pc);
             return Step::Exit(Exit::Jump { indirect: false });
         }
         Inst::ExitIndirect { target } => {
@@ -434,7 +436,7 @@ fn step(region: &Region, v: Value, vals: &mut [u128], state: &mut GuestState, me
             return Step::Exit(Exit::Jump { indirect: true });
         }
         Inst::ExitException { kind, pc, imm } => {
-            state.pc = pc;
+            state.pc = region.resolve_pc(state.pc, pc);
             return Step::Exit(Exit::Exception { kind, imm });
         }
         _ => unreachable!("pure instructions are handled by eval_pure"),

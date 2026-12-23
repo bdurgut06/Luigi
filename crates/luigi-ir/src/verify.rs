@@ -279,7 +279,8 @@ fn check_types(r: &Region, v: Value) -> Result<(), String> {
             is_i64(value)?;
             expect_result(None)
         }
-        Inst::GetFpcr | Inst::GetFpsr | Inst::GetCasOld { .. } => expect_result(Some(Type::I64)),
+        Inst::GetPcPage if !r.relocatable => Err("get_pc_page in a region that is not relocatable".into()),
+        Inst::GetPcPage | Inst::GetFpcr | Inst::GetFpsr | Inst::GetCasOld { .. } => expect_result(Some(Type::I64)),
         Inst::SetFpcr { value } | Inst::SetFpsr { value } => {
             is_i64(value)?;
             expect_result(None)

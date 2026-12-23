@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use luigi_mmu::proto::{
     BLOCK_MAP_SIZE, BlockMapEntry, FAULT_IMM, FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX,
     FAULT_WRITE, FaultEntry, MAX_FAULT_ENTRIES, TRANSLATE_ERROR, TRANSLATE_INSN_ABORT, TRANSLATE_OK, VcpuPrivState,
-    block_map_index, block_pa_key, fp_enabled,
+    block_key_pc, block_map_index, block_pa_key, fp_enabled,
 };
 use luigi_mmu::views::{
     CODE_EL0_ALLOC_START, CODE_EL0_SIZE, CODE_EL0_VA_BASE, CODE_EL1_SIZE, CODE_EL1_VA_BASE, CTRL_FAULT_HALF_SIZE,
@@ -190,7 +190,7 @@ impl JitService {
         };
 
         let key = CacheKey {
-            pc,
+            pc: block_key_pc(pc, el),
             pa,
             el,
             mmu_on,
@@ -199,7 +199,7 @@ impl JitService {
         };
         let pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en);
         if let Some(hit) = self.cache.get(&key) {
-            write_block_map_entry(ctrl, pc, pa_key, hit.entry_va);
+            write_block_map_entry(ctrl, key.pc, pa_key, hit.entry_va);
             write_lookup_entry(ctrl, el, pc, hit.entry_va);
             return (TRANSLATE_OK, hit.entry_va);
         }
@@ -217,7 +217,13 @@ impl JitService {
             mem.read_u32(word_pa)
         };
 
-        let mut region = luigi_a64::lift_block_with_fp(pc, max_insns, fp_en, fetch);
+        // User code is mapped at a different address in every process (ASLR), so its translations are relocatable
+        // and shared. The kernel stays where it is, and keeps absolute addresses and chaining across pages.
+        let mut region = if el == 0 {
+            luigi_a64::lift_block_relocatable(pc, max_insns, fp_en, fetch)
+        } else {
+            luigi_a64::lift_block_with_fp(pc, max_insns, fp_en, fetch)
+        };
         if self.optimize {
             luigi_opt::optimize(&mut region);
         }
@@ -272,7 +278,7 @@ impl JitService {
         };
         self.page_index.entry(block.pa_page).or_default().push(key);
         self.cache.insert(key, block);
-        write_block_map_entry(ctrl, pc, pa_key, entry_va);
+        write_block_map_entry(ctrl, key.pc, pa_key, entry_va);
         write_lookup_entry(ctrl, el, pc, entry_va);
         self.translations += 1;
         self.host_bytes += compiled.code.len() as u64;
@@ -587,6 +593,48 @@ mod tests {
         assert!(jit.cache.is_empty());
         assert!(jit.page_index.is_empty());
         assert_eq!(read_block_map_entry(&ctrl, idx3).host, 0);
+    }
+
+    #[test]
+    fn user_translations_are_shared_between_virtual_addresses() {
+        const CODE: usize = 0x5000;
+        let mut ram = vec![0u8; 0x6000];
+        let mut put = |at: usize, v: u64| ram[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        // One table per level, and the code page mapped read-only at 0x7000 and at 0x9000.
+        put(0x1000, 0x2003);
+        put(0x2000, 0x3003);
+        put(0x3000, 0x4003);
+        let page = CODE as u64 | 1 << 10 | 3 << 8 | 3 << 6 | 3;
+        put(0x4000 + 7 * 8, page);
+        put(0x4000 + 9 * 8, page);
+        put(CODE + 0x10, 0xd65f_03c0_1000_0000); // adr x0, . ; ret
+        let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 1;
+        ps.tcr_el1 = 16 | 16 << 16 | 2 << 30;
+        ps.ttbr0_el1 = 0x1000;
+        let mut ctrl = test_ctrl();
+        let mut code_rw = vec![0u8; CODE_EL1_SIZE + CODE_EL0_ALLOC_START + 4096];
+        let mut jit = JitService::new(64, true, luigi_x86::ALLOCATABLE.len());
+
+        let first = jit.translate(0x7010, 0, &mut code_rw, &mut ctrl, &mem, &mut ps);
+        let second = jit.translate(0x9010, 0, &mut code_rw, &mut ctrl, &mem, &mut ps);
+        assert_eq!(first.0, TRANSLATE_OK);
+        assert_eq!(first, second);
+        assert_eq!(jit.translations, 1);
+        // The kernel keeps one translation per address.
+        assert_eq!(
+            jit.translate(0x7010, 1, &mut code_rw, &mut ctrl, &mem, &mut ps).0,
+            TRANSLATE_OK
+        );
+        assert_eq!(
+            jit.translate(0x9010, 1, &mut code_rw, &mut ctrl, &mem, &mut ps).0,
+            TRANSLATE_OK
+        );
+        assert_eq!(jit.translations, 3);
+
+        jit.invalidate(false, CODE as u64, &mut ctrl, &mut ps);
+        assert!(jit.cache.is_empty());
     }
 
     #[test]

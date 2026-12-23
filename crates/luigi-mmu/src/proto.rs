@@ -132,6 +132,7 @@ pub const SOFT_TLB_ENTRIES: usize = 256;
 pub struct FaultEntry {
     pub host_rip: u64,
     pub next_rip: u64,
+    /// Guest address of the instruction; for EL0, its offset from the page the code runs from (`ctx.pc_page`).
     pub guest_pc: u64,
     pub disp: i32,
     pub imm_val: i32,
@@ -191,6 +192,13 @@ pub const fn block_pa_key(pa: u64, el: u8, mmu_on: bool, tbi: bool, fp_en: bool)
         | ((mmu_on as u64) << 56)
         | ((tbi as u64) << 57)
         | ((fp_en as u64) << 58)
+}
+
+/// The PC that identifies a translation next to its [`block_pa_key`]. EL0 translations are relocatable: every
+/// virtual address that maps the same physical page shares them, so only the offset in the page counts.
+#[inline]
+pub const fn block_key_pc(pc: u64, el: u8) -> u64 {
+    if el == 0 { pc & 0xFFF } else { pc }
 }
 
 /// Direct-mapped slot index: cheap multiplicative hash of `pc >> 2` mixed with `pa_key`.

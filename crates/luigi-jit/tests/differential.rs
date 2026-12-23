@@ -35,6 +35,10 @@ fn loop_with_calls_chains() {
             lookup: false,
             ..Options::default()
         },
+        Options {
+            relocatable: true,
+            ..Options::default()
+        },
     ] {
         let mem = FlatMemory::new().unwrap();
         load_code(&mem, CODE_BASE, &LOOP);
@@ -267,6 +271,32 @@ fn random_sequences_unoptimized() {
         },
         1500,
     );
+}
+
+#[test]
+fn random_sequences_relocatable() {
+    random_sequences(
+        Options {
+            relocatable: true,
+            ..Options::default()
+        },
+        3000,
+    );
+}
+
+/// The point of relocatable code: the same instructions give the same host code at any page.
+#[test]
+fn relocatable_code_does_not_depend_on_the_page() {
+    let compile = |pc: u64| {
+        let mut region = luigi_a64::lift_block_relocatable(pc, 64, true, &mut |a| {
+            LOOP.get((a.checked_sub(pc)? / 4) as usize).copied()
+        });
+        luigi_opt::optimize(&mut region);
+        luigi_x86::compile(&region, &Config::default()).unwrap().code
+    };
+    for offset in [0x0u64, 0x8, 0x14, 0x1c] {
+        assert_eq!(compile(0x40_0000 + offset), compile(0xFFFF_AAAA_1234_5000 + offset));
+    }
 }
 
 #[test]
