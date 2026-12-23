@@ -220,11 +220,11 @@ fn raise_irq(shared: &Shared, n: usize) {
     let Some(ctl) = shared.vcpus.get(n) else {
         return;
     };
-    // SAFETY: valid handle, safe from any thread.
-    unsafe { luigi_vcpu_set_irq(ctl.vcpu.0, true, false) };
     {
         let mut g = ctl.state.lock().unwrap_or_else(|e| e.into_inner());
         g.irq = true;
+        // SAFETY: valid handle, safe from any thread.
+        unsafe { luigi_vcpu_set_irq(ctl.vcpu.0, true, false) };
         ctl.cv.notify_all();
     }
     // SAFETY: valid handle, safe from any thread.
@@ -235,10 +235,10 @@ fn lower_irq(shared: &Shared, n: usize) {
     let Some(ctl) = shared.vcpus.get(n) else {
         return;
     };
-    // SAFETY: valid handle, safe from any thread.
-    unsafe { luigi_vcpu_set_irq(ctl.vcpu.0, false, false) };
     let mut g = ctl.state.lock().unwrap_or_else(|e| e.into_inner());
     g.irq = false;
+    // SAFETY: valid handle, safe from any thread.
+    unsafe { luigi_vcpu_set_irq(ctl.vcpu.0, false, false) };
     ctl.cv.notify_all();
 }
 
@@ -427,6 +427,13 @@ fn run_vcpu(shared: Arc<Shared>, ctl: Arc<VcpuCtl>, args: StartArgs) -> Option<O
     // SAFETY: valid handle and state pointer; vCPU is not running.
     if let Err(e) = expect_ok(unsafe { luigi_vcpu_set_state(vcpu, &st) }, "set_state") {
         return Some(Outcome::Error(e));
+    }
+    {
+        // The reset cleared the interrupt line, but another vCPU may already have raised it. Like a real interrupt
+        // controller (and QEMU, which sets the line before every run), assert it again.
+        let g = ctl.state.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: valid handle, safe from any thread.
+        unsafe { luigi_vcpu_set_irq(vcpu, g.irq, false) };
     }
     ctl.last_pc.store(args.entry, Ordering::Relaxed);
     let mut exit = LuigiExit::default();
