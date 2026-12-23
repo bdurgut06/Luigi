@@ -65,12 +65,13 @@ be relicensed GPL-2.0-or-later. That is easy while there is a single author.
 ### ADR-009: No LA57; two address-space views + reserved window
 **Status:** Accepted (resolves former Q2)
 **Decision:** 4-level x86 paging only. Kernel view: TTBR1 shifted by a GS base (zero-cost accesses). User view:
-TTBR0 with a mask + bit-47 swap + GS base (two extra µops per access). A 128 GiB window, unreachable from
-user-view guest accesses, holds the stub, code cache, tables and physmap. Details:
+TTBR0 with a mask + bit-47 swap + `- 2^47` and `GS.base = W` (four extra µops per access; the `gs:` offset itself
+must be canonical on Zen 4). A 128 GiB window, unreachable from user-view guest accesses, holds the stub, code
+cache, tables and physmap. Details:
 [memory §2–3](memory-and-mmu.md#2-the-address-space-problem-no-la57).
 **Why:** LA57 is not available on typical home desktops. 48-bit arm64 address space (2^49) does not fit in
 4-level x86 (2^48) unchanged.
-**Consequences:** EL0 memory accesses cost +2 µops; guest RAM is limited to ~120 GiB; EL1↔EL0 cross-half accesses
+**Consequences:** EL0 memory accesses cost +4 µops; guest RAM is limited to ~120 GiB; EL1↔EL0 cross-half accesses
 use a software TLB or the slow path; fast operation is tuned for Linux ≥ 5.11 layouts (address-space profiles).
 
 ### ADR-010: ABA-tolerant exclusive monitor

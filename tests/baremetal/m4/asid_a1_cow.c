@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-only */
 #include "m4_common.h"
 
-/* At or above 2^47, so that EL0 stores use a shadow mapping. On some hosts lower addresses always take the #GP slow
- * path, which walks the page tables on each access and would hide a stale mapping. */
+/* A PIE-style address (at or above 2^47). el0_low_shadow.c checks that lower addresses use a shadow mapping too. */
 #define USER_DATA_VA   0x0000C00000000000UL
 #define USER_CODE_VA   0x0000004000100000UL
 #define USER_STACK_VA  0x0000FFFFFFFF0000UL

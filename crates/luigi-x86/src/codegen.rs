@@ -40,7 +40,8 @@ pub enum MemMode {
     /// KVM EL1 with MMU enabled (TTBR1 view): reserves `r14` for `KERNEL_GS_BASE`, emits `lea rcx, [ea + r14]`,
     /// inline soft-TLB for `LDTR`/`STTR`.
     KernelView,
-    /// KVM EL0 with MMU enabled (TTBR0 view): reserves `r14` for `USER_TBI_MASK`, emits mask + `btc 47`.
+    /// KVM EL0 with MMU enabled (TTBR0 view): reserves `r14` for `USER_TBI_MASK`, emits mask + `btc 47` +
+    /// `- 2^47`, with `GS.base = WINDOW_SIZE`.
     UserView { tbi: bool },
 }
 
@@ -880,8 +881,14 @@ impl<'a> Emitter<'a> {
 
     /// Transforms raw arm64 VA in `RDX` into user-view x86 offset in `RCX` (ADR-009).
     ///
-    /// Uses `r14` (`USER_TBI_MASK`) and `rax` as scratch. When `!tbi`, non-zero bits 63:48 force bit 50 high so
-    /// the access is guaranteed non-canonical (`#GP`) and can never hit the window.
+    /// Computes `offset = ((va & USER_TBI_MASK) ^ 2^47) - 2^47`; `GS.base` is `WINDOW_SIZE`. Zen 4
+    /// raises `#GP` when the `gs:` offset itself is non-canonical, even if `offset + GS.base` is canonical. Without
+    /// the subtraction every VA below 2^47 would take the slow path.
+    ///
+    /// Uses `r14` (`USER_TBI_MASK`) and `rax` as scratch. When `!tbi`, non-zero bits 63:48 force bit 50 high
+    /// (poison) so the access is guaranteed non-canonical (`#GP`). The poison must be applied *before* the
+    /// subtraction: after it a poisoned VA >= 2^47 is negative (bit 50 already set), so the `or` would be a
+    /// no-op and an invalid tagged address would alias a valid one. The subtraction runs on both paths.
     fn user_view_addr(&mut self, tbi: bool) {
         self.a.mov_rr(Size::Q, Reg::RCX, Reg::RDX);
         self.a.alu_rr(Alu::And, Size::Q, Reg::RCX, Reg::R14);
@@ -896,6 +903,8 @@ impl<'a> Emitter<'a> {
             self.a.alu_rr(Alu::Or, Size::Q, Reg::RCX, Reg::RAX);
             self.a.bind(ok);
         }
+        self.a.mov_imm(Reg::RAX, 1u64 << 47, false);
+        self.a.alu_rr(Alu::Sub, Size::Q, Reg::RCX, Reg::RAX);
     }
 
     fn emit_load_at(&mut self, size: Size, d: Reg, m: Mem) {
@@ -1476,9 +1485,8 @@ impl<'a> Emitter<'a> {
         let d = self.dst(v);
 
         self.move_into(Reg::R11, desired);
-        self.move_into(Reg::RAX, expected);
         let (m, has_fault) = self.prepare_atomic_mem(addr);
-        // Reload expected if `prepare_atomic_mem` didn't touch RAX? Wait: `user_view_addr` touches RAX when `!tbi`!
+        // `user_view_addr` clobbers RAX, so expected is loaded after it.
         self.move_into(Reg::RAX, expected);
         let rip_offset = self.a.pos();
         self.a.lock_cmpxchg(sz, m, Reg::R11);
