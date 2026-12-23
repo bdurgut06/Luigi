@@ -23,9 +23,9 @@ pub const USER_TBI_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
 pub const STUB_VA_BASE: u64 = 0xFFFF_8000_0000_0000;
 pub const STUB_SIZE: usize = 16 << 20;
 
-/// Control memory: context block, stacks, lookup tables, priv state, fault table, PT pool (64 MiB).
+/// Control memory: context block, stacks, lookup tables, priv state, fault table, PT pool, block map (128 MiB).
 pub const CTRL_VA_BASE: u64 = 0xFFFF_8000_0100_0000;
-pub const CTRL_SIZE: usize = 64 << 20;
+pub const CTRL_SIZE: usize = 128 << 20;
 
 // Fixed offsets inside `CTRL_VA_BASE`.
 /// `VcpuContext` (4 KiB, `U=1, R/W=1, NX=1`).
@@ -57,15 +57,16 @@ pub const CTRL_OFF_IST1_STACK: usize = 0x0003_9000;
 pub const CTRL_IST_STACK_SIZE: usize = 0x8000;
 /// `#GP`/`#DF` IST2 stack (32 KiB, `U=0, R/W=1, NX=1`).
 pub const CTRL_OFF_IST2_STACK: usize = 0x0004_1000;
-/// Fault metadata table (16 MiB, `U=0, R/W=1, NX=1`), split into EL0 and EL1 halves.
+/// Fault metadata table (64 MiB, `U=0, R/W=1, NX=1`), split into EL0 and EL1 halves. A full half flushes all
+/// translations, so each is sized to fill up no earlier than its code cache (one entry per 115 to 160 bytes of code).
 pub const CTRL_OFF_FAULT_TABLE: usize = 0x0004_9000;
-pub const CTRL_FAULT_TABLE_SIZE: usize = 16 << 20;
+pub const CTRL_FAULT_TABLE_SIZE: usize = 64 << 20;
 /// Size of each per-EL half of the fault metadata table.
 pub const CTRL_FAULT_HALF_SIZE: usize = CTRL_FAULT_TABLE_SIZE / 2;
 /// Page-table pool (28 MiB, `U=0, R/W=1, NX=1`).
-pub const CTRL_OFF_PT_POOL: usize = 0x0104_9000;
+pub const CTRL_OFF_PT_POOL: usize = CTRL_OFF_FAULT_TABLE + CTRL_FAULT_TABLE_SIZE;
 pub const CTRL_PT_POOL_SIZE: usize = 28 << 20;
-/// Direct-mapped shared block map (3 MiB, `U=0, R/W=1, NX=1`), right after the PT pool.
+/// Direct-mapped shared block map (12 MiB, `U=0, R/W=1, NX=1`), right after the PT pool.
 pub const CTRL_OFF_BLOCK_MAP: usize = CTRL_OFF_PT_POOL + CTRL_PT_POOL_SIZE;
 
 /// Convenience virtual addresses for control regions.
@@ -90,9 +91,9 @@ pub const BLOCK_MAP_VA: u64 = CTRL_VA_BASE + CTRL_OFF_BLOCK_MAP as u64;
 pub const CODE_EL1_VA_BASE: u64 = 0xFFFF_8000_1000_0000;
 pub const CODE_EL1_SIZE: usize = 32 << 20;
 
-/// Translated EL0 code cache (32 MiB, `U=1, R/W=0, NX=0`).
+/// Translated EL0 code cache (128 MiB, `U=1, R/W=0, NX=0`).
 pub const CODE_EL0_VA_BASE: u64 = 0xFFFF_8000_2000_0000;
-pub const CODE_EL0_SIZE: usize = 32 << 20;
+pub const CODE_EL0_SIZE: usize = 128 << 20;
 
 /// Offset in `CODE_EL0_VA_BASE` holding the 4-byte `syscall; ud2` ring-3 epilogue.
 pub const EL0_EPILOGUE_OFFSET: u64 = 0;
@@ -103,7 +104,7 @@ pub const EL0_HELPER_VA: u64 = CODE_EL0_VA_BASE + EL0_HELPER_OFFSET;
 /// Offset in `CODE_EL0_VA_BASE` where translated EL0 blocks start.
 pub const CODE_EL0_ALLOC_START: usize = 32;
 
-/// Supervisor-only writable alias of both code caches (`[0..32M)` = EL1, `[32M..64M)` = EL0).
+/// Supervisor-only writable alias of both code caches (`[0..32M)` = EL1, `[32M..160M)` = EL0).
 pub const CODE_RW_VA_BASE: u64 = 0xFFFF_8000_3000_0000;
 pub const CODE_RW_SIZE: usize = CODE_EL1_SIZE + CODE_EL0_SIZE;
 

@@ -181,7 +181,7 @@ pub struct BlockMapEntry {
     pub host: u64,
 }
 
-pub const BLOCK_MAP_ENTRIES: usize = 1 << 17;
+pub const BLOCK_MAP_ENTRIES: usize = 1 << 19;
 pub const BLOCK_MAP_SIZE: usize = BLOCK_MAP_ENTRIES * core::mem::size_of::<BlockMapEntry>();
 
 /// Packs the full guest physical address (`pa < 2^48`) with the translation view fields in the free high bits.
@@ -205,7 +205,7 @@ pub const fn block_key_pc(pc: u64, el: u8) -> u64 {
 #[inline]
 pub const fn block_map_index(pc: u64, pa_key: u64) -> usize {
     let h = ((pc >> 2) ^ pa_key).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> (64 - 17)) as usize
+    (h >> (64 - BLOCK_MAP_ENTRIES.trailing_zeros())) as usize
 }
 
 /// Whether FP/SIMD is enabled at `el` by `CPACR_EL1.FPEN` (`0b11` for EL0; `0b01`/`0b11` for EL1).

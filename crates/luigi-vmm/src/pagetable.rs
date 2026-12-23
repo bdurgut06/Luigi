@@ -363,7 +363,7 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
         }
     }
 
-    // Map CTRL_VA_BASE (64 MiB), giving `U=1` only to `VcpuContext`, `El0SpillStack`, and `El0Lookup`.
+    // Map CTRL_VA_BASE (128 MiB), giving `U=1` only to `VcpuContext`, `El0SpillStack`, and `El0Lookup`.
     let el0_ctx_range = CTRL_OFF_CTX..CTRL_OFF_CTX + CTRL_CTX_SIZE;
     let el0_stk_range = CTRL_OFF_EL0_STACK..CTRL_OFF_EL0_STACK + CTRL_EL0_STACK_SIZE;
     let el0_lkp_range = CTRL_OFF_EL0_LOOKUP..CTRL_OFF_EL0_LOOKUP + CTRL_LOOKUP_SIZE;
@@ -383,8 +383,8 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
 
     // Code cache:
     // - CODE_EL1_VA_BASE: U=0, RO, X (32 MiB)
-    // - CODE_EL0_VA_BASE: U=1, RO, X (32 MiB)
-    // - CODE_RW_VA_BASE:  U=0, RW, NX (64 MiB alias)
+    // - CODE_EL0_VA_BASE: U=1, RO, X (128 MiB)
+    // - CODE_RW_VA_BASE:  U=0, RW, NX (160 MiB alias)
     for off in (0..CODE_EL1_SIZE).step_by(2 << 20) {
         pool.map_2m(
             flat_pml4_pa,
