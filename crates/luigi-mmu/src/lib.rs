@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod proto;
+pub mod shootdown;
 pub mod views;
 pub mod walk;
 

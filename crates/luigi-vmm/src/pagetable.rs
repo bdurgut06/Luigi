@@ -3,8 +3,9 @@
 use luigi_mmu::views::{
     CODE_EL0_SIZE, CODE_EL0_VA_BASE, CODE_EL1_SIZE, CODE_EL1_VA_BASE, CODE_GPA_BASE, CODE_RW_SIZE, CODE_RW_VA_BASE,
     CTRL_CTX_SIZE, CTRL_EL0_STACK_SIZE, CTRL_GPA_BASE, CTRL_LOOKUP_SIZE, CTRL_OFF_CTX, CTRL_OFF_EL0_LOOKUP,
-    CTRL_OFF_EL0_STACK, CTRL_OFF_PT_POOL, CTRL_PT_POOL_SIZE, CTRL_SIZE, CTRL_VA_BASE, EL0_LOOKUP_RW_VA,
-    PHYSMAP_MAX_SIZE, PHYSMAP_VA_BASE, RAM_GPA_BASE, STUB_GPA_BASE, STUB_SIZE, STUB_VA_BASE,
+    CTRL_OFF_EL0_STACK, CTRL_OFF_PT_POOL, CTRL_PT_POOL_SIZE, CTRL_SIZE, CTRL_VA_BASE, CTX_ALIAS_VA_BASE,
+    EL0_LOOKUP_RW_VA, PHYSMAP_MAX_SIZE, PHYSMAP_VA_BASE, PROFILE_GPA_BASE, PROFILE_SIZE, PROFILE_VA_BASE, RAM_GPA_BASE,
+    STUB_SIZE, STUB_VA_BASE, ctrl_gpa, ctrl_page_is_shared, stub_gpa,
 };
 
 /// Number of 4 KiB pages at the start of the PT pool reserved exclusively for host-side page tables
@@ -319,13 +320,27 @@ pub struct InitialTables {
     pub pt_pool_used: u32,
 }
 
-/// Builds the initial page tables inside `ctrl[CTRL_OFF_PT_POOL..]`.
+/// First PDPT entry of the 128 GiB window used by the physmap, and exclusive end of the window PDPT.
+const PHYSMAP_PDPT_FIRST: usize = 4;
+const WINDOW_PDPT_END: usize = 128;
+
+/// Builds the initial page tables inside `ctrl[CTRL_OFF_PT_POOL..]` for one vCPU.
 ///
 /// All ring-3 accessible leaves (`CODE_EL0_VA_BASE`, `VcpuContext`, `El0SpillStack`, `El0Lookup`) get `U=1`;
 /// every privileged page (stub, `VcpuPrivState`, stacks, fault table, PT pool, `CODE_EL1`, `CODE_RW`, physmap)
-/// stays `U=0`.
-pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) -> InitialTables {
-    let pool_gpa = CTRL_GPA_BASE + CTRL_OFF_PT_POOL as u64;
+/// stays `U=0`. Private control pages map to vCPU `vcpu`'s control memory, shared ones to vCPU 0's. The 124
+/// physmap page directories are allocated in vCPU 0's pool and referenced by every other vCPU's window PDPT.
+#[allow(clippy::too_many_arguments)]
+pub fn build(
+    ctrl: &mut [u8],
+    stub_elf: &Elf<'_>,
+    ram_base: u64,
+    ram_size: u64,
+    profile: bool,
+    vcpu: usize,
+    max_vcpus: usize,
+) -> InitialTables {
+    let pool_gpa = ctrl_gpa(vcpu) + CTRL_OFF_PT_POOL as u64;
     let cap = (CTRL_PT_POOL_SIZE / 4096) as u32;
     let mut pool = Pool {
         ctrl,
@@ -338,6 +353,18 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
     let window_pdpt_pa = pool.alloc_page();
     // PML4[256] covers the entire 128 GiB window; leaf pages restrict `U/S` and `NX`.
     pool.write_entry(flat_pml4_pa, 256, window_pdpt_pa | PTE_P | PTE_RW | PTE_US);
+
+    // The physmap's PDPT entries never move. Allocate the PDs once, in vCPU 0's pool, so that map/unmap edits
+    // only vCPU 0's tables and every vCPU sees the change after a TLB flush.
+    let vcpu0_physmap_pds_base = ctrl_gpa(0) + CTRL_OFF_PT_POOL as u64 + 2 * 4096;
+    for k in 0..(WINDOW_PDPT_END - PHYSMAP_PDPT_FIRST) {
+        let pd = if vcpu == 0 {
+            pool.alloc_page()
+        } else {
+            vcpu0_physmap_pds_base + (k as u64) * 4096
+        };
+        pool.write_entry(window_pdpt_pa, PHYSMAP_PDPT_FIRST + k, pd | PTE_P | PTE_RW);
+    }
 
     // Compute per-page flags for the stub ELF so shared boundary pages preserve all required permissions.
     let stub_pages = STUB_SIZE / 4096;
@@ -359,18 +386,30 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
         if (f & 0x8000_0000) != 0 {
             let w = (f & PF_W) != 0;
             let x = (f & PF_X) != 0;
-            pool.map_4k(flat_pml4_pa, STUB_VA_BASE + off, STUB_GPA_BASE + off, w, false, x, true);
+            pool.map_4k(
+                flat_pml4_pa,
+                STUB_VA_BASE + off,
+                stub_gpa(vcpu) + off,
+                w,
+                false,
+                x,
+                true,
+            );
         }
     }
 
-    // Map CTRL_VA_BASE (128 MiB), giving `U=1` only to `VcpuContext`, `El0SpillStack`, and `El0Lookup`.
+    // Map CTRL_VA_BASE (352 MiB), giving `U=1` only to `VcpuContext`, `El0SpillStack`, and `El0Lookup`.
     let el0_ctx_range = CTRL_OFF_CTX..CTRL_OFF_CTX + CTRL_CTX_SIZE;
     let el0_stk_range = CTRL_OFF_EL0_STACK..CTRL_OFF_EL0_STACK + CTRL_EL0_STACK_SIZE;
     let el0_lkp_range = CTRL_OFF_EL0_LOOKUP..CTRL_OFF_EL0_LOOKUP + CTRL_LOOKUP_SIZE;
 
     for off in (0..CTRL_SIZE).step_by(4096) {
         let va = CTRL_VA_BASE + off as u64;
-        let gpa = CTRL_GPA_BASE + off as u64;
+        let gpa = if ctrl_page_is_shared(off) {
+            ctrl_gpa(0) + off as u64
+        } else {
+            ctrl_gpa(vcpu) + off as u64
+        };
         let (writable, user) = if el0_ctx_range.contains(&off) || el0_stk_range.contains(&off) {
             (true, true)
         } else if el0_lkp_range.contains(&off) {
@@ -382,8 +421,8 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
     }
 
     // Code cache:
-    // - CODE_EL1_VA_BASE: U=0, RO, X (32 MiB)
-    // - CODE_EL0_VA_BASE: U=1, RO, X (128 MiB)
+    // - CODE_EL1_VA_BASE: U=0, RO, X (64 MiB)
+    // - CODE_EL0_VA_BASE: U=1, RO, X (512 MiB)
     // - CODE_RW_VA_BASE:  U=0, RW, NX (160 MiB alias)
     for off in (0..CODE_EL1_SIZE).step_by(2 << 20) {
         pool.map_2m(
@@ -424,7 +463,20 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
         pool.map_4k(
             flat_pml4_pa,
             EL0_LOOKUP_RW_VA + off as u64,
-            CTRL_GPA_BASE + (CTRL_OFF_EL0_LOOKUP + off) as u64,
+            ctrl_gpa(vcpu) + (CTRL_OFF_EL0_LOOKUP + off) as u64,
+            true,
+            false,
+            false,
+            true,
+        );
+    }
+
+    // Supervisor-only RW aliases of every vCPU's context page, used to set `pending` through the guest.
+    for m in 0..max_vcpus {
+        pool.map_4k(
+            flat_pml4_pa,
+            CTX_ALIAS_VA_BASE + 4096 * m as u64,
+            ctrl_gpa(m) + CTRL_OFF_CTX as u64,
             true,
             false,
             false,
@@ -448,9 +500,157 @@ pub fn build(ctrl: &mut [u8], stub_elf: &Elf<'_>, ram_base: u64, ram_size: u64) 
         }
     }
 
+    // Profiling counters: `U=1, R/W=1, NX=1`, so ring-3 EL0 translated code can increment them.
+    if profile {
+        for off in (0..PROFILE_SIZE).step_by(2 << 20) {
+            pool.map_2m(
+                flat_pml4_pa,
+                PROFILE_VA_BASE + off as u64,
+                PROFILE_GPA_BASE + off as u64,
+                true,
+                true,
+                false,
+                true,
+            );
+        }
+    }
+
     InitialTables {
         flat_pml4_pa,
         window_pdpt_pa,
         pt_pool_used: pool.used,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MmapBuf;
+    use crate::elf;
+    use luigi_mmu::proto::MAX_VCPUS;
+    use luigi_mmu::views::{CTRL_OFF_PRIV, CTRL_OFF_SHARED, CTX_ALIAS_VA_BASE, PHYSMAP_VA_BASE, STUB_VA_BASE};
+
+    fn read_table_entry(ctrl0: &[u8], ctrl1: &[u8], table_gpa: u64, idx: usize) -> u64 {
+        let base1 = ctrl_gpa(1);
+        let (buf, base) = if table_gpa >= base1 && table_gpa < base1 + CTRL_SIZE as u64 {
+            (ctrl1, base1)
+        } else {
+            (ctrl0, ctrl_gpa(0))
+        };
+        let off = (table_gpa - base) as usize + idx * 8;
+        u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+    }
+
+    fn walk_leaf(ctrl0: &[u8], ctrl1: &[u8], pml4: u64, va: u64) -> Option<u64> {
+        let e4 = read_table_entry(ctrl0, ctrl1, pml4, ((va >> 39) & 0x1FF) as usize);
+        if (e4 & PTE_P) == 0 {
+            return None;
+        }
+        let e3 = read_table_entry(ctrl0, ctrl1, e4 & PTE_ADDR_MASK, ((va >> 30) & 0x1FF) as usize);
+        if (e3 & PTE_P) == 0 {
+            return None;
+        }
+        let e2 = read_table_entry(ctrl0, ctrl1, e3 & PTE_ADDR_MASK, ((va >> 21) & 0x1FF) as usize);
+        if (e2 & PTE_P) == 0 {
+            return None;
+        }
+        if (e2 & PTE_PS) != 0 {
+            return Some(e2);
+        }
+        let e1 = read_table_entry(ctrl0, ctrl1, e2 & PTE_ADDR_MASK, ((va >> 12) & 0x1FF) as usize);
+        if (e1 & PTE_P) == 0 {
+            return None;
+        }
+        Some(e1)
+    }
+
+    fn walk_va(ctrl0: &[u8], ctrl1: &[u8], pml4: u64, va: u64) -> u64 {
+        let leaf = walk_leaf(ctrl0, ctrl1, pml4, va).expect("mapped");
+        if (leaf & PTE_PS) != 0 {
+            (leaf & PTE_ADDR_MASK & !0x1F_FFFF) | (va & 0x1F_FFFF)
+        } else {
+            (leaf & PTE_ADDR_MASK) | (va & 0xFFF)
+        }
+    }
+
+    #[test]
+    fn vcpu1_tables_use_private_shared_alias_and_shared_physmap_pds() {
+        let stub_elf = elf::parse(crate::STUB_IMAGE).unwrap();
+        let mut ctrl0 = MmapBuf::anon(CTRL_SIZE).unwrap();
+        let mut ctrl1 = MmapBuf::anon(CTRL_SIZE).unwrap();
+        let init0 = build(ctrl0.as_slice_mut(), &stub_elf, 0, 0, false, 0, MAX_VCPUS);
+        let init1 = build(ctrl1.as_slice_mut(), &stub_elf, 0, 0, false, 1, MAX_VCPUS);
+        assert!(
+            init0.pt_pool_used <= HOST_PT_POOL_PAGES,
+            "vCPU 0 initial page tables use {} pages",
+            init0.pt_pool_used
+        );
+        assert!(
+            init1.pt_pool_used <= HOST_PT_POOL_PAGES,
+            "vCPU 1 initial page tables use {} pages",
+            init1.pt_pool_used
+        );
+
+        {
+            let c0 = ctrl0.as_slice();
+            let c1 = ctrl1.as_slice();
+            // A private control page maps to vCPU 1's own control memory.
+            assert_eq!(
+                walk_va(c0, c1, init1.flat_pml4_pa, CTRL_VA_BASE + CTRL_OFF_PRIV as u64),
+                ctrl_gpa(1) + CTRL_OFF_PRIV as u64
+            );
+            // A shared control page maps to vCPU 0's control memory.
+            assert_eq!(
+                walk_va(c0, c1, init1.flat_pml4_pa, CTRL_VA_BASE + CTRL_OFF_SHARED as u64),
+                ctrl_gpa(0) + CTRL_OFF_SHARED as u64
+            );
+            // The stub maps to vCPU 1's stub memory.
+            let stub_va = stub_elf.segments[0].vaddr & !0xFFF;
+            assert_eq!(
+                walk_va(c0, c1, init1.flat_pml4_pa, stub_va),
+                stub_gpa(1) + (stub_va - STUB_VA_BASE)
+            );
+
+            // Context aliases are supervisor-only, RW, NX and map every vCPU's context page.
+            for m in [0usize, 1, MAX_VCPUS - 1] {
+                let va = CTX_ALIAS_VA_BASE + 4096 * m as u64;
+                let leaf = walk_leaf(c0, c1, init1.flat_pml4_pa, va).expect("alias mapped");
+                assert_eq!(leaf & PTE_US, 0);
+                assert_ne!(leaf & PTE_RW, 0);
+                assert_ne!(leaf & PTE_NX, 0);
+                assert_eq!(
+                    walk_va(c0, c1, init1.flat_pml4_pa, va),
+                    ctrl_gpa(m) + CTRL_OFF_CTX as u64
+                );
+            }
+
+            // The physmap entries share vCPU 0's page directories: mapping through vCPU 0 is visible to vCPU 1.
+            let guest_pa = 0x4000_0000u64;
+            assert!(walk_leaf(c0, c1, init1.flat_pml4_pa, PHYSMAP_VA_BASE + guest_pa).is_none());
+        }
+        let guest_pa = 0x4000_0000u64;
+        let x86_gpa = RAM_GPA_BASE;
+        let size = 2 << 20;
+        let used = map_physmap_region(
+            ctrl0.as_slice_mut(),
+            init0.pt_pool_used,
+            HOST_PT_POOL_PAGES,
+            init0.flat_pml4_pa,
+            guest_pa,
+            x86_gpa,
+            size,
+            true,
+        )
+        .unwrap();
+        assert!(used <= HOST_PT_POOL_PAGES);
+        assert_eq!(
+            walk_va(
+                ctrl0.as_slice(),
+                ctrl1.as_slice(),
+                init1.flat_pml4_pa,
+                PHYSMAP_VA_BASE + guest_pa
+            ),
+            x86_gpa
+        );
     }
 }

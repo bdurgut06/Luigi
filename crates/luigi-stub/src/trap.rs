@@ -83,6 +83,8 @@ impl TrapFrame {
 pub const RUN_ABORTED: u64 = 1;
 
 const PRIV_EL0_SAVED_RSP: u64 = PRIV_VA + offset_of!(VcpuPrivState, el0_saved_rsp) as u64;
+const PRIV_CTX_VA: u64 = PRIV_VA + offset_of!(VcpuPrivState, ctx_va) as u64;
+const CTX_FPSR: u64 = 836;
 const PRIV_ABORT_RSP: u64 = PRIV_VA + offset_of!(VcpuPrivState, abort_rsp) as u64;
 const PRIV_ABORT_RIP: u64 = PRIV_VA + offset_of!(VcpuPrivState, abort_rip) as u64;
 const EL1_FRAME_BYTES: u64 = (256 * 8 + 8) as u64;
@@ -105,6 +107,9 @@ global_asm!(
     "mov [rax], rcx",
     // Allocate spill frame (keeps 16-byte alignment after 6 pushes + return address).
     "sub rsp, {frame}",
+    "mov eax, 0x1f80",
+    "mov [rsp + 2048], eax",
+    "ldmxcsr [rsp + 2048]",
     "mov r15, rdi",
     "mov r14, rdx",
     "jmp rsi",
@@ -113,6 +118,17 @@ global_asm!(
     ".global luigi_el1_epilogue",
     "luigi_el1_epilogue:",
     "add rsp, {frame}",
+    // Translated code owns MXCSR until it exits: add its sticky exception flags to FPSR.
+    "sub rsp, 16",
+    "stmxcsr [rsp]",
+    "mov eax, [rsp]",
+    "add rsp, 16",
+    "mov ecx, eax",
+    "and ecx, 1",        // IE -> IOC
+    "shr eax, 1",
+    "and eax, 0x1e",     // ZE, OE, UE, PE -> DZC, OFC, UFC, IXC
+    "or eax, ecx",
+    "or dword ptr [r15 + {ctx_fpsr}], eax",
     "xor eax, eax", // RUN_EXIT
     "pop r15",
     "pop r14",
@@ -122,7 +138,7 @@ global_asm!(
     "pop rbx",
     "ret",
 
-    // ---- enter_el0(ctx: rdi, code: rsi, user_stack: rdx, tbi_mask: rcx) -> u64 ----
+    // ---- enter_el0(ctx: rdi, code: rsi, user_stack: rdx, r14_val: rcx) -> u64 ----
     ".global luigi_enter_el0",
     "luigi_enter_el0:",
     "push rbx",
@@ -140,6 +156,11 @@ global_asm!(
     "mov [rax], r8",
     "mov r15, rdi",
     "mov r14, rcx",
+    "sub rsp, 16",
+    "mov eax, 0x1f80",
+    "mov [rsp], eax",
+    "ldmxcsr [rsp]",
+    "add rsp, 16",
     "mov rcx, rsi",    // SYSRETQ loads RIP from RCX
     "mov r11, 0x002",  // SYSRETQ loads RFLAGS from R11 (IF=0)
     "mov rsp, rdx",    // ring-3 spill stack
@@ -150,6 +171,17 @@ global_asm!(
     "luigi_el0_syscall_entry:",
     "movabs rax, {saved_rsp}",
     "mov rsp, [rax]",
+    // Translated code owns MXCSR until it exits: add its sticky exception flags to FPSR.
+    "sub rsp, 16",
+    "stmxcsr [rsp]",
+    "mov eax, [rsp]",
+    "add rsp, 16",
+    "mov ecx, eax",
+    "and ecx, 1",        // IE -> IOC
+    "shr eax, 1",
+    "and eax, 0x1e",     // ZE, OE, UE, PE -> DZC, OFC, UFC, IXC
+    "or eax, ecx",
+    "or dword ptr [r15 + {ctx_fpsr}], eax",
     "xor eax, eax", // RUN_EXIT
     "pop r15",
     "pop r14",
@@ -180,17 +212,34 @@ global_asm!(
     "push r8",
     "push r9",
     "push r10",
+    "sub rsp, 16",
+    "stmxcsr [rsp]",
+    "mov dword ptr [rsp + 4], 0x1f80",
+    "ldmxcsr [rsp + 4]",
     "mov rdi, r15",
     "mov rsi, rax",
     "mov r8, rcx",
     "mov rcx, rdx",
     "mov rdx, r8",
     "call luigi_stub_helper_exec",
+    "ldmxcsr [rsp]",
+    "add rsp, 16",
     "pop r10",
     "pop r9",
     "pop r8",
     "pop rdi",
     "pop rsi",
+    "ret",
+
+    // ---- probe_gs(offset: rdi) -> u64: 1 if reading `gs:[offset]` raises `#GP` (the handler continues at `_fault`) ----
+    ".global luigi_probe_gs",
+    "luigi_probe_gs:",
+    "movzx eax, byte ptr gs:[rdi]",
+    "xor eax, eax",
+    "ret",
+    ".global luigi_probe_gs_fault",
+    "luigi_probe_gs_fault:",
+    "mov eax, 1",
     "ret",
 
     // ---- Shared ISR dispatcher ----
@@ -211,8 +260,28 @@ global_asm!(
     "push r14",
     "push r15",
     "mov rdi, rsp",
+    "sub rsp, 16",
+    "stmxcsr [rsp]",
+    "mov eax, [rsp]",
+    "test eax, 0x3d",
+    "jz 2f",
+    "movabs rdx, {priv_ctx}",
+    "mov rdx, [rdx]",
+    "mov ecx, eax",
+    "and ecx, 1",
+    "and eax, 0x3d",
+    "shr eax, 1",
+    "and eax, 0x1f",
+    "or eax, ecx",
+    "or dword ptr [rdx + {ctx_fpsr}], eax",
+    "2:",
+    "mov dword ptr [rsp], 0x1f80",
+    "ldmxcsr [rsp]",
     "cld",
     "call luigi_trap_dispatch",
+    "mov dword ptr [rsp], 0x1f80",
+    "ldmxcsr [rsp]",
+    "add rsp, 16",
     "pop r15",
     "pop r14",
     "pop r13",
@@ -273,6 +342,8 @@ global_asm!(
     saved_rsp = const PRIV_EL0_SAVED_RSP,
     abort_rsp = const PRIV_ABORT_RSP,
     abort_rip = const PRIV_ABORT_RIP,
+    priv_ctx = const PRIV_CTX_VA,
+    ctx_fpsr = const CTX_FPSR,
     frame = const EL1_FRAME_BYTES,
 );
 
@@ -280,7 +351,9 @@ unsafe extern "C" {
     pub fn luigi_enter_el1(ctx: u64, code: u64, r14_val: u64) -> u64;
     pub fn luigi_el1_epilogue();
     pub fn luigi_el1_helper_trampoline();
-    pub fn luigi_enter_el0(ctx: u64, code: u64, user_stack: u64, tbi_mask: u64) -> u64;
+    pub fn luigi_enter_el0(ctx: u64, code: u64, user_stack: u64, r14_val: u64) -> u64;
+    pub fn luigi_probe_gs(offset: u64) -> u64;
+    pub fn luigi_probe_gs_fault();
     pub fn luigi_el0_syscall_entry();
     pub fn luigi_isr_ud();
     pub fn luigi_isr_df();

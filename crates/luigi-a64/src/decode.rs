@@ -1,7 +1,7 @@
 //! A64 decoder: a hand-written decode tree that follows the Arm ARM's "A64 instruction set encoding" tables.
 //!
 //! Covered: data processing (immediate and register), branches, exception generation, hints, barriers,
-//! `MRS`/`MSR` (register form) and the integer loads and stores (single, pair, literal, `LDAR`/`STLR`).
+//! `MRS`/`MSR` (register form) and the integer loads and stores (single, pair, literal, `LDAR`/`STLR`/`LDAPR`).
 //! Allocated encodings outside that set (SIMD/FP, exclusives, LSE atomics, `SYS`, CRC32, …) decode to
 //! [`Insn::Unsupported`]. Unallocated encodings, and encodings of features Luigi does not advertise (SVE, SME,
 //! MTE, PAuth, …), decode to [`Insn::Undefined`].
@@ -550,12 +550,24 @@ fn load_store_register(insn: u32) -> Insn {
         };
     }
     if !bit(insn, 24) && bit(insn, 21) && bits(insn, 11, 10) == 0b00 {
-        // ARMv8.1-A LSE atomics: `size 111 000 A R 1 Rs o3 opc 00 Rn Rt`.
+        // ARMv8.1-A LSE atomics and FEAT_LRCPC LDAPR: `size 111 000 A R 1 Rs o3 opc 00 Rn Rt`.
         let size = bits(insn, 31, 30) as u8;
         let acquire = bit(insn, 23);
         let release = bit(insn, 22);
         let o3 = bit(insn, 15);
         let opc = bits(insn, 14, 12);
+        let rs = reg(insn, 16);
+        // LDAPR is o3=1, opc=100, Rs=11111, A=1, R=0; all other o3=1, opc=100 words are unallocated.
+        if o3 && opc == 0b100 && rs == 31 {
+            if !acquire || release {
+                return Insn::Undefined;
+            }
+            return Insn::LoadAcquirePc {
+                size,
+                rt: reg(insn, 0),
+                rn: reg(insn, 5),
+            };
+        }
         let op = match (o3, opc) {
             (false, 0b000) => AtomicMemOp::Add,
             (false, 0b001) => AtomicMemOp::Clr,
@@ -573,7 +585,7 @@ fn load_store_register(insn: u32) -> Insn {
             op,
             acquire,
             release,
-            rs: reg(insn, 16),
+            rs,
             rt: reg(insn, 0),
             rn: reg(insn, 5),
         };
@@ -1038,6 +1050,7 @@ fn simd_across_lanes_valid(u: bool, q: bool, size: u32, opcode: u32) -> bool {
         (false, 0b00011 | 0b11011) => (size < 2) || (size == 2 && q), // SADDLV/ADDV
         (true, 0b00011) => (size < 2) || (size == 2 && q),            // UADDLV
         (_, 0b01010 | 0b11010) => (size < 2) || (size == 2 && q),     // SMAXV/SMINV/UMAXV/UMINV
+        (false, 0b01100 | 0b01111) => (size & 1) == 0,                // FP16 FMAXV/FMINV
         (true, 0b01100 | 0b01111) => q && (size & 1) == 0,            // FMAXNMV/FMINNMV/FMAXV/FMINV
         _ => false,
     }
@@ -1045,7 +1058,7 @@ fn simd_across_lanes_valid(u: bool, q: bool, size: u32, opcode: u32) -> bool {
 
 fn simd_indexed_valid(u: bool, q: bool, size: u32, opcode: u32, l: bool) -> bool {
     let hs = size == 1 || size == 2;
-    let fp_ok = (size == 2) || (size == 3 && q && !l);
+    let fp_ok = (size == 0) || (size == 2) || (size == 3 && q && !l);
     match (u, opcode) {
         (true, 0b0000 | 0b0100) => hs,              // MLA/MLS
         (false, 0b1000) => hs,                      // MUL
@@ -1055,6 +1068,7 @@ fn simd_indexed_valid(u: bool, q: bool, size: u32, opcode: u32, l: bool) -> bool
         (false, 0b0001 | 0b0101 | 0b1001) => fp_ok, // FMLA/FMLS/FMUL
         (true, 0b0010 | 0b0110 | 0b1010) => hs,     // UMLAL/UMLSL/UMULL
         (true, 0b1001) => fp_ok,                    // FMULX
+        (false | true, 0b1110) => size == 2,        // SDOT/UDOT (by element)
         _ => false,
     }
 }
@@ -1068,11 +1082,11 @@ fn simd_shift_imm_valid(u: bool, q: bool, immh: u32, opcode: u32) -> bool {
         (false, 0b00000 | 0b00010 | 0b00100 | 0b00110 | 0b01010 | 0b01110) => true, // SSHR..SQSHL
         (false, 0b10000..=0b10011) => narrow_ok,                                    // SHRN/RSHRN/SQSHRN/SQRSHRN
         (false, 0b10100) => narrow_ok,                                              // SSHLL
-        (false, 0b11100 | 0b11111) => immh >= 4,                                    // SCVTF / FCVTZS
+        (false, 0b11100 | 0b11111) => immh >= 2,                                    // SCVTF / FCVTZS
         (true, 0b00000 | 0b00010 | 0b00100 | 0b00110 | 0b01000 | 0b01010 | 0b01100 | 0b01110) => true, // USHR..UQSHL
         (true, 0b10000..=0b10011) => narrow_ok,                                     // SQSHRUN/SQRSHRUN/UQSHRN/UQRSHRN
         (true, 0b10100) => narrow_ok,                                               // USHLL
-        (true, 0b11100 | 0b11111) => immh >= 4,                                     // UCVTF / FCVTZU
+        (true, 0b11100 | 0b11111) => immh >= 2,                                     // UCVTF / FCVTZU
         _ => false,
     }
 }
@@ -1169,9 +1183,11 @@ fn decode_simd_scalar(insn: u32) -> Insn {
         if b21 && bits(insn, 20, 17) == 0b1000 && bits(insn, 11, 10) == 0b10 {
             let opc = bits(insn, 16, 12);
             let ok = match (u, opc) {
-                (false, 0b11011) => size == 3,      // ADDP
-                (true, 0b01100 | 0b01111) => true,  // FMAXNMP/FMINNMP/FMAXP/FMINP
-                (true, 0b01101) => (size & 2) == 0, // FADDP
+                (false, 0b11011) => size == 3,                 // ADDP
+                (false, 0b01100 | 0b01111) => (size & 1) == 0, // FP16 FMAXNMP/FMAXP
+                (false, 0b01101) => size == 0,                 // FP16 FADDP
+                (true, 0b01100 | 0b01111) => true,             // FMAXNMP/FMINNMP/FMAXP/FMINP
+                (true, 0b01101) => (size & 2) == 0,            // FADDP
                 _ => false,
             };
             if ok {
@@ -1180,6 +1196,42 @@ fn decode_simd_scalar(insn: u32) -> Insn {
                     word: insn,
                 };
             }
+        }
+        // Scalar two-reg misc (FP16): `01 U 11110 x 111100 opcode 10 Rn Rd`.
+        if bits(insn, 22, 17) == 0b111100 && bits(insn, 11, 10) == 0b10 {
+            let opc = bits(insn, 16, 12);
+            let v = b23;
+            #[allow(clippy::match_like_matches_macro)]
+            let ok = match (u, v, opc) {
+                (false, false, 0b11010)
+                | (false, true, 0b11010)
+                | (false, false, 0b11011)
+                | (false, true, 0b11011)
+                | (true, false, 0b11010)
+                | (true, true, 0b11010)
+                | (true, false, 0b11011)
+                | (true, true, 0b11011)
+                | (false, false, 0b11100)
+                | (true, false, 0b11100)
+                | (false, false, 0b11101)
+                | (true, false, 0b11101)
+                | (false, true, 0b11101)
+                | (true, true, 0b11101)
+                | (false, true, 0b11111)
+                | (false, true, 0b01100)
+                | (true, true, 0b01100)
+                | (false, true, 0b01101)
+                | (true, true, 0b01101)
+                | (false, true, 0b01110) => true,
+                _ => false,
+            };
+            if ok {
+                return Insn::FpSimd {
+                    kind: FpSimdKind::SimdScalarTwoRegMisc,
+                    word: insn,
+                };
+            }
+            return Insn::Undefined;
         }
         // Scalar two-reg misc: `01 U 11110 size 10000 opcode 10 Rn Rd`.
         if b21 && bits(insn, 20, 17) == 0b0000 && bits(insn, 11, 10) == 0b10 {
@@ -1212,6 +1264,31 @@ fn decode_simd_scalar(insn: u32) -> Insn {
             if matches!(opc, 0b1001 | 0b1011 | 0b1101) && (size == 1 || size == 2) {
                 return Insn::FpSimd {
                     kind: FpSimdKind::SimdThreeDiff,
+                    word: insn,
+                };
+            }
+            return Insn::Undefined;
+        }
+        // Scalar three-same (FP16): bit21=0, bit22=1, opcode in bits 13:11.
+        if !b21 && bit(insn, 22) && bit(insn, 10) && bits(insn, 15, 14) == 0 {
+            let opc = bits(insn, 13, 11);
+            let v = b23;
+            #[allow(clippy::match_like_matches_macro)]
+            let ok = match (u, v, opc) {
+                (false, false, 0b011)
+                | (false, false, 0b100)
+                | (false, false, 0b111)
+                | (false, true, 0b111)
+                | (true, true, 0b010)
+                | (true, false, 0b100)
+                | (true, true, 0b100)
+                | (true, false, 0b101)
+                | (true, true, 0b101) => true,
+                _ => false,
+            };
+            if ok {
+                return Insn::FpSimd {
+                    kind: FpSimdKind::SimdScalarThreeSame,
                     word: insn,
                 };
             }
@@ -1254,11 +1331,11 @@ fn decode_simd_scalar(insn: u32) -> Insn {
             (false, 0b00000 | 0b00010 | 0b00100 | 0b00110 | 0b01010) => immh >= 8,
             (false, 0b01110) => true, // SQSHL (B/H/S/D)
             (false, 0b10010 | 0b10011) => immh < 8,
-            (false, 0b11100 | 0b11111) => immh >= 4,
+            (false, 0b11100 | 0b11111) => immh >= 2,
             (true, 0b00000 | 0b00010 | 0b00100 | 0b00110 | 0b01000 | 0b01010) => immh >= 8,
             (true, 0b01100 | 0b01110) => true, // SQSHLU / UQSHL (B/H/S/D)
             (true, 0b10000..=0b10011) => immh < 8,
-            (true, 0b11100 | 0b11111) => immh >= 4,
+            (true, 0b11100 | 0b11111) => immh >= 2,
             _ => false,
         };
         if !ok {
@@ -1274,7 +1351,7 @@ fn decode_simd_scalar(insn: u32) -> Insn {
         let opc = bits(insn, 15, 12);
         let l = bit(insn, 21);
         let hs = size == 1 || size == 2;
-        let fp_ok = size == 2 || (size == 3 && !l);
+        let fp_ok = size == 0 || size == 2 || (size == 3 && !l);
         let ok = match (u, opc) {
             (false, 0b0011 | 0b0111 | 0b1011 | 0b1100 | 0b1101) => hs,
             (false, 0b0001 | 0b0101 | 0b1001) => fp_ok,
@@ -1304,7 +1381,7 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
         }
         if bit(insn, 24) {
             // FP data-processing (3 source): `M 0 S 11111 type o1 Rm o0 Ra Rn Rd`.
-            if bit(insn, 31) || bit(insn, 29) || bits(insn, 23, 22) > 1 {
+            if bit(insn, 31) || bit(insn, 29) || bits(insn, 23, 22) == 2 {
                 return Insn::Undefined;
             }
             return Insn::FpSimd {
@@ -1318,7 +1395,7 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
         let ftype = bits(insn, 23, 22);
         if !bit(insn, 21) {
             // FP <-> fixed-point (`sf 0 0 11110 type 0 rmode opcode scale Rn Rd`).
-            if ftype > 1 {
+            if ftype == 2 {
                 return Insn::Undefined;
             }
             let rmode = bits(insn, 20, 19);
@@ -1339,7 +1416,7 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
         let b11_10 = bits(insn, 11, 10);
         if b11_10 == 0b01 {
             // FP conditional compare (`FCCMP`/`FCCMPE`: bit 4 is `op`).
-            if bit(insn, 31) || ftype > 1 {
+            if bit(insn, 31) || ftype == 2 {
                 return Insn::Undefined;
             }
             return Insn::FpSimd {
@@ -1349,7 +1426,7 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
         }
         if b11_10 == 0b10 {
             // FP data-processing (2 source).
-            if bit(insn, 31) || ftype > 1 || bits(insn, 15, 12) > 0b1000 {
+            if bit(insn, 31) || ftype == 2 || bits(insn, 15, 12) > 0b1000 {
                 return Insn::Undefined;
             }
             return Insn::FpSimd {
@@ -1359,7 +1436,7 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
         }
         if b11_10 == 0b11 {
             // FP conditional select (`FCSEL`).
-            if bit(insn, 31) || ftype > 1 {
+            if bit(insn, 31) || ftype == 2 {
                 return Insn::Undefined;
             }
             return Insn::FpSimd {
@@ -1375,9 +1452,9 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
             let rmode = bits(insn, 20, 19);
             let opcode = bits(insn, 18, 16);
             let ok = match (rmode, opcode) {
-                (0b00, 0b000..=0b101) => ftype <= 1,
-                (0b00, 0b110 | 0b111) => (ftype == 0 && !sf) || (ftype == 1 && sf),
-                (0b01, 0b000 | 0b001) | (0b10, 0b000 | 0b001) | (0b11, 0b000 | 0b001) => ftype <= 1,
+                (0b00, 0b000..=0b101) => ftype != 2,
+                (0b00, 0b110 | 0b111) => (ftype == 0 && !sf) || (ftype == 1 && sf) || (ftype == 3),
+                (0b01, 0b000 | 0b001) | (0b10, 0b000 | 0b001) | (0b11, 0b000 | 0b001) => ftype != 2,
                 (0b01, 0b110 | 0b111) => ftype == 2 && sf,
                 _ => false,
             };
@@ -1399,7 +1476,7 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
                 return Insn::Undefined;
             }
             let ok = match opc {
-                0b000000..=0b000011 | 0b001000..=0b001100 | 0b001110 | 0b001111 => ftype <= 1,
+                0b000000..=0b000011 | 0b001000..=0b001100 | 0b001110 | 0b001111 => ftype != 2,
                 0b000100 => ftype != 0,
                 0b000101 => ftype != 1,
                 0b000111 => ftype != 3,
@@ -1415,7 +1492,7 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
         }
         if b15_10 == 0b001000 {
             // FP compare (`FCMP`/`FCMPE`).
-            if ftype > 1 || bits(insn, 2, 0) != 0 || (bit(insn, 3) && bits(insn, 20, 16) != 0) {
+            if ftype == 2 || bits(insn, 2, 0) != 0 || (bit(insn, 3) && bits(insn, 20, 16) != 0) {
                 return Insn::Undefined;
             }
             return Insn::FpSimd {
@@ -1425,7 +1502,7 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
         }
         if (b15_10 & 0b000111) == 0b000100 {
             // FP immediate (`FMOV Sd/Dd, #imm8`): `0 0 0 11110 type 1 imm8 100 00000 Rd`.
-            if ftype > 1 || bits(insn, 9, 5) != 0 {
+            if ftype == 2 || bits(insn, 9, 5) != 0 {
                 return Insn::Undefined;
             }
             return Insn::FpSimd {
@@ -1506,6 +1583,51 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
             word: insn,
         };
     }
+    // Two-reg misc (FP16): `0 Q U 01110 x 111100 opcode 10 Rn Rd`
+    if !b24 && bits(insn, 22, 17) == 0b111100 && bits(insn, 11, 10) == 0b10 {
+        let opc = bits(insn, 16, 12);
+        let v = b23;
+        #[allow(clippy::match_like_matches_macro)]
+        let ok = match (u, v, opc) {
+            (false, true, 0b01111)
+            | (true, true, 0b01111)
+            | (false, false, 0b11000)
+            | (false, true, 0b11000)
+            | (true, false, 0b11000)
+            | (false, false, 0b11001)
+            | (false, true, 0b11001)
+            | (true, false, 0b11001)
+            | (true, true, 0b11001)
+            | (false, false, 0b11010)
+            | (false, true, 0b11010)
+            | (true, false, 0b11010)
+            | (true, true, 0b11010)
+            | (false, false, 0b11011)
+            | (false, true, 0b11011)
+            | (true, false, 0b11011)
+            | (true, true, 0b11011)
+            | (false, false, 0b11100)
+            | (true, false, 0b11100)
+            | (false, false, 0b11101)
+            | (true, false, 0b11101)
+            | (false, true, 0b11101)
+            | (true, true, 0b11101)
+            | (true, true, 0b11111)
+            | (false, true, 0b01100)
+            | (true, true, 0b01100)
+            | (false, true, 0b01101)
+            | (true, true, 0b01101)
+            | (false, true, 0b01110) => true,
+            _ => false,
+        };
+        if ok {
+            return Insn::FpSimd {
+                kind: FpSimdKind::SimdTwoRegMisc,
+                word: insn,
+            };
+        }
+        return Insn::Undefined;
+    }
     // Two-reg misc: `0 Q U 01110 size 10000 opcode 10 Rn Rd`
     if !b24 && b21 && bits(insn, 20, 17) == 0b0000 && bits(insn, 11, 10) == 0b10 {
         if !simd_two_reg_misc_valid(u, q, size, bits(insn, 16, 12)) {
@@ -1526,6 +1648,13 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
             word: insn,
         };
     }
+    // Dot product (vector): `0 Q U 01110 10 0 Rm 100101 Rn Rd` (`SDOT`/`UDOT`).
+    if !b24 && !b21 && size == 2 && bits(insn, 15, 10) == 0b100101 {
+        return Insn::FpSimd {
+            kind: FpSimdKind::SimdThreeSame,
+            word: insn,
+        };
+    }
     // Three same: `0 Q U 01110 size 1 Rm opcode 1 Rn Rd`
     if !b24 && b21 && bit(insn, 10) {
         if !simd_three_same_exact(u, q, size, bits(insn, 15, 11)) {
@@ -1533,6 +1662,60 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
         }
         return Insn::FpSimd {
             kind: FpSimdKind::SimdThreeSame,
+            word: insn,
+        };
+    }
+    // Advanced SIMD three same (FP16): bit21=0, bit22=1, opcode in bits 13:11, bit23 variant.
+    if !b24 && !b21 && bit(insn, 22) && bit(insn, 10) && bits(insn, 15, 14) == 0 {
+        let opc = bits(insn, 13, 11);
+        let v = b23;
+        #[allow(clippy::match_like_matches_macro)]
+        let ok = match (u, v, opc) {
+            (false, false, 0b000)
+            | (false, true, 0b000)
+            | (true, false, 0b000)
+            | (true, true, 0b000)
+            | (false, false, 0b001)
+            | (false, true, 0b001)
+            | (false, false, 0b010)
+            | (false, true, 0b010)
+            | (true, false, 0b010)
+            | (true, true, 0b010)
+            | (false, false, 0b011)
+            | (true, false, 0b011)
+            | (false, false, 0b100)
+            | (true, false, 0b100)
+            | (true, true, 0b100)
+            | (true, false, 0b101)
+            | (true, true, 0b101)
+            | (false, false, 0b110)
+            | (false, true, 0b110)
+            | (true, false, 0b110)
+            | (true, true, 0b110)
+            | (false, false, 0b111)
+            | (false, true, 0b111)
+            | (true, false, 0b111) => true,
+            _ => false,
+        };
+        if ok {
+            return Insn::FpSimd {
+                kind: FpSimdKind::SimdThreeSame,
+                word: insn,
+            };
+        }
+        return Insn::Undefined;
+    }
+    // Modified imm (FP16 FMOV immediate): cmode=1111, bits11:10=11, op=0.
+    if b24
+        && !b23
+        && !b21
+        && bits(insn, 11, 10) == 0b11
+        && bits(insn, 22, 19) == 0
+        && bits(insn, 15, 12) == 0b1111
+        && !u
+    {
+        return Insn::FpSimd {
+            kind: FpSimdKind::SimdModImm,
             word: insn,
         };
     }
@@ -1568,4 +1751,56 @@ fn data_processing_fp_simd(insn: u32) -> Insn {
     }
 
     Insn::Undefined
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lrcpc_ldapr_decodes_all_sizes() {
+        let cases = [
+            (0x38bf_c020, 0, 0, 1),  // ldaprb w0, [x1]
+            (0x78bf_c020, 1, 0, 1),  // ldaprh w0, [x1]
+            (0xb8bf_c020, 2, 0, 1),  // ldapr w0, [x1]
+            (0xf8bf_c020, 3, 0, 1),  // ldapr x0, [x1]
+            (0xb8bf_c3e0, 2, 0, 31), // ldapr w0, [sp]
+            (0xb8bf_c03f, 2, 31, 1), // ldapr wzr, [x1]
+        ];
+        for (word, size, rt, rn) in cases {
+            assert_eq!(decode(word), Insn::LoadAcquirePc { size, rt, rn }, "word {word:#010x}");
+        }
+    }
+
+    #[test]
+    fn lrcpc_rejects_unallocated_and_lrcpc2() {
+        // LDAPR requires Rs=11111, A=1, R=0, o3=1, opc=100.
+        for word in [
+            0xb8a0_c020, // Rs=0
+            0xb83f_c020, // A=0
+            0xb8ff_c020, // R=1
+            0xb8bf_d020, // opc=101
+            0x9940_0020, // ldapur w0, [x1] (FEAT_LRCPC2, not advertised)
+            0x9900_0020, // stlur w0, [x1] (FEAT_LRCPC2)
+        ] {
+            assert_eq!(decode(word), Insn::Undefined, "word {word:#010x}");
+        }
+    }
+
+    fn fp_simd(kind: FpSimdKind, word: u32) -> Insn {
+        Insn::FpSimd { kind, word }
+    }
+
+    #[test]
+    fn decodes_dot_product() {
+        for word in [0x0e82_9420, 0x4e82_9420, 0x2e82_9420, 0x6e82_9420] {
+            assert_eq!(decode(word), fp_simd(FpSimdKind::SimdThreeSame, word));
+        }
+        for word in [0x0f82_e020, 0x0fa2_e020, 0x0f82_e820, 0x0fa2_e820, 0x6fa2_e820] {
+            assert_eq!(decode(word), fp_simd(FpSimdKind::SimdIndexed, word));
+        }
+        // The vector form requires .2S/.4S; the indexed form requires 32-bit destination lanes.
+        assert_eq!(decode(0x0e42_9420), Insn::Undefined);
+        assert_eq!(decode(0x0f42_e020), Insn::Undefined);
+    }
 }

@@ -30,10 +30,11 @@ as much as code quality does.
 
 ### 2.1 Shape
 
-- **SSA form**, one IR *region* per translation unit (a basic block at first, later a superblock/trace).
-- A region is a list of **basic blocks** with explicit terminators. Internal control flow (from `CSEL`-like
-  expansions or helper fast and slow paths) is allowed, but it is **acyclic** and there are no phis: guest loops
-  close through block chaining (ADR-013). The region has one entry and one or more **exits**.
+- **SSA form**, one IR *region* per translation unit: a superblock within one guest page.
+- A region is a list of **basic blocks** with explicit terminators. The lifted main path falls through in a chain of
+  blocks; the taken path of a conditional branch becomes a side-exit block (`exit_direct`). Internal control flow
+  (from `CSEL`-like expansions or helper fast and slow paths) is allowed, but it is **acyclic** and there are no
+  phis: guest loops close through block chaining (ADR-013). The region has one entry and one or more **exits**.
 - Every instruction has **at most one result**; the instruction's index is its value (`v12`).
 - Values are typed: `i1, i8, i16, i32, i64, i128, f32, f64, v128`, and `flags` (a 4-bit NZCV) (plus `v256`/`v512`
   only in backend-lowered form).
@@ -72,12 +73,19 @@ operand. Benefits:
 Mapping note: arm64 `C` after subtraction means *no borrow*, which is the inverse of x86 `CF`. The backend tracks
 carry polarity on fused flags and inverts condition codes as needed, so no extra instructions are emitted.
 
-**Status (M2):** the backend moves each `set_flags f` and `cond f` directly behind the producer of `f` (unless a
-`get_flags`, another `set_flags` or a possibly faulting access is in the way). A producer whose consumers all sit
-there leaves its result only in EFLAGS: `set_flags` becomes four `setcc` stores, and a `cond` used by a branch or
-`select` becomes the `jcc`/`cmovcc` itself. The context block stores NZCV as four bytes (`n, z, c, v`), so
-reading one flag is a byte compare. Conditions with no single x86 equivalent after an addition (`HI`/`LS`) fall
-back to building the nibble.
+**Status (M2/M8):** the backend moves each `set_flags f` and `cond f` directly behind the producer of `f` (unless a
+`get_flags`, another `set_flags`, a `call_helper` or a possibly faulting access is in the way). A producer whose
+consumers all sit there leaves its result only in EFLAGS: `set_flags` becomes `lahf; seto al; mov [flags], ax`, and a `cond`
+used by a branch or `select` becomes the `jcc`/`cmovcc` itself. A flags producer reuses the EFLAGS of an identical
+arithmetic instruction right before it (`ADDS`/`SUBS`/`ANDS` with their result), a zero comparison reuses ZF from a
+value just computed (`CBZ` after `SUBS`), `(x & bit) == 0` becomes `bt`, and `select c, 0, 1` (`CSET`) becomes
+`setcc` + `movzx`. Flags are never reused across an instruction that clobbers EFLAGS (another ALU op, an `adc`/`sbc`
+carry setup, a helper call, a DSB fence or a cold stub); spilled operands only use `mov`. The context block stores
+NZCV as the 16-bit word that `lahf; seto al` produces after a subtraction (N = bit 15, Z = bit 14, *inverted* C =
+bit 8, V = bit 0; `luigi_helpers::flags`). An addition adds `cmc` on both sides. Reading one flag, or `HI`/`LS`, is a
+`test` of one byte; `GE`/`LT`/`GT`/`LE` put the word back into EFLAGS with `add al, 127; sahf`. Conditions with no single x86 equivalent
+after an addition (`HI`/`LS`) fall back to building the nibble. `set_flags`/`set_reg` writes overwritten before use
+in a block are dropped unless a possible fault separates them; writes needed at a side exit stay.
 
 ### 2.4 Tooling
 
@@ -89,6 +97,18 @@ back to building the nibble.
 ## 3. Lifter
 
 - One function per instruction class turns `Insn` into IR using `IrBuilder`.
+- A translation unit is a **superblock** inside one guest 4 KiB page. An unconditional `B` (and `BL`, which writes
+  `X30`; `RET` stays an indirect exit) continues lifting at its target when the target is in the page and not yet in
+  the region. A conditional branch (`B.cond`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`) continues along the fall-through path; the
+  taken path becomes a side exit block with `exit_direct`, even when it skips forward inside the straight-line path.
+  The region stops at an indirect branch, exception-generating instruction, `ISB`, page boundary, `max_insns` lifted
+  instructions (for the whole region) or `MAX_SIDE_EXITS` (12) side exits. Every guest instruction is lifted at most
+  once. A backward branch to code already in the region goes through a chain exit, never an internal edge, so the
+  region stays acyclic; `pending` is checked only at region entry and a guest loop revisits it on every iteration
+  through chaining. The only other internal branches are the side exits and the acyclic expansions above.
+- Guest state at every side exit is exact: writes are emitted before the branch, and the taken block only ends with
+  `exit_direct`. A load/store that may fault keeps all preceding guest register and flag writes in the context block
+  at that point, with its own guest PC. The host fetch closure never returns a word outside the region's page.
 - Complex or rare instructions (for example `FRECPE`, `SHA512H`, cache maintenance, some sysregs) lower to
   `call_helper`. Each helper is a plain Rust function, easy to test against architecture pseudocode.
 - PC-relative values (`ADR`, `ADRP`, literal loads) are folded to constants at lift time.
@@ -126,18 +146,21 @@ before a possibly faulting access, so guest state stays precise at faults. Pass 
 - **Fixed reservations:** `r15` holds the vCPU context pointer. In EL0 code, `r14` holds the user-view address mask
   `0x00FF_FFFF_FFFF_FFFF`, and EL1 code can allocate it normally. `rsp` stays the stub's stack and is never a
   guest register. Guest-to-x86 address relocation lives in `GS.base`, so it costs no register.
-- **Linear-scan allocator** over the SSA region in reverse postorder. Regions are acyclic, so each value's
-  interval runs from its definition to its last use, and it keeps one location (register or spill slot) for that
-  whole interval. When registers run out, the interval that ends last is spilled. A result takes over the register of
-  an operand that ends at the same instruction where the x86 form allows it, which saves the move that two-operand
-  instructions otherwise need. Guest registers are loaded from
-  the context block on first use and written back at exits only if modified (the forwarding pass).
+- **Linear-scan allocator** over the SSA region in reverse postorder. Regions are acyclic with a linear main path
+  and side-exit blocks; every use is dominated by its definition, so each value's interval runs from its definition
+  to its last use (conservatively through any side-exit blocks emitted in between) and it keeps one location
+  (register or spill slot) for that whole interval. When registers run out, the interval that ends last is spilled.
+  A result takes over the register of an operand that ends at the same instruction where the x86 form allows it,
+  which saves the move that two-operand instructions otherwise need. Guest registers are loaded from the context
+  block on first use and written back at exits and side exits only if modified (the forwarding pass). Spill moves
+  are plain `mov`/loads, so they never disturb fused EFLAGS.
 - **Status (M2):** allocatable registers are `rbx, rsi, rdi, r8, r9, r10, r12, r13, r14, rbp`; `rax, rcx, rdx,
   r11` are scratch for instruction sequences (division, shifts by `cl`, spilled operands), `r15` is the context
   pointer and `rsp` points at a frame of 256 spill slots. The test suites also run with 1–3 registers to exercise
   spilling. The `r14` user-mask reservation arrives with EL0 support (M4).
-- Vector registers: on v3 hosts 16 `ymm`/`xmm` registers are allocatable. On **v4 hosts all 32 arm64 `V`
-  registers fit in `xmm0–xmm31`**, so the allocator can pin hot V registers across chained blocks.
+- Vector registers: 16 `xmm` registers on every tier; the cache holds guest V registers in `xmm1`–`xmm15` and
+  `xmm0` is scratch and the implicit `sha256rnds2` operand. VEX.128 is used when AVX2 is present; EVEX.128 only
+  where no VEX form exists.
 - BMI2 (`shlx/shrx/sarx/rorx`, `andn`) gives flag-free, 3-operand forms that reduce copies and avoid clobbering
   fused EFLAGS.
 
@@ -151,21 +174,35 @@ before a possibly faulting access, so guest state stays precise at faults. Pass 
 - **Code cache:** a memfd-backed memslot. The host maps it **RW and non-executable**, and the VM maps it
   **read-only + executable**, so W^X holds and generated code never runs in the host process. Blocks carry exit
   stubs that the stub can patch for chaining through a supervisor-only RW alias.
-- **Status (M2, hosted mode):** for tests and `luigi-harness`, `luigi-jit` maps the same kind of memfd twice in
-  its own process (RW alias + RX view) and runs translations there on a flat 4 GiB guest memory reached through
-  `GS` with 32-bit addressing. A direct exit is a `jmp rel32` with a 4-byte-aligned `rel32`, first aimed at a stub
-  that reports the chain site, then patched with one atomic store. An indirect exit probes a 4096-entry
-  `{guest pc, host address}` table inline before returning to the dispatcher. Each region starts with a one-byte
-  pending-work check. The ABI between generated code and the runtime is in `luigi_x86::abi`.
+- **Status (M2/M8, hosted mode):** for tests and `luigi-harness`, `luigi-jit` maps the same kind of memfd twice
+  in its own process (RW alias + RX view) and runs translations there on a flat 4 GiB guest memory reached through
+  `GS` with 32-bit addressing. Blocks are laid out in reverse postorder: the main superblock path first, side exits
+  after it. A direct exit is a `jmp rel32` with a 4-byte-aligned `rel32`, first aimed at a stub that reports the
+  chain site, then patched with one atomic store. An indirect exit probes a 4096-entry `{guest pc, host address}`
+  table inline before returning to the dispatcher. Each region starts with a one-byte pending-work check. The ABI
+  between generated code and the runtime is in `luigi_x86::abi`. Flag fusion pairs are listed in [§2.3](#23-flags-as-values)
+  and covered by `crates/luigi-x86/tests/flag_fusion.rs`.
+- **Return-address prediction:** a return stack appended to the context block (`BL`/`BLR` push, `RET` pops and
+  compares the guest address before jumping to a cached host address, falling back to the lookup table) was
+  considered for M8 and **left out**. The inline lookup probe is already about six instructions and the hosted
+  call-heavy loop keeps returning through it, so the win was not clear, and stale host addresses would have to be
+  cleared by the stub on invalidation, address-space switches and `PC_PAGE` changes. The fixed layout stays at 960
+  bytes, ending at `SYS`; revisit with in-VM measurements.
 - **Guest memory accesses are lowered per view** (see [memory §3](memory-and-mmu.md#3-solution-two-address-space-views--a-reserved-window)):
 
   | Context | Lowering |
   |---|---|
-  | EL1 (kernel view) | `mov reg, gs:[base + index*scale + disp]`: no extra instructions |
-  | EL0 (user view) | `lea t, [ea]` · `and t, r_mask56` · `btc t, 47` · `mov reg, gs:[t]` |
+  | EL1 (kernel view) | `mov reg, [base + r14 + disp]`: no extra instructions; an address with an index needs one `lea` |
+  | EL0 (direct form) | `mov reg, gs:[base + r14 + disp]`: the same, if the CPU faults on non-canonical `gs:` offsets |
+  | EL0 (masked form) | `lea t, [ea]` · `and t, r_mask56` · `btc t, 47` · `sub t, 2^47` · `mov reg, gs:[t]` |
   | `LDTR`/`STTR` at EL1 | Inline software-TLB lookup → physmap access; miss → stub call |
   | Strict mode (optional) | EL1 accesses also check bits 63:48 |
 
+- **Conditional exits:** when a conditional branch only leaves the region, the branch itself is the chain site: a
+  `jcc rel32` that the stub patches, instead of a `jcc` around a `jmp`. A block with no other content than its exit
+  takes no space of its own.
+- **Shared locations:** a zero extension, or a truncation whose users ignore the upper bits, uses the register of its
+  operand. A sign extension of a loaded value is part of the load.
 - **Fault metadata:** for every guest memory access the JIT records (host RIP → guest PC, access size,
   signedness, address registers, destination, ordering) in a table shared with the stub; the table is append-only
   per EL, sorted by host RIP. A `#PF`/`#GP` inside translated code can then be completed by the slow path or
@@ -178,24 +215,43 @@ arm64 is weakly ordered and x86 is TSO (stronger), so most of the mapping is che
 | arm64 | x86-64 lowering |
 |---|---|
 | Plain `LDR`/`STR` | `mov` (TSO already gives more ordering than needed) |
-| `LDAR`, `LDAPR` (acquire) | `mov` (x86 loads have acquire semantics) |
-| `STLR` (release) | `mov`, plus ordering against a later `LDAR` (arm64 RCsc): `xchg` or `mov; mfence` when an `LDAR` may follow |
-| `DMB ISHLD`, `DMB ISHST` | nothing (compiler barrier only) |
-| `DMB ISH` / `DSB` (full) | `mfence`, elided when no store→load reordering is possible in the region |
-| `DSB` (additionally) | Test of the outstanding TLB-shootdown ack count; nonzero → stub waits for acks ([memory §6.1](memory-and-mmu.md#61-broadcast-tlbi-is-shootdown)) |
-| LSE `LDADD`, `SWP`, `CAS`, `LDCLR`, … | `lock xadd`, `xchg`, `lock cmpxchg`; `lock cmpxchg` loop for ops without x86 equivalents |
+| `LDAR` (acquire) | `mov` (x86 loads have acquire semantics) |
+| `LDAPR` (RCpc acquire) | `mov`, no fence: an x86 TSO load is already stronger than RCpc. The release fence is emitted after `STLR`, not before the acquire, so an `STLR`; `LDAR`/`LDAPR` sequence keeps that fence. `LDAPR` neither adds nor removes it (RCpc allows `STLR`; `LDAPR` to different addresses to reorder; keeping them ordered is conservative and correct) |
+| `STLR` (release) | `mov`, then a full fence: arm64 release/acquire pairs are sequentially consistent |
+| `DMB ISHLD`, `DMB ISHST` | nothing (x86 TSO already orders loads with loads and stores with stores) |
+| `DMB ISH` / `DSB` (full) | a locked `or dword [rsp + fence_slot], 0` on a reserved stack slot, elided directly after another full barrier with no guest memory access in between |
+| `DSB` (additionally) | tests `ctx.dsb_wait`; if nonzero, sets it to 2 and sets `ctx.pending`, and the lifter ends the region so the dispatcher waits for shootdown acks ([smp §3](smp.md#3-shootdowns), [memory §6.1](memory-and-mmu.md#61-broadcast-tlbi-is-shootdown)) |
+| LSE `LDADD`, `SWP`, `CAS`, `CASP`, `LDCLR`, … | `lock xadd`, `xchg`, `lock cmpxchg`, `lock cmpxchg8b/16b`, or a `lock cmpxchg` loop for ops without x86 equivalents |
 | `LDXR`/`STXR` exclusive pairs | Value-based monitor, **ABA-tolerant** (ADR-010, see below) |
 
-Split-lock note: misaligned atomics that cross a cache line are slow or trap (`#AC`) on modern x86. They are rare
-in correct arm64 code (arm64 requires alignment for exclusives) and go to a helper.
+A full barrier is a locked read-modify-write of a private stack slot rather than `mfence`; all guest memory is
+write-back, so it orders the same way and is much cheaper on AMD and Intel. A lock prefix clobbers EFLAGS, so flag
+fusion does not move a condition across a full fence or a release store. LSE atomics with acquire/release/AL need no
+extra fence: the locked instruction is already a full barrier, including `xchg` for `SWP`. An `STXR` that fails on
+a changed value has already executed `lock cmpxchg`; one that fails on an address or size mismatch writes nothing, so
+neither needs a barrier. Exception entry and `ERET` clear the exclusive monitor in the stub.
+
+No `luigi-opt` pass touches memory: guest-state forwarding propagates only registers and flags, constant folding
+only evaluates pure integer operations, and loads, stores, fences and atomics carry side effects so DCE keeps them.
+A store is never forwarded to a load, repeated loads are never merged, and no memory operation moves across an
+acquire, a release, a fence or an atomic.
+
+Alignment: locked instructions are emitted only after an inline alignment test of the raw guest VA (of 2 bytes and
+up). On a misaligned value it branches to a cold stub that executes a non-canonical load; the resulting `#GP` finds
+the stub's fault entry, the handler reads the original VA from `RDX` and raises the arm64 alignment fault before any
+memory or locked instruction runs. Hosted mode omits the check because it has no fault handler. `DC ZVA` lowers to
+eight plain 8-byte zero stores; `LDP`/`STP` and 16-byte SIMD loads/stores are sequences of plain accesses. Armv8.4
+FEAT_LS64 single-copy atomicity is not needed (and not advertised).
 
 ### 7.1 Exclusive monitor (ABA-tolerant)
 
 - `LDXR{B,H,,}` loads the value and records `(address, size, value)` in the vCPU context block.
 - `STXR` succeeds only if the address and size match the record **and** `lock cmpxchg [addr], expected=recorded
   value, new` succeeds. The status register gets 0 on success and 1 on failure, and the record is cleared either way.
-- `LDXP`/`STXP` (128-bit) use `lock cmpxchg16b` the same way. `LDAXR`/`STLXR` add the acquire/release rules from
-  the table above.
+- `LDXP`/`STXP` (128-bit) load the two 8-byte halves and store them with `lock cmpxchg16b` (pair of `W` registers:
+  `lock cmpxchg`). `STXP` compares both recorded halves, so a successful pair swap is single-copy atomic relative to
+  other exclusive pairs and `CASP`; `CASP` uses the same `cmpxchg16b`/`cmpxchg8b` path. `LDAXR`/`STLXR` add the
+  acquire/release rules above; the release side needs no extra fence because the store path is locked.
 - `CLREX`, exception entry and `ERET` clear the record.
 - **Accepted limitation:** if another vCPU changes the value and changes it back between `LDXR` and `STXR` (ABA),
   the `STXR` still succeeds, unlike real hardware. QEMU TCG accepts the same trade-off, and real-world software
@@ -204,25 +260,61 @@ in correct arm64 code (arm64 requires alignment for exclusives) and go to a help
 
 ## 8. Floating point and SIMD
 
-- arm64 FP maps onto SSE/AVX scalar and vector ops. `FPCR` rounding mode and FZ map to `MXCSR`, and Luigi switches
-  `MXCSR` lazily when `FPCR` changes.
+- arm64 FP maps onto SSE/AVX scalar and vector ops. The common user state `FPCR == 0` (RN, no FZ, no DN, no AHP)
+  is checked once at the entry of a block that has inline FP code. If it is nonzero the block branches to a helper-only
+  copy; blocks that write `FPCR` are helper-only. `FPCR` rounding mode, DN and FZ are therefore handled by
+  `luigi-helpers`, never approximated inline.
 - **NaN semantics differ** (x86 returns the first operand's NaN or a "QNaN indefinite", while arm64 has
-  default-NaN/propagation rules). Fast path: native op, then a cheap `vcmpunord` check that branches to a rare
-  fixup path. `FPCR.DN=1` (Linux user space default for some workloads) makes the fixup simpler.
-- `FMIN`/`FMAX`/`FMINNM`/`FMAXNM` are not IEEE-equivalent to `minps`/`maxps`. v3 uses a blend fixup sequence, and
-  v4 uses `vrangeps/pd` (AVX-512DQ).
-- `FMADD` & co map directly to FMA3 (part of v3).
-- AdvSIMD 128-bit ops map to `xmm` with VEX encoding. Lane shuffles (`TBL`, `ZIP`, `UZP`, `EXT`, `TRN`) map to
-  `vpshufb`/`vpermt2*` patterns, with `vpermb`/`vpermt2b` when AVX-512 VBMI is present.
-- Floating-point exceptions are accumulated into `FPSR` lazily (read `MXCSR` sticky bits when `FPSR` is read).
+  default-NaN/propagation rules). Inline fast code computes with SSE and branches to a cold stub on a NaN result (or
+  NaN operand for min/max/compare); the stub calls the helper for the exact payload, default NaN and flags.
+  The x86 underflow boundary (tininess after rounding vs before rounding) and `FCVT` overflow also go to the cold
+  stub. Cold stubs save/restore `xmm0`–`xmm15`, call the helper, reload the destination V register and jump back.
+- `FMIN`/`FMAX`/`FMINNM`/`FMAXNM` are not IEEE-equivalent to `minps`/`maxps`: non-NaN inputs use `max`/`min` plus
+  a comparison-mask blend for signed zeros (and the scalar forms check NaN inputs first).
+- `FMADD` & co map directly to FMA3 (part of v3). AdvSIMD 128-bit ops use `xmm`. Lane shuffles (`TBL`, `ZIP`,
+  `UZP`, `EXT`, `TRN`) map to `vpshufb` patterns; two-register `TBL`/`TBX` uses `vpermi2b` when AVX-512 VBMI is
+  present (v4).
+- **MXCSR ownership:** translated code owns `MXCSR` while it runs, with control `0x1F80` (RN, all masked, FZ/DAZ
+  off) and the x86 sticky exception bits as the pending accumulator. Bit mapping into `FPSR`: IE→IOC, ZE→DZC,
+  OE→OFC, UE→UFC, PE→IXC; DE is ignored because the helpers only raise IDC when `FPCR.FZ` is set, which never takes
+  the inline path. Pending MXCSR flags are folded into `ctx.FPSR` and cleared (a) when `FPSR` is read, (b) before
+  every helper call (cold stubs fold; `FCVTZS/FCVTZU` flush before the speculative x86 conversion and discard its
+  flags on the cold path), (c) in the epilogue, which every region exit goes through, and (d) at entry to the stub exception/`int` ISR, which folds
+  pending flags via `ctx_va` before running stub Rust with `0x1F80` and returns with `0x1F80`. Thus faults,
+  interrupts, pending exits and host exits keep exact `FPSR`. Writing `FPSR` clears pending MXCSR flags.
+  - In hosted mode the entry trampoline saves the host `MXCSR`, loads `0x1F80`, and the epilogue restores the host
+    value; the helper trampoline saves/restores `MXCSR` around Rust helpers.
+  - In the VM stub, `luigi_enter_el1`/`luigi_enter_el0` load `0x1F80`; the EL1 helper trampoline and ISR common
+    path run with `0x1F80`, and the ISR (also on the way to the abort unwind used after injected data aborts) and
+    both epilogues fold pending guest flags into `ctx.FPSR` first.
 
-**Implemented so far:** most FP and AdvSIMD instructions call a `luigi-helpers` routine, which at EL0 costs a
-software interrupt each. `luigi-x86/src/codegen/simd.rs` emits inline SSE code instead for the instructions crypto
-loops are made of: AES, SHA-1, SHA-256, 64-bit `PMULL`, CRC32, and the bitwise, `ADD`/`SUB`, shift-by-immediate,
-`REV`, `EXT`, `ZIP`, one-register `TBL`, `ADDP`, `XTN`, `SHRN`, `SSHLL`/`USHLL` and 32×32→64-bit multiply
-instructions. Within a block it keeps V registers in `xmm1`–`xmm15`, written
-through to the context block, so faults and exits always find the current values there. An `AESE`+`AESMC` or
-`AESD`+`AESIMC` pair becomes one host instruction.
+**Implemented so far:** inline scalar FMOV/FABS/FNEG (from the lifter), FADD/FSUB/FMUL/FDIV/FNMUL, FSQRT,
+FRINTN/P/M/Z/X/I, FMAX/FMIN/FMAXNM/FMINNM, FCMP/FCMPE (including zero), FCSEL, FCVT single↔double, SCVTF/UCVTF
+from 32/64-bit integers, FCVTZS/FCVTZU, and FMADD/FMSUB/FNMADD/FNMSUB; vector FADD/FSUB/FMUL/FDIV/FMLA/FMLS,
+FABS/FNEG, FMAX/FMIN/FMAXNM/FMINNM, FCMEQ/FCMGE/FCMGT/FACGE/FACGT (including compare-with-zero), SCVTF/UCVTF and
+FCVTZS/FCVTZU in the 4S/2S/2D forms. FEAT_FP16 is implemented entirely through `luigi-helpers`: scalar H forms
+(arithmetic, fused multiply-add with single rounding, sqrt, rounding, compare, select, immediate and W/X FMOV,
+integer/fixed-point conversions and float conversions), vector 4H/8H three-same (including FMLA/FMLS, FABD,
+comparisons, pairwise), two-register miscellaneous (FABS/FNEG/FSQRT/FRINT/FCVT/SCVTF/FRECPE/FRSQRTE and zero
+compares), across-lanes FMAXV/FMINV/FMAXNMV/FMINNMV, by-element FMLA/FMLS/FMUL/FMULX, scalar-SIMD H forms, and
+vector FMOV immediate. All half arithmetic honours FPCR.FZ16 (bit 19) independently of FZ, default NaN,
+NaN propagation, and rounding modes; FZ16 input flushing does not set IDC, and `FCVT` between formats ignores FZ16. `luigi-helpers` stays the reference;
+`FRINTA`, reciprocal estimates, partial fixed-point conversions and the remaining AdvSIMD forms still call the
+helper.
+`luigi-x86/src/codegen/simd.rs` also emits inline code for crypto/AdvSIMD integer instructions: AES, SHA-1,
+SHA-256, 64-bit `PMULL`, CRC32, bitwise (`AND`/`ORR`/`EOR`, `BIC`/`ORN`, `BSL`/`BIT`/`BIF`; `vpternlogq` on v4),
+`ADD`/`SUB`/`ADDP`, integer compares (`CMEQ`/`CMTST`/`CMGT`/`CMHI`/`CMGE`/`CMHS`), `MUL`/`MLA`/`MLS` for
+8/16/32-bit lanes, shifts (`SHL`/`USHR`/`SSHR`/`SLI`/`SRI`/`SSRA`/`USRA`, `SHRN`, `SSHLL`/`USHLL`, variable
+`SSHL`/`USHL` on v4), `REV`, `EXT`, `ZIP`/`UZP`/`TRN`, one- and two-register `TBL`/`TBX`, `XTN`, across-lanes
+`SMAXV`/`UMAXV`/`SMINV`/`UMINV`/`ADDV`/`UADDLV`, two-register misc `CNT`/`ABS`/`NEG`/`SADDLP`/`UADDLP`/`SADALP`/
+`UADALP`/`SHLL`, 32×32→64-bit multiply, and `SDOT`/`UDOT` vector and by-element (widening bytes with
+`vpmovsx`/`vpmovzx` to words, `vpmaddwd`, and `vphaddd`; `vpmaddubsw` is avoided because it saturates). V registers stay in `xmm1`–`xmm15` on every tier, written through to
+the context block, so faults and exits always find the current values there; `xmm0` is scratch. AVX2 hosts use
+VEX.128 three-operand encodings for all of these; EVEX.128 is used only where no VEX form exists (`vpternlogq`,
+`vpcmp`/`vptestm` + `vpmovm2*`, `vpabsq`, `vpsraq`, byte/word/64-bit variable shifts, `vprold`, `vpermi2b`,
+`vpopcntb`). `SQXTN`/`UQXTN`/`SQXTUN` stay helpers because they update `FPSR.QC`; saturating variable shifts,
+64-bit-lane `MUL`/`MLA`/`MLS` and `.2D` min/max (which A64 does not define) and any unlisted AdvSIMD form also
+call the helper. An `AESE`+`AESMC` or `AESD`+`AESIMC` pair becomes one host instruction.
 
 ## 9. Code invalidation (self-modifying code)
 
@@ -234,3 +326,20 @@ through to the context block, so faults and exits always find the current values
   be shared across processes that map the same code at the same address. **Lookup entries** map
   `(view, ASID, EL, guest VA)` to a translation and are dropped by `TLBI` (execute permissions are re-checked on
   the next miss, see [memory §4.5](memory-and-mmu.md#45-execute-permissions-checked-by-the-host-jit)).
+
+### 9.1 Persistent translation cache
+
+`LUIGI_CACHE_DIR=<dir>` enables a persistent cache across runs (`LUIGI_CACHE_MAX_MB`, default 256); it is off by
+default. An empty or unusable directory prints one warning and runs without it. At VM shutdown the cache is flushed
+with the `LUIGI_STATS` report, which also prints hit/miss/loaded counters.
+
+Entries are keyed by EL, MMU/TBI/FPEN/direct mode, PC (page offset only for relocatable EL0 code, full PC for EL1),
+the compile configuration (max instructions, optimization, max registers, SMP, cross-page chaining) and the host CPU
+feature flags, in a store partition identified by a build id hashed from the translator crate sources at build time.
+A hit also requires every guest word read by the lifter (including PC-relative literals and any peeks through the
+fetch closure) to match the current page; entries whose lifting saw an absent word are not stored. Caching is skipped
+while the block counter or block profile is enabled, because that code embeds a per-run counter address.
+
+- **KASLR limit:** EL0 translations are relocatable, so the same user code hits at any virtual page. EL1 translations
+  keep the full guest PC in the key and embed kernel addresses, so a kernel booted at a different KASLR base misses
+  every entry. Boot with `nokaslr` (or a fixed seed) to reuse kernel translations across runs.

@@ -68,23 +68,32 @@ pass before moving on.
   wait at `DSB`; stress tests for concurrent shootdowns and for quiescent vCPUs)
 - Exclusives and LSE atomics under contention, memory ordering stress tests
 - **Exit:** `-smp 8` Linux boot; parallel kernel build in guest completes; litmus tests pass.
+- **Status: done.** `cargo xtask linux-boot --smp 8` passes. `cargo xtask guest-build --smp 8` builds an arm64
+  `tinyconfig` kernel with `make -j8` and leaves no warnings in `dmesg`. The eight kernels of `smp_kvm` (litmus, atomics,
+  shootdowns, quiescent vCPUs, self-modifying code, code-cache flushes, IPIs, boot; with 2, 4 and 8 vCPUs each) pass. See [SMP](smp.md).
 
 ## M8: Performance
 - v4 tier (AVX-512), superblocks/traces, return-address prediction, flag fusion everywhere
 - GIC CPU interface fast paths (if Q6 decides so), ioeventfd, background JIT workers
 - Profiling tools (per-block counters, `perf` JIT map export)
 - **Exit:** [performance targets](#performance-targets) met.
+- **Status:** implemented, **exit criterion not met**: see the [measurements](#performance-targets). Left out on purpose: the
+  return-address stack ([translator §6](translator.md#6-x86-64-backend-luigi-x86)) and GIC fast paths (Q6).
 
 ## M9: Ecosystem
 - libvirt / virt-manager workflow documented and tested
 - UEFI boot (EDK2), common distro installers (Debian, Fedora, Alpine)
 - `savevm`/`loadvm`, migration, gdbstub
 - **Exit:** install and run a distro end-to-end from virt-manager.
+- **Status:** implemented, **exit criterion not yet met**: no distro has been installed through libvirt or virt-manager.
+  - `cargo xtask install <alpine|debian|fedora>` installs unattended through UEFI, boots the installed disk and logs in.
+    Alpine 3.21, Debian 13 and Fedora 45 pass. Fedora is slow: 40 minutes to install and 4 minutes for the first boot.
+  - `cargo xtask libvirt test` boots the Alpine ISO through libvirt and checks that it runs on Luigi.
+  - `savevm`/`loadvm`, live migration on one host, and gdb breakpoints and single step work with a Linux guest.
 
 ## Later / ideas
 - User-mode front end (run arm64 Linux binaries directly)
 - SVE/SVE2 on AVX-512
-- Persistent translation cache across runs
 - 16K/64K granules, 52-bit addressing, more v8.x/v9 features
 
 ## Performance targets
@@ -99,23 +108,45 @@ These are aspirational and will be revised after M2/M3 measurements.
 | Steady-state integer code vs native x86 equivalent | within 2–3× |
 | Translation speed | < 20 µs per average block |
 
-**Measured (2026-12-23, Ryzen 7 8845HS, QEMU 10.2.0, 1 vCPU, same machine config, mean of two runs with
-`cargo xtask alpine`):**
+**Measured (2026-12-23, Ryzen 7 8845HS, QEMU 10.2.0, 1 vCPU, same machine config, mean of two alternating runs of
+`cargo xtask guest-bench` in Alpine):**
 
-| Workload in the Alpine guest | Luigi | TCG | Luigi is |
-|---|---|---|---|
-| Full boot to login | 6.8 s | 14.1 s | 2.1× faster |
-| 400 × fork + exec | 0.53 s | 1.55 s | 2.9× faster |
-| Shell loop, 100,000 rounds | 1.11 s | 2.09 s | 1.9× faster |
-| `sha256sum`, 100 MiB | 1.36 s | 1.59 s | 1.2× faster |
-| `md5sum`, 200 MiB | 0.66 s | 1.20 s | 1.8× faster |
-| `dd bs=1`, 300,000 bytes | 0.89 s | 2.50 s | 2.8× faster |
-| 10 × `find /` | 0.13 s | 0.43 s | 3.4× faster |
-| 5 × `gzip` and `gunzip` of busybox | 0.81 s | 1.07 s | 1.3× faster |
-| `awk` floating-point loop | 1.54 s | 2.94 s | 1.9× faster |
-| 200 × pipeline of three processes | 0.74 s | 2.15 s | 2.9× faster |
+| Workload | Luigi | TCG | Luigi is | Target |
+|---|---|---|---|---|
+| CoreMark (iterations/s) | 20,650 | 8,170 | 2.5× faster | 3×, **missed** |
+| Full boot to login | 5.7 s | 13.8 s | 2.4× faster | 2×, met |
+| Boot to the initramfs shell (`linux-boot`) | 1.70 s | 1.26 s | **1.35× slower** | 2×, **missed** |
+| `sqlite3` | 1.17 s | 4.02 s | 3.4× faster | 4×, **missed** |
+| `gzip -6` | 1.66 s | 3.72 s | 2.2× faster | 4×, **missed** |
+| `gunzip` | 0.36 s | 1.12 s | 3.1× faster | 4×, **missed** |
+| `xz -1` | 2.60 s | 7.32 s | 2.8× faster | 4×, **missed** |
+| `zstd -3` | 0.40 s | 0.68 s | 1.7× faster | 4×, **missed** |
+| `sha256sum` | 0.20 s | 0.42 s | 2.1× faster | |
+| `awk`, floating point | 0.40 s | 2.70 s | 6.8× faster | |
+| 1000 × fork + exec | 0.94 s | 3.63 s | 3.8× faster | |
+| Shell loop | 0.33 s | 1.70 s | 5.1× faster | |
 
-The "≥ 2× faster" boot target is met for the full system, but **not** for `cargo xtask linux-boot`, which stops at the
-initramfs shell: 1.8 s with Luigi against 1.3 s with TCG. Most of that code runs only once or twice, so translating it
-dominates: about 0.75 s is host time, mostly the translator, and 0.8 s is time in the VM. Translating on a second host
-thread is the next step there.
+- **Against native:** CoreMark built for x86-64 reaches 44,400 iterations/s on the same machine, so Luigi is 2.15× slower.
+  The "within 2–3×" target is met.
+- **Translation:** 11.8 to 13.7 µs per block; the "< 20 µs" target is met.
+- **SMP:** `make -j8` of a `tinyconfig` kernel on 8 vCPUs takes 257 s. It took 564 s before the code cache, fault table, block
+  map and lookup tables were enlarged.
+
+**What limits the missed targets**
+
+- `gzip` spends 58 % of its instructions in one match loop. Few branches are mispredicted there and the loop runs at under
+  three instructions per cycle, because each round waits for a load from a 64 KiB table. Native code waits for it too, so 4×
+  over TCG may be out of reach for it.
+- CoreMark is limited by the number of x86 instructions.
+- The initramfs boot runs most code only once or twice, so translation dominates it. The persistent translation cache
+  (`LUIGI_CACHE_DIR`, off by default) removes most of that on the second and later boots: the kernel reaches `/init` after
+  0.74 s instead of 1.14 s (TCG: 1.10 s; means of three runs, 2026-12-24).
+
+**Tried for CoreMark and removed (2026-12-24).** Both ideas once listed here were built, tested and measured:
+
+- *Not saving flags that the exit's target overwrites:* no measurable gain. Moving a flag save into the one exit that needs
+  it made CoreMark run 9.6 % **more** instructions, because that exit is then no longer a single jump and repeats the compare.
+- *Keeping guest registers in host registers across a one-block loop:* 2 to 4 % slower.
+
+Compared with the commit before this work, measured on the same day with two runs each, CoreMark is 1 % and `sqlite3` 7 %
+faster; `gzip -6` is 6 % and fork + exec 5 % slower.

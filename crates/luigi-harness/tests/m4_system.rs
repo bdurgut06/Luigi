@@ -125,6 +125,12 @@ fn m4_el0_low_shadow() {
 
 #[test]
 #[ignore = "requires /dev/kvm and clang+lld"]
+fn m4_el0_wild_pointers() {
+    run_kernel("el0_wild_pointers", "WILD_POINTERS_PASS");
+}
+
+#[test]
+#[ignore = "requires /dev/kvm and clang+lld"]
 fn m4_permissions_p1() {
     run_kernel("permissions_p1", "PERM_P1_PASS");
 }

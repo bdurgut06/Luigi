@@ -372,13 +372,21 @@ fn shift_imm_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
             }
             // Fixed-point SCVTF / UCVTF (opcode 0b11100)
             (_, 0b11100) => {
-                let fmt = if esize == 64 { Fmt::F64 } else { Fmt::F32 };
+                let fmt = match esize {
+                    16 => Fmt::F16,
+                    64 => Fmt::F64,
+                    _ => Fmt::F32,
+                };
                 let fbits = (esize * 2) - immhb;
                 int_to_fp(fmt, eu, esize, u, fbits, *state.fpcr, state.fpsr)
             }
             // Fixed-point FCVTZS / FCVTZU (opcode 0b11111)
             (_, 0b11111) => {
-                let fmt = if esize == 64 { Fmt::F64 } else { Fmt::F32 };
+                let fmt = match esize {
+                    16 => Fmt::F16,
+                    64 => Fmt::F64,
+                    _ => Fmt::F32,
+                };
                 let fbits = (esize * 2) - immhb;
                 fp_to_int(fmt, eu, esize, u, RMode::Rz, fbits, *state.fpcr, state.fpsr)
             }
@@ -389,6 +397,188 @@ fn shift_imm_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     }
     let _ = &mut vd;
     state.write_v(rd, res);
+    0
+}
+
+/// Lane-wise product of two bytes, signed or unsigned, as a wrapping 32-bit term.
+#[inline]
+fn dot_term(n: u64, m: u64, unsigned: bool) -> u32 {
+    if unsigned {
+        (n as u32) * (m as u32)
+    } else {
+        ((n as u8 as i8 as i32) * (m as u8 as i8 as i32)) as u32
+    }
+}
+
+/// `SDOT`/`UDOT` (vector): two or four 32-bit lanes, each accumulating four byte products.
+fn dot_vector(state: &mut FpState<'_>, insn: u32) -> u64 {
+    let q = bit(insn, 30);
+    let unsigned = bit(insn, 29);
+    let rm = bits(insn, 20, 16) as usize;
+    let rn = bits(insn, 9, 5) as usize;
+    let rd = bits(insn, 4, 0) as usize;
+    let vn = state.read_v(rn);
+    let vm = state.read_v(rm);
+    let vd = state.read_v(rd);
+    let lanes = if q { 4 } else { 2 };
+    let mut res = 0u128;
+    for e in 0..lanes {
+        let mut acc = read_lane_u(vd, 32, e) as u32;
+        for b in 0..4 {
+            acc = acc.wrapping_add(dot_term(
+                read_lane_u(vn, 8, e * 4 + b),
+                read_lane_u(vm, 8, e * 4 + b),
+                unsigned,
+            ));
+        }
+        write_lane(&mut res, 32, e, acc as u64);
+    }
+    state.write_v(rd, res);
+    0
+}
+
+/// `SDOT`/`UDOT` (by element): every 32-bit lane uses the same four bytes of `Vm`, selected by the index.
+fn dot_indexed(state: &mut FpState<'_>, insn: u32) -> u64 {
+    let q = bit(insn, 30);
+    let unsigned = bit(insn, 29);
+    let rm = bits(insn, 20, 16) as usize;
+    let rn = bits(insn, 9, 5) as usize;
+    let rd = bits(insn, 4, 0) as usize;
+    let idx = ((bit(insn, 11) as usize) << 1) | bit(insn, 21) as usize;
+    let vn = state.read_v(rn);
+    let vm = state.read_v(rm);
+    let vd = state.read_v(rd);
+    let group = read_lane_u(vm, 32, idx);
+    let lanes = if q { 4 } else { 2 };
+    let mut res = 0u128;
+    for e in 0..lanes {
+        let mut acc = read_lane_u(vd, 32, e) as u32;
+        for b in 0..4 {
+            acc = acc.wrapping_add(dot_term(
+                read_lane_u(vn, 8, e * 4 + b),
+                (group >> (8 * b)) & 0xFF,
+                unsigned,
+            ));
+        }
+        write_lane(&mut res, 32, e, acc as u64);
+    }
+    state.write_v(rd, res);
+    0
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "FP16 three-same unpacks the raw encoding fields"
+)]
+fn three_same_fp16(
+    state: &mut FpState<'_>,
+    scalar: bool,
+    q: bool,
+    u: bool,
+    variant: bool,
+    rm: usize,
+    opcode: u32,
+    rn: usize,
+    rd: usize,
+) -> u64 {
+    let fmt = Fmt::F16;
+    let es = 16u32;
+    let elems = if scalar {
+        1
+    } else if q {
+        8
+    } else {
+        4
+    };
+    let vn = state.read_v(rn);
+    let vm = state.read_v(rm);
+    let vd = state.read_v(rd);
+    let pairwise = !scalar && u && (opcode == 0 || (opcode == 2 && !variant) || opcode == 6);
+    let mut res = 0u128;
+    if pairwise {
+        let half = elems / 2;
+        for e in 0..elems {
+            let (a, b) = if e < half {
+                (read_lane_u(vn, es, 2 * e), read_lane_u(vn, es, 2 * e + 1))
+            } else {
+                let k = e - half;
+                (read_lane_u(vm, es, 2 * k), read_lane_u(vm, es, 2 * k + 1))
+            };
+            let v = match (opcode, variant) {
+                (0, false) => fminmaxnm(fmt, a, b, true, *state.fpcr, state.fpsr),
+                (0, true) => fminmaxnm(fmt, a, b, false, *state.fpcr, state.fpsr),
+                (2, false) => fadd(fmt, a, b, *state.fpcr, state.fpsr),
+                (6, false) => fminmax(fmt, a, b, true, *state.fpcr, state.fpsr),
+                (6, true) => fminmax(fmt, a, b, false, *state.fpcr, state.fpsr),
+                _ => 0,
+            };
+            write_lane(&mut res, es, e, v);
+        }
+        state.write_v(rd, res);
+        return 0;
+    }
+    for e in 0..elems {
+        let n = read_lane_u(vn, es, e);
+        let m = read_lane_u(vm, es, e);
+        let d = read_lane_u(vd, es, e);
+        let v: u64 = match (u, variant, opcode) {
+            (false, false, 0) => fminmaxnm(fmt, n, m, true, *state.fpcr, state.fpsr),
+            (false, true, 0) => fminmaxnm(fmt, n, m, false, *state.fpcr, state.fpsr),
+            (false, false, 1) => ffma(fmt, d, n, m, *state.fpcr, state.fpsr),
+            (false, true, 1) => ffma(fmt, d, n ^ fmt.sign_mask(), m, *state.fpcr, state.fpsr),
+            (false, false, 2) => fadd(fmt, n, m, *state.fpcr, state.fpsr),
+            (false, true, 2) => fsub(fmt, n, m, *state.fpcr, state.fpsr),
+            (true, true, 2) => fabd(fmt, n, m, *state.fpcr, state.fpsr),
+            (false, false, 3) => fmulx(fmt, n, m, *state.fpcr, state.fpsr),
+            (true, false, 3) => fmul(fmt, n, m, *state.fpcr, state.fpsr),
+            (false, false, 4) => {
+                let c = fcmp(fmt, n, m, false, *state.fpcr, state.fpsr);
+                if c == 0b0110 { lane_mask(es) } else { 0 }
+            }
+            (true, false, 4) => {
+                let c = fcmp(fmt, n, m, true, *state.fpcr, state.fpsr);
+                if c == 0b0110 || c == 0b0010 { lane_mask(es) } else { 0 }
+            }
+            (true, true, 4) => {
+                let c = fcmp(fmt, n, m, true, *state.fpcr, state.fpsr);
+                if c == 0b0010 { lane_mask(es) } else { 0 }
+            }
+            (true, false, 5) => {
+                let c = fcmp(
+                    fmt,
+                    n & !fmt.sign_mask(),
+                    m & !fmt.sign_mask(),
+                    true,
+                    *state.fpcr,
+                    state.fpsr,
+                );
+                if c == 0b0110 || c == 0b0010 { lane_mask(es) } else { 0 }
+            }
+            (true, true, 5) => {
+                let c = fcmp(
+                    fmt,
+                    n & !fmt.sign_mask(),
+                    m & !fmt.sign_mask(),
+                    true,
+                    *state.fpcr,
+                    state.fpsr,
+                );
+                if c == 0b0010 { lane_mask(es) } else { 0 }
+            }
+            (false, false, 6) => fminmax(fmt, n, m, true, *state.fpcr, state.fpsr),
+            (false, true, 6) => fminmax(fmt, n, m, false, *state.fpcr, state.fpsr),
+            (false, false, 7) => frecps(fmt, n, m, *state.fpcr, state.fpsr),
+            (false, true, 7) => frsqrts(fmt, n, m, *state.fpcr, state.fpsr),
+            (true, false, 7) => fdiv(fmt, n, m, *state.fpcr, state.fpsr),
+            _ => 0,
+        };
+        write_lane(&mut res, es, e, v);
+    }
+    if scalar {
+        state.write_h(rd, res as u16);
+    } else {
+        state.write_v(rd, res);
+    }
     0
 }
 
@@ -409,6 +599,24 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     let rn = bits(insn, 9, 5) as usize;
     let rd = bits(insn, 4, 0) as usize;
 
+    // SDOT/UDOT (vector): `0 Q U 01110 10 0 Rm 100101 Rn Rd`, with bit 21 clear unlike three-same.
+    if !scalar && !bit(insn, 21) && size == 2 && bits(insn, 15, 10) == 0b100101 {
+        return dot_vector(state, insn);
+    }
+
+    if !bit(insn, 21) && bit(insn, 22) && bit(insn, 10) {
+        return three_same_fp16(
+            state,
+            scalar,
+            q,
+            u,
+            bit(insn, 23),
+            bits(insn, 20, 16) as usize,
+            bits(insn, 13, 11),
+            rn,
+            rd,
+        );
+    }
     let esize = 8u32 << size;
     let is_fp = matches!(opcode, 0b11001..=0b11111)
         && (size & 2 != 0 || (opcode == 0b11001 && !scalar) || (opcode == 0b11100 && !scalar));
@@ -430,7 +638,10 @@ fn three_same_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     } else {
         64
     };
-    let elem_size = if matches!(opcode, 0b11001 | 0b11010 | 0b11100 | 0b11101 | 0b11110 | 0b11111) {
+    let elem_size = if matches!(
+        opcode,
+        0b11000 | 0b11001 | 0b11010 | 0b11100 | 0b11101 | 0b11110 | 0b11111
+    ) {
         32u32 << (size & 1)
     } else {
         esize
@@ -1188,107 +1399,105 @@ fn two_reg_misc_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 
         return 0;
     }
 
-    // FP two-reg-misc (opcode >= 0b01100 and in FP set).
-    let fp_mode = matches!(
-        (u, (size >> 1) & 1, opcode),
-        (false, 0, 0b01100) // CMGT #0 — NOT FP
-    );
-    let _ = fp_mode;
+    // FP two-reg-misc. The FP16 class has bit22:17 = 111100; standard FP uses variant bit23.
+    let fp16_misc = bits(insn, 22, 17) == 0b111100;
+    let sz_hi = (size >> 1) & 1;
     let is_fp_misc = matches!(
-        (u, (size >> 1) & 1, opcode),
+        (u, sz_hi, opcode),
         (false, 1, 0b01111) // FABS
         | (true, 1, 0b01111) // FNEG
-        | (false, 0, 0b11000) | (false, 1, 0b11000) // FRINTN / FRINTM
-        | (true, 0, 0b11000) | (true, 1, 0b11000)   // FRINTP / FRINTZ
-        | (false, 0, 0b11001) | (true, 0, 0b11001)  // FRINTA / FRINTX
-        | (true, 1, 0b11001)                        // FRINTI
-        | (false, 0, 0b11010) | (false, 1, 0b11010) // FCVTNS / FCVTMS
-        | (true, 0, 0b11010) | (true, 1, 0b11010)   // FCVTNU / FCVTMU
-        | (false, 0, 0b11011) | (false, 1, 0b11011) // FCVTAS / FCVTZS
-        | (true, 0, 0b11011) | (true, 1, 0b11011)   // FCVTAU / FCVTZU
-        | (false, 1, 0b11100) | (true, 1, 0b11100)  // FCVTPS / FCVTPU
-        | (false, 0, 0b11101) | (true, 0, 0b11101)  // SCVTF / UCVTF
-        | (false, 1, 0b11101) | (true, 1, 0b11101)  // FRECPE / FRSQRTE
-        | (true, 1, 0b11111)                        // FSQRT
-        | (false, 1, 0b11111)                       // FRECPX (scalar)
-        | (false, 0, 0b01100) // FCMGT #0 (size>>1 == 1)
-    ) || (matches!(opcode, 0b01100..=0b01110) && (size & 2) != 0);
-
-    if is_fp_misc && matches!(opcode, 0b01111 | 0b11000..=0b11111 | 0b01100 | 0b01101 | 0b01110) {
-        let is_vec_fp_misc = match opcode {
-            0b01111 => (size & 2) != 0,
-            0b01100..=0b01110 => (size & 2) != 0,
-            0b11100 => false, // URECPE / URSQRTE (integer)
-            0b11000..=0b11111 => true,
-            _ => false,
-        };
-        if is_vec_fp_misc {
-            let fmt = simd_fp_fmt((size & 1) != 0);
-            let es = fmt.bits();
-            let elems = if scalar {
+        | (false, 0, 0b11000) | (false, 1, 0b11000) // FRINTN / FRINTP
+        | (true, 0, 0b11000) // FRINTA
+        | (false, 0, 0b11001) | (false, 1, 0b11001) // FRINTM / FRINTZ
+        | (true, 0, 0b11001) | (true, 1, 0b11001) // FRINTX / FRINTI
+        | (false, 0, 0b11010) | (false, 1, 0b11010) // FCVTNS / FCVTPS
+        | (true, 0, 0b11010) | (true, 1, 0b11010) // FCVTNU / FCVTPU
+        | (false, 0, 0b11011) | (false, 1, 0b11011) // FCVTMS / FCVTZS
+        | (true, 0, 0b11011) | (true, 1, 0b11011) // FCVTMU / FCVTZU
+        | (false, 0, 0b11100) | (true, 0, 0b11100) // FCVTAS / FCVTAU
+        | (false, 0, 0b11101) | (true, 0, 0b11101) // SCVTF / UCVTF
+        | (false, 1, 0b11101) | (true, 1, 0b11101) // FRECPE / FRSQRTE
+        | (false, 1, 0b11111) | (true, 1, 0b11111) // FRECPX / FSQRT
+        | (false, 1, 0b01100) | (true, 1, 0b01100) // FCMGT / FCMGE #0
+        | (false, 1, 0b01101) | (true, 1, 0b01101) // FCMEQ / FCMLE #0
+        | (false, 1, 0b01110) // FCMLT #0
+    );
+    if fp16_misc || is_fp_misc {
+        let (fmt, elems) = if fp16_misc {
+            let e = if scalar {
                 1
             } else if q {
-                (128 / es) as usize
+                8
             } else {
-                (64 / es) as usize
+                4
             };
-            let sz_hi = (size >> 1) & 1;
-            for e in 0..elems {
-                let n = read_lane_u(vn, es, e);
-                let v = match (u, sz_hi, opcode) {
-                    (false, 1, 0b01111) => n & !fmt.sign_mask(), // FABS
-                    (true, 1, 0b01111) => n ^ fmt.sign_mask(),   // FNEG
-                    (false, 0, 0b11000) => frint(fmt, n, RMode::Rn, false, *state.fpcr, state.fpsr),
-                    (false, 1, 0b11000) => frint(fmt, n, RMode::Rm, false, *state.fpcr, state.fpsr),
-                    (true, 0, 0b11000) => frint(fmt, n, RMode::Rp, false, *state.fpcr, state.fpsr),
-                    (true, 1, 0b11000) => frint(fmt, n, RMode::Rz, false, *state.fpcr, state.fpsr),
-                    (false, 0, 0b11001) => frint(fmt, n, RMode::Ra, false, *state.fpcr, state.fpsr),
-                    (true, 0, 0b11001) => frint(fmt, n, fpcr_rmode(*state.fpcr), true, *state.fpcr, state.fpsr),
-                    (true, 1, 0b11001) => frint(fmt, n, fpcr_rmode(*state.fpcr), false, *state.fpcr, state.fpsr),
-                    (false, 0, 0b11010) => fp_to_int(fmt, n, es, false, RMode::Rn, 0, *state.fpcr, state.fpsr),
-                    (false, 1, 0b11010) => fp_to_int(fmt, n, es, false, RMode::Rm, 0, *state.fpcr, state.fpsr),
-                    (true, 0, 0b11010) => fp_to_int(fmt, n, es, true, RMode::Rn, 0, *state.fpcr, state.fpsr),
-                    (true, 1, 0b11010) => fp_to_int(fmt, n, es, true, RMode::Rm, 0, *state.fpcr, state.fpsr),
-                    (false, 0, 0b11011) => fp_to_int(fmt, n, es, false, RMode::Ra, 0, *state.fpcr, state.fpsr),
-                    (false, 1, 0b11011) => fp_to_int(fmt, n, es, false, RMode::Rz, 0, *state.fpcr, state.fpsr),
-                    (true, 0, 0b11011) => fp_to_int(fmt, n, es, true, RMode::Ra, 0, *state.fpcr, state.fpsr),
-                    (true, 1, 0b11011) => fp_to_int(fmt, n, es, true, RMode::Rz, 0, *state.fpcr, state.fpsr),
-                    (false, 1, 0b11100) => fp_to_int(fmt, n, es, false, RMode::Rp, 0, *state.fpcr, state.fpsr),
-                    (true, 1, 0b11100) => fp_to_int(fmt, n, es, true, RMode::Rp, 0, *state.fpcr, state.fpsr),
-                    (false, 0, 0b11101) => int_to_fp(fmt, n, es, false, 0, *state.fpcr, state.fpsr),
-                    (true, 0, 0b11101) => int_to_fp(fmt, n, es, true, 0, *state.fpcr, state.fpsr),
-                    (false, 1, 0b11101) => frecpe(fmt, n, *state.fpcr, state.fpsr),
-                    (true, 1, 0b11101) => frsqrte(fmt, n, *state.fpcr, state.fpsr),
-                    (false, 1, 0b11111) => frecpx(fmt, n, *state.fpcr, state.fpsr), // scalar FRECPX
-                    (true, 1, 0b11111) => fsqrt(fmt, n, *state.fpcr, state.fpsr),
-                    // FP zero compares
-                    (false, 1, 0b01100) => {
-                        let c = fcmp(fmt, n, 0, true, *state.fpcr, state.fpsr);
-                        if c == 0b0010 { lane_mask(es) } else { 0 } // FCMGT #0
-                    }
-                    (true, 1, 0b01100) => {
-                        let c = fcmp(fmt, n, 0, true, *state.fpcr, state.fpsr);
-                        if c == 0b0110 || c == 0b0010 { lane_mask(es) } else { 0 } // FCMGE #0
-                    }
-                    (false, 1, 0b01101) => {
-                        let c = fcmp(fmt, n, 0, false, *state.fpcr, state.fpsr);
-                        if c == 0b0110 { lane_mask(es) } else { 0 } // FCMEQ #0
-                    }
-                    (true, 1, 0b01101) => {
-                        let c = fcmp(fmt, n, 0, true, *state.fpcr, state.fpsr);
-                        if c == 0b1000 || c == 0b0110 { lane_mask(es) } else { 0 } // FCMLE #0
-                    }
-                    (false, 1, 0b01110) => {
-                        let c = fcmp(fmt, n, 0, true, *state.fpcr, state.fpsr);
-                        if c == 0b1000 { lane_mask(es) } else { 0 } // FCMLT #0
-                    }
-                    _ => 0,
-                };
-                write_lane(&mut res, es, e, v);
-            }
-            state.write_v(rd, res);
-            return 0;
+            (Fmt::F16, e)
+        } else {
+            let fmt = simd_fp_fmt((size & 1) != 0);
+            let e = if scalar {
+                1
+            } else if q {
+                (128 / fmt.bits()) as usize
+            } else {
+                (64 / fmt.bits()) as usize
+            };
+            (fmt, e)
+        };
+        let es = fmt.bits();
+        for e in 0..elems {
+            let n = read_lane_u(vn, es, e);
+            let v = match (u, sz_hi, opcode) {
+                (false, 1, 0b01111) => n & !fmt.sign_mask(), // FABS
+                (true, 1, 0b01111) => n ^ fmt.sign_mask(),   // FNEG
+                (false, 0, 0b11000) => frint(fmt, n, RMode::Rn, false, *state.fpcr, state.fpsr),
+                (false, 1, 0b11000) => frint(fmt, n, RMode::Rp, false, *state.fpcr, state.fpsr),
+                (true, 0, 0b11000) => frint(fmt, n, RMode::Ra, false, *state.fpcr, state.fpsr),
+                (false, 0, 0b11001) => frint(fmt, n, RMode::Rm, false, *state.fpcr, state.fpsr),
+                (false, 1, 0b11001) => frint(fmt, n, RMode::Rz, false, *state.fpcr, state.fpsr),
+                (true, 0, 0b11001) => frint(fmt, n, fpcr_rmode(*state.fpcr), true, *state.fpcr, state.fpsr),
+                (true, 1, 0b11001) => frint(fmt, n, fpcr_rmode(*state.fpcr), false, *state.fpcr, state.fpsr),
+                (false, 0, 0b11010) => fp_to_int(fmt, n, es, false, RMode::Rn, 0, *state.fpcr, state.fpsr),
+                (false, 1, 0b11010) => fp_to_int(fmt, n, es, false, RMode::Rp, 0, *state.fpcr, state.fpsr),
+                (true, 0, 0b11010) => fp_to_int(fmt, n, es, true, RMode::Rn, 0, *state.fpcr, state.fpsr),
+                (true, 1, 0b11010) => fp_to_int(fmt, n, es, true, RMode::Rp, 0, *state.fpcr, state.fpsr),
+                (false, 0, 0b11011) => fp_to_int(fmt, n, es, false, RMode::Rm, 0, *state.fpcr, state.fpsr),
+                (false, 1, 0b11011) => fp_to_int(fmt, n, es, false, RMode::Rz, 0, *state.fpcr, state.fpsr),
+                (true, 0, 0b11011) => fp_to_int(fmt, n, es, true, RMode::Rm, 0, *state.fpcr, state.fpsr),
+                (true, 1, 0b11011) => fp_to_int(fmt, n, es, true, RMode::Rz, 0, *state.fpcr, state.fpsr),
+                (false, 0, 0b11100) => fp_to_int(fmt, n, es, false, RMode::Ra, 0, *state.fpcr, state.fpsr),
+                (true, 0, 0b11100) => fp_to_int(fmt, n, es, true, RMode::Ra, 0, *state.fpcr, state.fpsr),
+                (false, 0, 0b11101) => int_to_fp(fmt, n, es, false, 0, *state.fpcr, state.fpsr),
+                (true, 0, 0b11101) => int_to_fp(fmt, n, es, true, 0, *state.fpcr, state.fpsr),
+                (false, 1, 0b11101) => frecpe(fmt, n, *state.fpcr, state.fpsr),
+                (true, 1, 0b11101) => frsqrte(fmt, n, *state.fpcr, state.fpsr),
+                (false, 1, 0b11111) => frecpx(fmt, n, *state.fpcr, state.fpsr),
+                (true, 1, 0b11111) => fsqrt(fmt, n, *state.fpcr, state.fpsr),
+                (false, 1, 0b01100) => {
+                    let c = fcmp(fmt, n, 0, true, *state.fpcr, state.fpsr);
+                    if c == 0b0010 { lane_mask(es) } else { 0 }
+                }
+                (true, 1, 0b01100) => {
+                    let c = fcmp(fmt, n, 0, true, *state.fpcr, state.fpsr);
+                    if c == 0b0110 || c == 0b0010 { lane_mask(es) } else { 0 }
+                }
+                (false, 1, 0b01101) => {
+                    let c = fcmp(fmt, n, 0, false, *state.fpcr, state.fpsr);
+                    if c == 0b0110 { lane_mask(es) } else { 0 }
+                }
+                (true, 1, 0b01101) => {
+                    let c = fcmp(fmt, n, 0, true, *state.fpcr, state.fpsr);
+                    if c == 0b1000 || c == 0b0110 { lane_mask(es) } else { 0 }
+                }
+                (false, 1, 0b01110) => {
+                    let c = fcmp(fmt, n, 0, true, *state.fpcr, state.fpsr);
+                    if c == 0b1000 { lane_mask(es) } else { 0 }
+                }
+                _ => 0,
+            };
+            write_lane(&mut res, es, e, v);
         }
+        state.write_v(rd, res);
+        return 0;
     }
 
     // Integer two-reg-misc ops.
@@ -1396,6 +1605,10 @@ fn indexed_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     let rn = bits(insn, 9, 5) as usize;
     let rd = bits(insn, 4, 0) as usize;
 
+    if !scalar && size == 2 && opcode == 0b1110 {
+        return dot_indexed(state, insn);
+    }
+
     let vn = state.read_v(rn);
     let vd = state.read_v(rd);
 
@@ -1406,9 +1619,17 @@ fn indexed_common(state: &mut FpState<'_>, insn: u32, scalar: bool) -> u64 {
     let _ = is_fp;
     let is_fp_idx = (!u && matches!(opcode, 0b0001 | 0b0101 | 0b1001)) || (u && opcode == 0b1001);
     if is_fp_idx {
-        let fmt = if (size & 1) != 0 { Fmt::F64 } else { Fmt::F32 };
+        let fmt = if size == 0 {
+            Fmt::F16
+        } else if (size & 1) != 0 {
+            Fmt::F64
+        } else {
+            Fmt::F32
+        };
         let es = fmt.bits();
-        let (rm, idx) = if fmt == Fmt::F64 {
+        let (rm, idx) = if fmt == Fmt::F16 {
+            (rm_lo as usize, ((h as usize) << 2) | ((l as usize) << 1) | (m as usize))
+        } else if fmt == Fmt::F64 {
             ((rm_lo | ((m as u32) << 4)) as usize, h as usize)
         } else {
             ((rm_lo | ((m as u32) << 4)) as usize, ((h as usize) << 1) | (l as usize))
@@ -1513,24 +1734,36 @@ pub fn exec_across_lanes(state: &mut FpState<'_>, insn: u32) -> u64 {
     let rd = bits(insn, 4, 0) as usize;
     let vn = state.read_v(rn);
 
-    // FP across lanes: FMAXNMV, FMINNMV, FMAXV, FMINV (opcode in 0b01100, 0b01111).
+    // FP across lanes: FMAXNMV, FMINNMV, FMAXV, FMINV (4S for U=1, 4H/8H for U=0).
     if matches!(opcode, 0b01100 | 0b01111) {
-        let fmt = Fmt::F32; // 4S only in ARMv8.0-A
-        let is_min = (size & 2) != 0;
-        let v0 = read_lane_u(vn, 32, 0);
-        let v1 = read_lane_u(vn, 32, 1);
-        let v2 = read_lane_u(vn, 32, 2);
-        let v3 = read_lane_u(vn, 32, 3);
-        let acc = if opcode == 0b01100 {
-            let a = fminmaxnm(fmt, v0, v1, !is_min, *state.fpcr, state.fpsr);
-            let b = fminmaxnm(fmt, v2, v3, !is_min, *state.fpcr, state.fpsr);
-            fminmaxnm(fmt, a, b, !is_min, *state.fpcr, state.fpsr)
+        let (fmt, elems) = if u {
+            (Fmt::F32, 4usize)
         } else {
-            let a = fminmax(fmt, v0, v1, !is_min, *state.fpcr, state.fpsr);
-            let b = fminmax(fmt, v2, v3, !is_min, *state.fpcr, state.fpsr);
-            fminmax(fmt, a, b, !is_min, *state.fpcr, state.fpsr)
+            (Fmt::F16, if q { 8 } else { 4 })
         };
-        state.write_s(rd, acc as u32);
+        let is_min = (size & 2) != 0;
+        let es = fmt.bits();
+        let mut vals = [0u64; 8];
+        for (i, v) in vals.iter_mut().enumerate().take(elems) {
+            *v = read_lane_u(vn, es, i);
+        }
+        let mut n = elems;
+        while n > 1 {
+            for i in 0..n / 2 {
+                let (a, b) = (vals[2 * i], vals[2 * i + 1]);
+                vals[i] = if opcode == 0b01100 {
+                    fminmaxnm(fmt, a, b, !is_min, *state.fpcr, state.fpsr)
+                } else {
+                    fminmax(fmt, a, b, !is_min, *state.fpcr, state.fpsr)
+                };
+            }
+            n /= 2;
+        }
+        if fmt == Fmt::F16 {
+            state.write_h(rd, vals[0] as u16);
+        } else {
+            state.write_s(rd, vals[0] as u32);
+        }
         return 0;
     }
 
@@ -1739,12 +1972,17 @@ pub fn exec_scalar_pairwise(state: &mut FpState<'_>, insn: u32) -> u64 {
         state.write_d(rd, a.wrapping_add(b));
         return 0;
     }
-    let fmt = simd_fp_fmt((size & 1) != 0);
+    let is_half = !u;
+    let fmt = if is_half {
+        Fmt::F16
+    } else {
+        simd_fp_fmt((size & 1) != 0)
+    };
     let es = fmt.bits();
     let a = read_lane_u(vn, es, 0);
     let b = read_lane_u(vn, es, 1);
     let sz_hi = (size >> 1) & 1;
-    let v = match (u, sz_hi, opcode) {
+    let v = match (u || is_half, sz_hi, opcode) {
         (true, 0, 0b01100) => fminmaxnm(fmt, a, b, true, *state.fpcr, state.fpsr), // FMAXNMP
         (true, 1, 0b01100) => fminmaxnm(fmt, a, b, false, *state.fpcr, state.fpsr), // FMINNMP
         (true, 0, 0b01101) => fadd(fmt, a, b, *state.fpcr, state.fpsr),            // FADDP
@@ -1753,6 +1991,10 @@ pub fn exec_scalar_pairwise(state: &mut FpState<'_>, insn: u32) -> u64 {
         _ => 0,
     };
     let _ = fp::cond_holds;
-    state.write_d(rd, v);
+    if is_half {
+        state.write_h(rd, v as u16);
+    } else {
+        state.write_d(rd, v);
+    }
     0
 }

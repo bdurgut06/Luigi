@@ -28,6 +28,8 @@ pub struct LiftConfig {
     pub fp_enabled: bool,
     /// The Exception level, to access [`PlainSysReg`]s in the block. `None` makes every such access an exception exit.
     pub el: Option<u8>,
+    /// The VM has several vCPUs, so `DSB` must wait for them ([`FenceKind::Dsb`]).
+    pub smp: bool,
 }
 
 impl Default for LiftConfig {
@@ -35,6 +37,7 @@ impl Default for LiftConfig {
         LiftConfig {
             fp_enabled: true,
             el: None,
+            smp: false,
         }
     }
 }
@@ -64,35 +67,64 @@ pub fn lift_block_relocatable(
     })
 }
 
+/// Most side exits (taken paths of conditional branches) that one superblock may have.
+pub const MAX_SIDE_EXITS: usize = 12;
+
+/// How lifting one instruction continues the region.
+enum Flow {
+    /// The next instruction is at `pc + 4`, in the current block.
+    Next,
+    /// Lifting continues at another guest address in the same block (an unconditional branch).
+    Jump(u64),
+    /// The instruction ended the region, so its block has a terminator.
+    End,
+}
+
 fn lift(builder: Builder, max_insns: usize, config: LiftConfig, fetch: &mut dyn FnMut(u64) -> Option<u32>) -> Region {
+    let entry_page = builder.region().entry_pc & !(PAGE_SIZE - 1);
     let mut pc = builder.region().entry_pc;
-    let mut lifter = Lifter { b: builder, config };
-    for i in 0..max_insns.max(1) {
-        if i > 0 && pc.is_multiple_of(PAGE_SIZE) {
-            break;
+    let mut lifter = Lifter {
+        b: builder,
+        config,
+        entry_page,
+        visited: [0; 16],
+        side_exits: 0,
+    };
+    let max_insns = max_insns.max(1);
+    let mut count = 0;
+    loop {
+        if count >= max_insns || !lifter.same_page(pc) || lifter.is_visited(pc) {
+            lifter.b.exit_direct(pc);
+            return lifter.b.finish();
         }
+        lifter.mark_visited(pc);
         lifter.b.set_current_pc(pc);
         let Some(word) = fetch(pc) else {
             lifter.b.exit_exception(ExceptionKind::InsnAbort, pc, 0);
             return lifter.b.finish();
         };
         let insn = decode(word);
-        if !config.fp_enabled && insn.is_fp_simd() {
+        if !lifter.config.fp_enabled && insn.is_fp_simd() {
             lifter.b.exit_exception(ExceptionKind::FpTrap, pc, 0);
             return lifter.b.finish();
         }
-        if lifter.insn(insn, word, pc) {
-            return lifter.b.finish();
+        count += 1;
+        match lifter.insn(insn, word, pc) {
+            Flow::Next => pc = pc.wrapping_add(4),
+            Flow::Jump(target) => pc = target,
+            Flow::End => return lifter.b.finish(),
         }
-        pc = pc.wrapping_add(4);
     }
-    lifter.b.exit_direct(pc);
-    lifter.b.finish()
 }
 
 struct Lifter {
     b: Builder,
     config: LiftConfig,
+    /// Page of the region's entry PC: every instruction and side exit stays inside it.
+    entry_page: u64,
+    /// One bit per instruction slot in the page, so no guest instruction is lifted twice.
+    visited: [u64; 16],
+    side_exits: usize,
 }
 
 /// Returns the plain system register that `reg` encodes, if `el` may access it.
@@ -184,6 +216,26 @@ impl Lifter {
         Some(self.b.cond(f, cc))
     }
 
+    fn same_page(&self, pc: u64) -> bool {
+        (pc & !(PAGE_SIZE - 1)) == self.entry_page
+    }
+
+    fn is_visited(&self, pc: u64) -> bool {
+        let slot = ((pc & (PAGE_SIZE - 1)) >> 2) as usize;
+        slot < 1024 && (self.visited[slot / 64] >> (slot % 64)) & 1 != 0
+    }
+
+    fn mark_visited(&mut self, pc: u64) {
+        let slot = ((pc & (PAGE_SIZE - 1)) >> 2) as usize;
+        if slot < 1024 {
+            self.visited[slot / 64] |= 1 << (slot % 64);
+        }
+    }
+
+    fn can_continue(&self, pc: u64) -> bool {
+        self.same_page(pc) && !self.is_visited(pc)
+    }
+
     /// Ends the region with a two-way branch on `cond` to `taken` / `not_taken`.
     fn branch(&mut self, cond: Value, taken: u64, not_taken: u64) {
         let (t, f) = (self.b.create_block(), self.b.create_block());
@@ -194,12 +246,30 @@ impl Lifter {
         self.b.exit_direct(not_taken);
     }
 
+    /// Makes `taken` a side exit and continues lifting along the fall-through path, if the side-exit budget
+    /// allows it; otherwise ends the region at the branch.
+    fn cond_branch(&mut self, cond: Value, taken: u64, next: u64) -> Flow {
+        if self.side_exits < MAX_SIDE_EXITS && self.can_continue(next) {
+            self.side_exits += 1;
+            let side = self.b.create_block();
+            let cont = self.b.create_block();
+            self.b.cond_br(cond, side, cont);
+            self.b.switch_to(side);
+            self.b.exit_direct(taken);
+            self.b.switch_to(cont);
+            Flow::Next
+        } else {
+            self.branch(cond, taken, next);
+            Flow::End
+        }
+    }
+
     fn undef(&mut self, pc: u64, word: u32) {
         self.b.exit_exception(ExceptionKind::Undef, pc, word);
     }
 
-    /// Lifts one instruction at `pc`. Returns true if it ended the region.
-    fn insn(&mut self, insn: Insn, word: u32, pc: u64) -> bool {
+    /// Lifts one instruction at `pc`, returning how the region continues.
+    fn insn(&mut self, insn: Insn, word: u32, pc: u64) -> Flow {
         let next = pc.wrapping_add(4);
         match insn {
             Insn::Adr { rd, offset } => {
@@ -271,22 +341,32 @@ impl Lifter {
                 self.set(rd, v, false);
             }
             Insn::B { offset } => {
-                self.b.exit_direct(pc.wrapping_add(offset as u64));
-                return true;
+                let target = pc.wrapping_add(offset as u64);
+                if self.can_continue(target) {
+                    return Flow::Jump(target);
+                }
+                self.b.exit_direct(target);
+                return Flow::End;
             }
             Insn::Bl { offset } => {
                 let ret = self.b.pc_value(next);
                 self.b.set_reg(GuestReg::X(30), ret);
-                self.b.exit_direct(pc.wrapping_add(offset as u64));
-                return true;
+                let target = pc.wrapping_add(offset as u64);
+                if self.can_continue(target) {
+                    return Flow::Jump(target);
+                }
+                self.b.exit_direct(target);
+                return Flow::End;
             }
             Insn::BCond { cond, offset } => {
                 let target = pc.wrapping_add(offset as u64);
-                match self.nzcv_cond(cond) {
-                    Some(c) => self.branch(c, target, next),
-                    None => self.b.exit_direct(target),
-                }
-                return true;
+                return match self.nzcv_cond(cond) {
+                    Some(c) => self.cond_branch(c, target, next),
+                    None => {
+                        self.b.exit_direct(target);
+                        Flow::End
+                    }
+                };
             }
             Insn::CompareBranch {
                 sf,
@@ -297,8 +377,7 @@ impl Lifter {
                 let v = self.r(sf, rt, false);
                 let zero = self.konst(sf, 0);
                 let c = self.b.icmp(if nonzero { IntCC::Ne } else { IntCC::Eq }, v, zero);
-                self.branch(c, pc.wrapping_add(offset as u64), next);
-                return true;
+                return self.cond_branch(c, pc.wrapping_add(offset as u64), next);
             }
             Insn::TestBranch {
                 nonzero,
@@ -311,8 +390,7 @@ impl Lifter {
                 let t = self.b.and(v, m);
                 let zero = self.b.i64(0);
                 let c = self.b.icmp(if nonzero { IntCC::Ne } else { IntCC::Eq }, t, zero);
-                self.branch(c, pc.wrapping_add(offset as u64), next);
-                return true;
+                return self.cond_branch(c, pc.wrapping_add(offset as u64), next);
             }
             Insn::BranchReg { op, rn } => {
                 let target = self.x(rn, false);
@@ -321,7 +399,7 @@ impl Lifter {
                     self.b.set_reg(GuestReg::X(30), ret);
                 }
                 self.b.exit_indirect(target);
-                return true;
+                return Flow::End;
             }
             Insn::Exception { op, imm } => {
                 let kind = match op {
@@ -332,12 +410,12 @@ impl Lifter {
                     ExceptionOp::Hlt => ExceptionKind::Hlt,
                 };
                 self.b.exit_exception(kind, pc, imm as u32);
-                return true;
+                return Flow::End;
             }
             Insn::Hint { op } => {
                 if matches!(op, 2 | 3) {
                     self.b.exit_exception(ExceptionKind::Wfi, pc, op as u32);
-                    return true;
+                    return Flow::End;
                 }
             }
             Insn::Barrier { op, crm } => match op {
@@ -347,11 +425,16 @@ impl Lifter {
                     2 => FenceKind::Store,
                     _ => FenceKind::Full,
                 }),
+                BarrierOp::Dsb if self.config.smp => {
+                    self.b.fence(FenceKind::Dsb);
+                    self.b.exit_direct(next);
+                    return Flow::End;
+                }
                 BarrierOp::Dsb => self.b.fence(FenceKind::Full),
                 BarrierOp::Isb => {
                     self.b.fence(FenceKind::Isb);
                     self.b.exit_direct(next);
-                    return true;
+                    return Flow::End;
                 }
             },
             Insn::Mrs { rt, reg } if reg == SysReg::NZCV => {
@@ -388,26 +471,26 @@ impl Lifter {
                 if let Some(reg) = plain_sysreg(reg, self.config.el, false) {
                     let v = self.b.get_reg(reg);
                     self.set(rt, v, false);
-                    return false;
+                    return Flow::Next;
                 }
                 let imm = ((reg.0 as u32) << 5) | rt as u32;
                 self.b.exit_exception(ExceptionKind::Mrs, pc, imm);
-                return true;
+                return Flow::End;
             }
             Insn::Msr { reg, rt } => {
                 if let Some(reg) = plain_sysreg(reg, self.config.el, true) {
                     let v = self.x(rt, false);
                     self.b.set_reg(reg, v);
-                    return false;
+                    return Flow::Next;
                 }
                 let imm = ((reg.0 as u32) << 5) | rt as u32;
                 self.b.exit_exception(ExceptionKind::Msr, pc, imm);
-                return true;
+                return Flow::End;
             }
             Insn::MsrImm { op1, crm, op2 } => {
                 let imm = ((op1 as u32) << 7) | ((crm as u32) << 3) | op2 as u32;
                 self.b.exit_exception(ExceptionKind::MsrImm, pc, imm);
-                return true;
+                return Flow::End;
             }
             // DC ZVA
             Insn::Sys {
@@ -460,11 +543,11 @@ impl Lifter {
                     | ((op2 as u32) << 5)
                     | rt as u32;
                 self.b.exit_exception(ExceptionKind::Sys, pc, imm);
-                return true;
+                return Flow::End;
             }
             Insn::Eret => {
                 self.b.exit_exception(ExceptionKind::Eret, pc, 0);
-                return true;
+                return Flow::End;
             }
             Insn::AddSubShifted {
                 sf,
@@ -687,7 +770,7 @@ impl Lifter {
             Insn::LoadLiteral { kind, rt, offset } => {
                 let addr = self.b.pc_value(pc.wrapping_add(offset as u64));
                 let v = match kind {
-                    LiteralKind::Prefetch => return false,
+                    LiteralKind::Prefetch => return Flow::Next,
                     LiteralKind::W => self.b.load(Type::I32, addr, Ordering::Plain),
                     LiteralKind::X => self.b.load(Type::I64, addr, Ordering::Plain),
                     LiteralKind::Sw => {
@@ -708,6 +791,12 @@ impl Lifter {
                     let v = self.b.trunc(v, t);
                     self.b.store(addr, v, Ordering::Release);
                 }
+            }
+            Insn::LoadAcquirePc { size, rt, rn } => {
+                let addr = self.x(rn, true);
+                let t = mem_type(size);
+                let v = self.b.load(t, addr, Ordering::AcquirePc);
+                self.set(rt, v, false);
             }
             Insn::LoadStoreExclusive {
                 size,
@@ -895,10 +984,10 @@ impl Lifter {
             Insn::FpSimd { kind, word } => self.lift_fp_simd(kind, word),
             Insn::Udf { .. } | Insn::Undefined | Insn::Unsupported => {
                 self.undef(pc, word);
-                return true;
+                return Flow::End;
             }
         }
-        false
+        Flow::Next
     }
 
     fn add_sub(&mut self, sub: bool, set_flags: bool, rd: u8, n: Value, m: Value, rd_sp: bool) {
@@ -1098,6 +1187,16 @@ impl Lifter {
             let exp = if b6 == 0 { 0x80u64 } else { 0x7Cu64 } | b5_4;
             (sign << 31) | (exp << 23) | (b3_0 << 19)
         }
+    }
+
+    /// Expands an 8-bit FP immediate to half-precision bits (`FMOV Hd, #imm8`, `FMOV Vd.4H/8H, #imm8`).
+    fn fp_expand_imm_half(imm8: u8) -> u64 {
+        let sign = ((imm8 >> 7) & 1) as u64;
+        let b6 = ((imm8 >> 6) & 1) as u64;
+        let b5_4 = ((imm8 >> 4) & 3) as u64;
+        let b3_0 = (imm8 & 0xF) as u64;
+        let exp = if b6 == 0 { 0x10u64 } else { 0x0Cu64 } | b5_4;
+        (sign << 15) | (exp << 10) | (b3_0 << 6)
     }
 
     /// Reads an element of width `1 << size` bytes (1, 2, 4, 8) at `idx` from vector reg `r`.
@@ -1530,13 +1629,17 @@ impl Lifter {
                 let rd = (word & 31) as u8;
                 let vn = self.b.get_vreg_half(rn, false);
                 let vm = self.b.get_vreg_half(rm, false);
-                let mask: u64 = if ftype == 0 { 0xFFFF_FFFF } else { u64::MAX };
+                let mask: u64 = match ftype {
+                    0 => 0xFFFF_FFFF,
+                    1 => u64::MAX,
+                    _ => 0xFFFF,
+                };
                 let res = if let Some(c) = self.nzcv_cond(cond) {
                     self.b.select(c, vn, vm)
                 } else {
                     vn
                 };
-                let res = if ftype == 0 {
+                let res = if ftype != 1 {
                     let m = self.b.i64(mask);
                     self.b.and(res, m)
                 } else {
@@ -1549,7 +1652,11 @@ impl Lifter {
                 let ftype = (word >> 22) & 3;
                 let imm8 = ((word >> 13) & 0xFF) as u8;
                 let rd = (word & 31) as u8;
-                let bits = Self::fp_expand_imm(imm8, ftype == 1);
+                let bits = match ftype {
+                    0 => Self::fp_expand_imm(imm8, false),
+                    1 => Self::fp_expand_imm(imm8, true),
+                    _ => Self::fp_expand_imm_half(imm8),
+                };
                 let v = self.b.i64(bits);
                 self.b.set_vreg_half(rd, false, v);
                 self.b.set_vreg_half(rd, true, zero);
@@ -1563,15 +1670,29 @@ impl Lifter {
                 let rd = (word & 31) as u8;
                 match (rmode, opcode) {
                     (0b00, 0b110) => {
-                        // FMOV GP <- FP
+                        // FMOV GP <- FP (half forms zero-extend the 16-bit value)
                         let v = self.b.get_vreg_half(rn, false);
-                        let v = if sf { v } else { self.b.trunc(v, Type::I32) };
+                        let v = if ftype == 3 {
+                            let m = self.b.i64(0xFFFF);
+                            let h = self.b.and(v, m);
+                            self.b.trunc(h, if sf { Type::I64 } else { Type::I32 })
+                        } else if sf {
+                            v
+                        } else {
+                            self.b.trunc(v, Type::I32)
+                        };
                         self.set(rd, v, false);
                     }
                     (0b00, 0b111) => {
-                        // FMOV FP <- GP
+                        // FMOV FP <- GP (half writes keep only bits 15:0 and clear the rest)
                         let v = self.r(sf, rn, false);
                         let v64 = self.b.zext(v, Type::I64);
+                        let v64 = if ftype == 3 {
+                            let m = self.b.i64(0xFFFF);
+                            self.b.and(v64, m)
+                        } else {
+                            v64
+                        };
                         self.b.set_vreg_half(rd, false, v64);
                         self.b.set_vreg_half(rd, true, zero);
                     }
@@ -1773,8 +1894,11 @@ impl Lifter {
                         }
                     }
                     _ => {
-                        // cmode == 1111: FMOV
-                        if !op {
+                        // cmode == 1111: FMOV; bits 11:10 == 11 selects the FP16 form.
+                        if ((word >> 10) & 3) == 3 {
+                            let h = Self::fp_expand_imm_half(imm8);
+                            h | (h << 16) | (h << 32) | (h << 48)
+                        } else if !op {
                             let f = Self::fp_expand_imm(imm8, false);
                             f | (f << 32)
                         } else {
@@ -1900,5 +2024,172 @@ const fn mem_type(size: u8) -> Type {
         1 => Type::I16,
         2 => Type::I32,
         _ => Type::I64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luigi_ir::{Block, Inst, verify};
+
+    const ADD_X0_X0_X1: u32 = 0x8b01_0000;
+    const ADD_X2_X2_X3: u32 = 0x8b03_0042;
+    const ADD_X1_X1_X1: u32 = 0x8b01_0021;
+    const CMP_X1_X2: u32 = 0xeb02_003f;
+    const B_PLUS_8: u32 = 0x1400_0002;
+    const B_EQUALS_PLUS_8: u32 = 0x5400_0040;
+    const RET: u32 = 0xd65f_03c0;
+
+    fn lift_words(pc: u64, words: &[u32], max_insns: usize) -> Region {
+        let region = lift_block(pc, max_insns, &mut |at| {
+            let off = at.checked_sub(pc)?;
+            words.get((off / 4) as usize).copied()
+        });
+        verify(&region).unwrap_or_else(|e| panic!("{e}\n{}", luigi_ir::text::print(&region)));
+        region
+    }
+
+    fn terminator_is_exit_direct_to(region: &Region, block: Block, target: u64) -> bool {
+        matches!(
+            region.terminator(block),
+            Some(Inst::ExitDirect { pc }) if region.resolve_pc(region.entry_pc, *pc) == target
+        )
+    }
+
+    #[test]
+    fn unconditional_branch_continues_in_the_same_block() {
+        // add x0, x0, x1 ; b .+8 ; add x2, x2, x3 ; ret
+        let words = [ADD_X0_X0_X1, B_PLUS_8, ADD_X2_X2_X3, RET];
+        let region = lift_words(0x1000, &words, 8);
+        assert_eq!(region.num_blocks(), 1);
+        let block = Block::ENTRY;
+        assert!(matches!(region.terminator(block), Some(Inst::ExitIndirect { .. })));
+        assert!(
+            region.block_insts(block).iter().any(|&v| region.inst_pc(v) == 0x100c),
+            "the branch target was lifted"
+        );
+    }
+
+    #[test]
+    fn backward_branch_to_lifted_code_ends_the_region() {
+        // add x0, x0, x1 ; b .-4 (back to the add)
+        let words = [ADD_X0_X0_X1, 0x17ff_ffff];
+        let region = lift_words(0x1000, &words, 8);
+        assert_eq!(region.num_blocks(), 1);
+        assert!(terminator_is_exit_direct_to(&region, Block::ENTRY, 0x1000));
+    }
+
+    #[test]
+    fn branch_to_another_page_ends_the_region() {
+        let region = lift_words(0x1ffc, &[B_PLUS_8], 8);
+        assert_eq!(region.num_blocks(), 1);
+        assert!(terminator_is_exit_direct_to(&region, Block::ENTRY, 0x2004));
+    }
+
+    #[test]
+    fn conditional_branch_continues_fallthrough_with_a_side_exit() {
+        // cmp x1, x2 ; b.eq .+8 ; add x0, x0, x1 ; add x2, x2, x3 ; ret
+        let words = [CMP_X1_X2, B_EQUALS_PLUS_8, ADD_X0_X0_X1, ADD_X2_X2_X3, RET];
+        let region = lift_words(0x1000, &words, 16);
+        assert!(region.num_blocks() >= 3);
+        let entry_terms: Vec<Block> = region.successors(Block::ENTRY).collect();
+        assert_eq!(entry_terms.len(), 2);
+        let side = entry_terms[0];
+        let cont = entry_terms[1];
+        assert!(terminator_is_exit_direct_to(&region, side, 0x100c));
+        assert!(matches!(region.terminator(cont), Some(Inst::ExitIndirect { .. })));
+        let pcs: Vec<u64> = region.block_insts(cont).iter().map(|&v| region.inst_pc(v)).collect();
+        assert!(pcs.contains(&0x1008), "{pcs:?}");
+        assert!(pcs.contains(&0x100c), "{pcs:?}");
+        let exits = region
+            .blocks()
+            .filter(|&b| matches!(region.terminator(b), Some(Inst::ExitDirect { .. })))
+            .count();
+        assert_eq!(exits, 1, "the taken path is one side exit");
+    }
+
+    #[test]
+    fn backward_conditional_branch_stays_a_side_exit() {
+        // cmp x1, x2 ; b.eq .-4 (back to the cmp) ; add x0, x0, x1 ; ret
+        let words = [CMP_X1_X2, 0x54ff_ffe0, ADD_X0_X0_X1, RET];
+        let region = lift_words(0x1000, &words, 8);
+        let mut succs = region.successors(Block::ENTRY);
+        let side = succs.next().unwrap();
+        let cont = succs.next().unwrap();
+        assert!(terminator_is_exit_direct_to(&region, side, 0x1000));
+        assert!(matches!(region.terminator(cont), Some(Inst::ExitIndirect { .. })));
+        assert!(
+            !region.successors(Block::ENTRY).any(|b| b == Block::ENTRY),
+            "the backward branch is not an internal loop"
+        );
+    }
+
+    #[test]
+    fn conditional_branch_at_page_end_ends_the_region() {
+        let words = [CMP_X1_X2, B_EQUALS_PLUS_8];
+        let region = lift_words(0x1ff8, &words, 16);
+        assert_eq!(region.num_blocks(), 3);
+        let mut targets: Vec<u64> = region
+            .blocks()
+            .filter_map(|b| match region.terminator(b) {
+                Some(Inst::ExitDirect { pc }) => Some(region.resolve_pc(region.entry_pc, *pc)),
+                _ => None,
+            })
+            .collect();
+        targets.sort_unstable();
+        assert_eq!(targets, vec![0x2000, 0x2004]);
+    }
+
+    #[test]
+    fn max_insns_one_lifts_one_instruction() {
+        // add x0, x0, x1 ; add x1, x1, x1
+        let words = [ADD_X0_X0_X1, ADD_X1_X1_X1];
+        let region = lift_words(0x1000, &words, 1);
+        assert_eq!(region.num_blocks(), 1);
+        assert!(terminator_is_exit_direct_to(&region, Block::ENTRY, 0x1004));
+        for b in region.blocks() {
+            for &v in region.block_insts(b) {
+                assert_ne!(region.inst_pc(v), 0x1004, "second instruction was lifted");
+            }
+        }
+    }
+
+    #[test]
+    fn side_exit_budget_ends_the_superblock() {
+        let mut words = Vec::new();
+        for _ in 0..(MAX_SIDE_EXITS + 4) {
+            words.push(CMP_X1_X2);
+            words.push(B_EQUALS_PLUS_8);
+        }
+        words.push(RET);
+        let region = lift_words(0x1000, &words, 256);
+        assert_eq!(region.num_blocks(), 1 + 2 * MAX_SIDE_EXITS + 2);
+        let exits = region
+            .blocks()
+            .filter(|&b| matches!(region.terminator(b), Some(Inst::ExitDirect { .. })))
+            .count();
+        assert_eq!(exits, MAX_SIDE_EXITS + 2);
+    }
+
+    #[test]
+    fn bl_continues_into_the_callee_and_stops_at_ret() {
+        // bl .+4 ; ret
+        let words = [0x9400_0001, RET];
+        let region = lift_words(0x1000, &words, 8);
+        assert_eq!(region.num_blocks(), 1);
+        assert!(matches!(
+            region.terminator(Block::ENTRY),
+            Some(Inst::ExitIndirect { .. })
+        ));
+        assert!(
+            region.block_insts(Block::ENTRY).iter().any(|&v| matches!(
+                region.inst(v),
+                Inst::SetReg {
+                    reg: GuestReg::X(30),
+                    ..
+                }
+            )),
+            "BL writes the link register"
+        );
     }
 }

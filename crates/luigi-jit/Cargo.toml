@@ -19,4 +19,5 @@ luigi-opt.workspace = true
 luigi-x86.workspace = true
 
 [dev-dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "intel"] }
 luigi-testvec.workspace = true

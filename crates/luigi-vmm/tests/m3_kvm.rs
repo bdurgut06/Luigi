@@ -147,7 +147,7 @@ fn m3_panic_reporting_in_kvm() {
         .collect();
     vm.write_ram(CODE_BASE, &code);
     vm.context_mut().pc = CODE_BASE;
-    vm.context_mut().regs[1] = 0xFFFF_8000_5000_0000;
+    vm.context_mut().regs[1] = 0xFFFF_8000_7800_0000;
     let err = vm.run(&mut NoDevices).expect_err("expected stub panic");
     match err {
         VmmError::StubPanic(msg) => {

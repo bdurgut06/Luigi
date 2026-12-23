@@ -155,7 +155,7 @@ Research and plan: [QEMU integration §6](qemu-integration.md#6-libvirt-and-virt
 
 | # | Question | Notes |
 |---|---|---|
-| Q6 | GIC CPU interface: how much of `ICC_*` to move into the stub? | **Deferred.** Start with QEMU's implementation (exits) and decide after profiling Linux boot (M8). |
+| Q6 | GIC CPU interface: how much of `ICC_*` to move into the stub? | **Decided: nothing.** In an 8-vCPU kernel build `ICC_*` accesses cause about 500 exits per second and vCPU, and in a boot about 9,000 in total. At a few µs each that is well under 1 % of the time. Look again if a guest with much more interrupt traffic matters. |
 | Q7 | Upstream `accel/luigi` into QEMU, or stay out of tree? | **Linked to P-2:** libvirt/virt-manager support depends on it. Existing accelerators all wrap a platform hypervisor API, while Luigi would bring a large external Rust library, so expect maintainer questions about where that code lives (separate library vs. QEMU's Rust tree, see the ADR-008 note). Revisit after M6, once Linux boots reliably. |
 | Q9 | EL0 at ring 3 (current) or ring 0? | Ring 3 gives defense in depth, and ring 0 saves the `syscall`/`sysret` transitions. Measure in M4. |
 | Q10 | Address-space profiles for non-Linux / older-Linux guests | Which guests matter (FreeBSD? Linux 5.4–5.10)? Their layouts decide hole and window placement. |

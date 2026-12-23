@@ -215,6 +215,12 @@ fn instruction_forms() {
         ("rorx eax, edx, 0x1f", &|a| a.rorx(Size::D, Reg::RAX, Reg::RDX, 31)),
         ("andn rax, rbx, r13", &|a| a.andn(Size::Q, Reg::RAX, Reg::RBX, Reg::R13)),
         ("andn r9d, r10d, ecx", &|a| a.andn(Size::D, Reg::R9, Reg::R10, Reg::RCX)),
+        ("pext ecx, eax, edx", &|a| a.pext(Size::D, Reg::RCX, Reg::RAX, Reg::RDX)),
+        ("pext r9, r10, rcx", &|a| a.pext(Size::Q, Reg::R9, Reg::R10, Reg::RCX)),
+        ("pdep eax, r8d, ecx", &|a| a.pdep(Size::D, Reg::RAX, Reg::R8, Reg::RCX)),
+        ("lahf", &|a| a.lahf()),
+        ("sahf", &|a| a.sahf()),
+        ("cmc", &|a| a.cmc()),
         ("lzcnt rax, r9", &|a| a.lzcnt(Size::Q, Reg::RAX, Reg::R9)),
         ("tzcnt r8d, eax", &|a| a.tzcnt(Size::D, Reg::R8, Reg::RAX)),
         ("popcnt rdx, rdx", &|a| a.popcnt(Size::Q, Reg::RDX, Reg::RDX)),
@@ -265,6 +271,9 @@ fn instruction_forms() {
         }),
         ("push r12", &|a| a.push(Reg::R12)),
         ("pop rbx", &|a| a.pop(Reg::RBX)),
+        ("lock or dword ptr [rsp+0x8], 0x0", &|a| {
+            a.lock_or_ri(Size::D, Mem::base(Reg::RSP, 8), 0)
+        }),
         ("mfence", &|a| a.mfence()),
         ("ret", &|a| a.ret()),
     ]);
@@ -348,6 +357,200 @@ fn sse_encodings() {
         ("crc32 eax, r9d", &|a| a.crc32c(Size::D, Reg::RAX, Reg::R9)),
         ("crc32 rax, rdx", &|a| a.crc32c(Size::Q, Reg::RAX, Reg::RDX)),
     ]);
+}
+
+#[test]
+fn vex_encodings() {
+    let (x1, x9) = (Xmm(1), Xmm(9));
+    check(&[
+        ("vmovdqa xmm1, xmm9", &|a| a.vex_unary(Sse::Movdqa, x1, x9)),
+        ("vpand xmm1, xmm2, xmm9", &|a| a.vex_sse(Sse::Pand, x1, Xmm(2), x9)),
+        ("vpandn xmm1, xmm2, xmm9", &|a| a.vex_sse(Sse::Pandn, x1, Xmm(2), x9)),
+        ("vpaddq xmm1, xmm2, xmm9", &|a| a.vex_sse(Sse::Paddq, x1, Xmm(2), x9)),
+        ("vpshufb xmm1, xmm2, xmm9", &|a| a.vex_sse(Sse::Pshufb, x1, Xmm(2), x9)),
+        ("vpminsb xmm1, xmm2, xmm9", &|a| a.vex_sse(Sse::Pminsb, x1, Xmm(2), x9)),
+        ("vpcmpeqq xmm1, xmm2, xmm9", &|a| {
+            a.vex_sse(Sse::Pcmpeqq, x1, Xmm(2), x9)
+        }),
+        ("vpcmpgtq xmm1, xmm2, xmm9", &|a| {
+            a.vex_sse(Sse::Pcmpgtq, x1, Xmm(2), x9)
+        }),
+        ("vpabsb xmm1, xmm9", &|a| a.vex_unary(Sse::Pabsb, x1, x9)),
+        ("vpmovsxbw xmm1, xmm9", &|a| a.vex_unary(Sse::Pmovsxbw, x1, x9)),
+        ("vpslld xmm1, xmm2, 0x3", &|a| {
+            a.vex_shift_imm(SseShift::Pslld, x1, Xmm(2), 3)
+        }),
+        ("vpshufd xmm1, xmm9, 0x1b", &|a| a.vex_pshufd(x1, x9, 0x1b)),
+        ("vpalignr xmm1, xmm2, xmm9, 0x4", &|a| a.vex_palignr(x1, Xmm(2), x9, 4)),
+        ("vpmovzxbw xmm1, xmm9", &|a| a.vex_unary(Sse::Pmovzxbw, x1, x9)),
+        ("vpmaddwd xmm1, xmm2, xmm9", &|a| {
+            a.vex_sse(Sse::Pmaddwd, x1, Xmm(2), x9)
+        }),
+        ("vphaddd xmm1, xmm2, xmm9", &|a| a.vex_sse(Sse::Phaddd, x1, Xmm(2), x9)),
+        ("vpaddd xmm1, xmm2, xmm9", &|a| a.vex_sse(Sse::Paddd, x1, Xmm(2), x9)),
+        ("vpunpcklqdq xmm1, xmm2, xmm9", &|a| {
+            a.vex_sse(Sse::Punpcklqdq, x1, Xmm(2), x9)
+        }),
+        ("vpsrldq xmm1, xmm2, 0x8", &|a| {
+            a.vex_shift_imm(SseShift::Psrldq, x1, Xmm(2), 8)
+        }),
+    ]);
+}
+
+#[test]
+fn fp_encodings() {
+    let (x1, x9) = (Xmm(1), Xmm(9));
+    let m = Mem::base(Reg::RSP, 0x10);
+    check(&[
+        ("addss xmm1, xmm9", &|a| a.sse(Sse::Addss, x1, x9)),
+        ("addsd xmm1, [rsp+0x10]", &|a| a.sse(Sse::Addsd, x1, m)),
+        ("subss xmm1, xmm9", &|a| a.sse(Sse::Subss, x1, x9)),
+        ("subsd xmm1, xmm9", &|a| a.sse(Sse::Subsd, x1, x9)),
+        ("mulss xmm1, xmm9", &|a| a.sse(Sse::Mulss, x1, x9)),
+        ("mulsd xmm1, xmm9", &|a| a.sse(Sse::Mulsd, x1, x9)),
+        ("divss xmm1, xmm9", &|a| a.sse(Sse::Divss, x1, x9)),
+        ("divsd xmm1, xmm9", &|a| a.sse(Sse::Divsd, x1, x9)),
+        ("sqrtss xmm1, xmm9", &|a| a.sse(Sse::Sqrtss, x1, x9)),
+        ("sqrtsd xmm1, xmm9", &|a| a.sse(Sse::Sqrtsd, x1, x9)),
+        ("minss xmm1, xmm9", &|a| a.sse(Sse::Minss, x1, x9)),
+        ("minsd xmm1, xmm9", &|a| a.sse(Sse::Minsd, x1, x9)),
+        ("maxss xmm1, xmm9", &|a| a.sse(Sse::Maxss, x1, x9)),
+        ("maxsd xmm1, xmm9", &|a| a.sse(Sse::Maxsd, x1, x9)),
+        ("minps xmm1, xmm9", &|a| a.sse(Sse::Minps, x1, x9)),
+        ("minpd xmm1, xmm9", &|a| a.sse(Sse::Minpd, x1, x9)),
+        ("maxps xmm1, xmm9", &|a| a.sse(Sse::Maxps, x1, x9)),
+        ("maxpd xmm1, xmm9", &|a| a.sse(Sse::Maxpd, x1, x9)),
+        ("ucomiss xmm1, xmm9", &|a| a.sse(Sse::Ucomiss, x1, x9)),
+        ("ucomisd xmm1, xmm9", &|a| a.sse(Sse::Ucomisd, x1, x9)),
+        ("cvtss2sd xmm1, xmm9", &|a| a.sse(Sse::Cvtss2sd, x1, x9)),
+        ("cvtsd2ss xmm1, xmm9", &|a| a.sse(Sse::Cvtsd2ss, x1, x9)),
+        ("addps xmm1, xmm9", &|a| a.sse(Sse::Addps, x1, x9)),
+        ("addpd xmm1, xmm9", &|a| a.sse(Sse::Addpd, x1, x9)),
+        ("subps xmm1, xmm9", &|a| a.sse(Sse::Subps, x1, x9)),
+        ("subpd xmm1, xmm9", &|a| a.sse(Sse::Subpd, x1, x9)),
+        ("mulps xmm1, xmm9", &|a| a.sse(Sse::Mulps, x1, x9)),
+        ("mulpd xmm1, xmm9", &|a| a.sse(Sse::Mulpd, x1, x9)),
+        ("divps xmm1, xmm9", &|a| a.sse(Sse::Divps, x1, x9)),
+        ("divpd xmm1, xmm9", &|a| a.sse(Sse::Divpd, x1, x9)),
+        ("cvtdq2ps xmm1, xmm9", &|a| a.sse(Sse::Cvtdq2ps, x1, x9)),
+        ("cvttps2dq xmm1, xmm9", &|a| a.sse(Sse::Cvttps2dq, x1, x9)),
+        ("pcmpeqq xmm1, xmm9", &|a| a.sse(Sse::Pcmpeqq, x1, x9)),
+        ("cmpunordss xmm1, xmm9", &|a| a.sse_imm(SseImm::Cmpss, x1, x9, 3)),
+        ("cmpeqsd xmm1, xmm9", &|a| a.sse_imm(SseImm::Cmpsd, x1, x9, 0)),
+        ("cmpnleps xmm1, xmm9", &|a| a.sse_imm(SseImm::Cmpps, x1, x9, 6)),
+        ("cmpnltpd xmm1, xmm9", &|a| a.sse_imm(SseImm::Cmppd, x1, x9, 5)),
+        ("roundss xmm1, xmm9, 0x8", &|a| a.sse_imm(SseImm::Roundss, x1, x9, 8)),
+        ("roundsd xmm1, xmm9, 0x0", &|a| a.sse_imm(SseImm::Roundsd, x1, x9, 0)),
+        ("movq rax, xmm9", &|a| a.xmm_to_gpr(Size::Q, Reg::RAX, x9)),
+        ("movd r8d, xmm9", &|a| a.xmm_to_gpr(Size::D, Reg::R8, x9)),
+        ("cvtsi2ss xmm1, r9d", &|a| a.cvt_int_to_fp(false, Size::D, x1, Reg::R9)),
+        ("cvtsi2sd xmm1, rax", &|a| a.cvt_int_to_fp(true, Size::Q, x1, Reg::RAX)),
+        ("cvttss2si r8d, xmm9", &|a| {
+            a.cvt_fp_to_int_trunc(false, Size::D, Reg::R8, x9)
+        }),
+        ("cvttsd2si rax, xmm9", &|a| {
+            a.cvt_fp_to_int_trunc(true, Size::Q, Reg::RAX, x9)
+        }),
+        ("movmskps eax, xmm9", &|a| a.movmsk(false, Reg::RAX, x9)),
+        ("movmskpd r9d, xmm9", &|a| a.movmsk(true, Reg::R9, x9)),
+        ("stmxcsr [rsp+0x10]", &|a| a.stmxcsr(m)),
+        ("ldmxcsr [rsp+0x10]", &|a| a.ldmxcsr(m)),
+        ("vfmadd231ss xmm1, xmm9, xmm1", &|a| {
+            a.vfmadd231(false, false, x1, x9, x1)
+        }),
+        ("vfmadd231sd xmm1, xmm9, xmm1", &|a| {
+            a.vfmadd231(true, false, x1, x9, x1)
+        }),
+        ("vfmadd231ps xmm1, xmm9, xmm1", &|a| {
+            a.vfmadd231(false, true, x1, x9, x1)
+        }),
+        ("vfmadd231pd xmm1, xmm9, xmm1", &|a| a.vfmadd231(true, true, x1, x9, x1)),
+    ]);
+}
+
+#[test]
+fn evex_encodings() {
+    let (x1, x17, x18, x19) = (Xmm(1), Xmm(17), Xmm(18), Xmm(19));
+    check(&[
+        ("vpopcntb xmm17, xmm18", &|a| {
+            a.evex_unary(Evex::Vpopcntb, x17, x18, None, false)
+        }),
+        ("vpabsq xmm17, xmm18", &|a| {
+            a.evex_unary(Evex::Vpabsq, x17, x18, None, false)
+        }),
+        ("vpternlogq xmm1, xmm2, xmm9, 0xca", &|a| {
+            a.vpternlog(true, x1, Xmm(2), Xmm(9), 0xca, None, false)
+        }),
+        ("vpternlogd xmm1{k2}, xmm2, xmm9, 0xca", &|a| {
+            a.vpternlog(false, x1, Xmm(2), Xmm(9), 0xca, Some(Kreg(2)), false)
+        }),
+        ("vprolq xmm1, xmm2, 0x7", &|a| a.vprol_imm(true, true, x1, Xmm(2), 7)),
+        ("vprord xmm1, xmm2, 0x7", &|a| a.vprol_imm(false, false, x1, Xmm(2), 7)),
+        ("vpsraq xmm1, xmm2, 0x7", &|a| a.vpsraq_imm(x1, Xmm(2), 7)),
+        ("vpcmpltub k1, xmm2, xmm9", &|a| {
+            a.vpcmp(Size::B, false, Kreg(1), Xmm(2), Xmm(9), 1)
+        }),
+        ("vpcmpeqb k1, xmm2, xmm9", &|a| {
+            a.vpcmp_eq(Size::B, Kreg(1), Xmm(2), Xmm(9))
+        }),
+        ("vptestmq k1, xmm2, xmm9", &|a| {
+            a.vptestm(Size::Q, Kreg(1), Xmm(2), Xmm(9))
+        }),
+        ("vpmovm2b xmm17, k3", &|a| a.vpmovm2(Size::B, x17, Kreg(3))),
+        ("vpmovm2q xmm17, k3", &|a| a.vpmovm2(Size::Q, x17, Kreg(3))),
+        ("vpermi2b xmm17, xmm18, xmm19", &|a| {
+            a.evex_op(Evex::Vpermi2b, x17, x18, x19, None, false)
+        }),
+        ("vpsllvw xmm17, xmm18, xmm19", &|a| {
+            a.evex_op(Evex::Vpsllvw, x17, x18, x19, None, false)
+        }),
+    ]);
+}
+
+type ByteCase<'a> = (&'a [u8], &'a dyn Fn(&mut Asm));
+
+/// Exact bytes for encodings checked with `llvm-mc -triple=x86_64 -x86-asm-syntax=intel -show-encoding`.
+#[test]
+fn known_bytes() {
+    let cases: [ByteCase; 9] = [
+        (&[0xc4, 0xc2, 0x69, 0x00, 0xc9], &|a| {
+            a.vex_sse(Sse::Pshufb, Xmm(1), Xmm(2), Xmm(9))
+        }),
+        (&[0xc4, 0xc3, 0x69, 0x0f, 0xc9, 0x04], &|a| {
+            a.vex_palignr(Xmm(1), Xmm(2), Xmm(9), 4)
+        }),
+        (&[0x62, 0xd3, 0xed, 0x08, 0x25, 0xc9, 0xca], &|a| {
+            a.vpternlog(true, Xmm(1), Xmm(2), Xmm(9), 0xca, None, false)
+        }),
+        (&[0x62, 0x03, 0x8d, 0x83, 0x25, 0xfd, 0xca], &|a| {
+            a.vpternlog(true, Xmm(31), Xmm(30), Xmm(29), 0xca, Some(Kreg(3)), true)
+        }),
+        (&[0x62, 0xf1, 0xf5, 0x08, 0x72, 0xca, 0x07], &|a| {
+            a.vprol_imm(true, true, Xmm(1), Xmm(2), 7)
+        }),
+        (&[0x62, 0xf2, 0x7d, 0x08, 0x54, 0xca], &|a| {
+            a.evex_unary(Evex::Vpopcntb, Xmm(1), Xmm(2), None, false)
+        }),
+        (&[0x62, 0xa2, 0x7d, 0x08, 0x54, 0xca], &|a| {
+            a.evex_unary(Evex::Vpopcntb, Xmm(17), Xmm(18), None, false)
+        }),
+        (&[0x62, 0xe2, 0x7e, 0x08, 0x28, 0xcb], &|a| {
+            a.vpmovm2(Size::B, Xmm(17), Kreg(3))
+        }),
+        (&[0x62, 0xa2, 0x6d, 0x00, 0x75, 0xcb], &|a| {
+            a.evex_op(Evex::Vpermi2b, Xmm(17), Xmm(18), Xmm(19), None, false)
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (want, emit) in cases {
+        let mut a = Asm::new();
+        emit(&mut a);
+        let got = a.finish().unwrap();
+        if got != want {
+            failures.push(format!("want {want:02x?}, got {got:02x?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

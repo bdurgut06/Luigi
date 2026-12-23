@@ -1,6 +1,6 @@
 //! Shared VM↔host exit protocol, context layout, fault metadata, trace ring, and system register IDs.
 
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 
 /// I/O port used by `luigi-stub` for synchronous hypercalls (`out dx, al`).
 ///
@@ -47,6 +47,9 @@ pub enum ExitCmd {
     /// The stub took `host_stop`. The host may have raised it more often than it was asked to, so it decides whether
     /// this answers a kick.
     Kick = 15,
+    /// GDB single-step completed one guest instruction: `arg[0]` = new guest PC. The host stops the vCPU with
+    /// `EXCP_DEBUG`.
+    Debug = 16,
 }
 
 impl ExitCmd {
@@ -67,6 +70,7 @@ impl ExitCmd {
             13 => Some(ExitCmd::TimerSync),
             14 => Some(ExitCmd::Undeliverable),
             15 => Some(ExitCmd::Kick),
+            16 => Some(ExitCmd::Debug),
             _ => None,
         }
     }
@@ -99,6 +103,9 @@ pub const PSTATE_NZCV_MASK: u64 = 0xF000_0000;
 pub const TRANSLATE_OK: u64 = 0;
 pub const TRANSLATE_INSN_ABORT: u64 = 1;
 pub const TRANSLATE_ERROR: u64 = 2;
+/// The host did not translate because a kick or another vCPU's request must be handled first. The stub goes back to
+/// its dispatch loop and asks again.
+pub const TRANSLATE_RETRY: u64 = 3;
 
 /// `exit_res[0]` values for `ExitCmd::Hvc` / `ExitCmd::Smc`: resume after the instruction, stop the VM cleanly, or
 /// take an Undefined Instruction exception on it.
@@ -110,6 +117,91 @@ pub const CALL_UNDEF: u64 = 2;
 /// (needed after an unmap, because shadow leaves may still point at the removed region).
 pub const PHYSMAP_SYNC: u32 = 1 << 0;
 pub const PHYSMAP_FLUSH: u32 = 1 << 1;
+/// Another `physmap_dirty` bit: forget where all code is (lookup tables, chains), and ask the block map or host again.
+pub const CODE_FLUSH: u32 = 1 << 2;
+
+/// Largest supported number of vCPUs.
+pub const MAX_VCPUS: usize = 64;
+
+/// Operations in a [`ShootdownRing`].
+pub const SHOOTDOWN_OPS: usize = 16;
+
+/// [`ShootdownOp::kind`]: drop everything derived from the translation of VA `arg`.
+pub const SHOOTDOWN_VA: u64 = 1;
+/// [`ShootdownOp::kind`]: drop everything derived from translations with ASID `arg`.
+pub const SHOOTDOWN_ASID: u64 = 2;
+/// [`ShootdownOp::kind`]: drop everything derived from any translation.
+pub const SHOOTDOWN_ALL: u64 = 3;
+/// [`ShootdownOp::kind`]: the host dropped translated code; forget where all code is.
+pub const SHOOTDOWN_CODE: u64 = 4;
+
+/// An invalidation that one vCPU asks another one for.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct ShootdownOp {
+    pub kind: AtomicU64,
+    pub arg: AtomicU64,
+}
+
+/// Invalidations from one vCPU (the only one that writes `posted`, `overflow = 1` and `ops`) for another one (the only
+/// one that writes `done` and `overflow = 0`). See `docs/smp.md`.
+#[repr(C, align(64))]
+#[derive(Debug)]
+pub struct ShootdownRing {
+    /// Number of operations posted so far. Operation `n` is `ops[n % SHOOTDOWN_OPS]`.
+    pub posted: AtomicU64,
+    /// Some posted operation did not fit into `ops`: drop everything instead.
+    pub overflow: AtomicU32,
+    _pad0: [u8; 52],
+    /// Number of operations that the target has completed.
+    pub done: AtomicU64,
+    _pad1: [u8; 56],
+    pub ops: [ShootdownOp; SHOOTDOWN_OPS],
+}
+
+impl Default for ShootdownRing {
+    fn default() -> Self {
+        ShootdownRing {
+            posted: AtomicU64::new(0),
+            overflow: AtomicU32::new(0),
+            _pad0: [0; 52],
+            done: AtomicU64::new(0),
+            _pad1: [0; 56],
+            ops: core::array::from_fn(|_| ShootdownOp::default()),
+        }
+    }
+}
+
+/// What other vCPUs need to know about one.
+#[repr(C, align(64))]
+#[derive(Debug)]
+pub struct VcpuShared {
+    /// 1 while the vCPU runs in the VM, 0 while it is in the host. A vCPU in the host holds no translation that it will
+    /// use before it has handled its shootdowns, so nobody waits for it.
+    pub in_guest: AtomicU32,
+    _pad0: [u8; 4],
+    /// Bit `n` is set after vCPU `n` posted to this vCPU's rings.
+    pub sources: AtomicU64,
+    _pad1: [u8; 48],
+}
+
+/// State shared by all vCPUs, at [`crate::views::SHARED_VA`].
+#[repr(C)]
+#[derive(Debug)]
+pub struct SharedState {
+    /// Sorted entry count per EL half of the fault table, indexed by EL (0 = EL0, 1 = EL1).
+    pub fault_count: [AtomicU32; 2],
+    /// Bumped by the host whenever the memory of the code cache is reused, so that nobody patches old code.
+    pub jit_epoch: AtomicU32,
+    /// How many vCPUs the VM may have. With 1, nothing is broadcast.
+    pub nr_vcpus: AtomicU32,
+    /// Bumped by the host, under the JIT's lock, whenever it drops translations. It tells an `IC` that found nothing to
+    /// drop whether another vCPU got there first.
+    pub code_drops: AtomicU64,
+    pub vcpus: [VcpuShared; MAX_VCPUS],
+    /// `rings[target][source]`.
+    pub rings: [[ShootdownRing; MAX_VCPUS]; MAX_VCPUS],
+}
 
 /// `ESR_EL1` for an Undefined Instruction exception: EC = 0x00 (Unknown reason), IL = 1.
 pub const ESR_UNDEF: u64 = 1 << 25;
@@ -170,6 +262,8 @@ pub const FAULT_VA_IN_RDX: u8 = 1 << 2;
 pub const FAULT_UNPRIV: u8 = 1 << 3;
 pub const FAULT_IMM: u8 = 1 << 4;
 pub const FAULT_PAIR_VA_IN_SLOT: u8 = 1 << 5;
+/// With [`FAULT_SEXT`]: sign-extend to 32 bits only and clear the upper half.
+pub const FAULT_SEXT32: u8 = 1 << 6;
 
 pub const FAULT_ATOMIC_NONE: u8 = 0;
 pub const FAULT_ATOMIC_XADD: u8 = 1;
@@ -178,30 +272,61 @@ pub const FAULT_ATOMIC_CMPXCHG: u8 = 3;
 pub const FAULT_ATOMIC_CMPXCHG_SET_ZF: u8 = 4;
 pub const FAULT_ATOMIC_CMPXCHG8B: u8 = 5;
 pub const FAULT_ATOMIC_CMPXCHG16B: u8 = 6;
+/// The load that starts a `cmpxchg` loop. It needs write permission, like the whole operation, but only reads.
+pub const FAULT_ATOMIC_LOAD: u8 = 7;
 
 pub const MAX_FAULT_ENTRIES: usize = crate::views::CTRL_FAULT_HALF_SIZE / core::mem::size_of::<FaultEntry>();
 
-/// Direct-mapped shared block map entry: a guest block's PC, packed view/PA key, and host address.
+/// Entry of the shared block map, a hash table with two possible slots per block: a guest block's PC, packed view/PA key, and tagged host address.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct BlockMapEntry {
-    pub pc: u64,
-    pub pa_key: u64,
-    /// Host entry address; `0` means empty.
-    pub host: u64,
+    pub pc: AtomicU64,
+    pub pa_key: AtomicU64,
+    /// Tagged host entry address (`pack_block_host`); `0` means empty.
+    pub host: AtomicU64,
 }
 
-pub const BLOCK_MAP_ENTRIES: usize = 1 << 19;
+pub const BLOCK_MAP_ENTRIES: usize = 1 << 21;
 pub const BLOCK_MAP_SIZE: usize = BLOCK_MAP_ENTRIES * core::mem::size_of::<BlockMapEntry>();
+
+/// Non-zero tag for a block map entry, a hash of the block's `(pc, pa_key)`.
+#[inline]
+const fn block_host_tag(pc: u64, pa_key: u64) -> u32 {
+    let h = (pc ^ pa_key.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let tag = (h >> 32) as u32;
+    if tag == 0 { 1 } else { tag }
+}
+
+/// Packs the host entry address with a tag of `(pc, pa_key)`.
+///
+/// The code cache lies within 4 GiB from [`crate::views::CODE_EL1_VA_BASE`], so the low 32 bits hold the offset and
+/// the high 32 bits the tag. The result is never `0`, which marks an empty entry.
+#[inline]
+pub fn pack_block_host(host_va: u64, pc: u64, pa_key: u64) -> u64 {
+    let offset = host_va.wrapping_sub(crate::views::CODE_EL1_VA_BASE) as u32;
+    ((block_host_tag(pc, pa_key) as u64) << 32) | offset as u64
+}
+
+/// Recovers the host entry address from a block map `host` word, or `None` if it is empty or its tag does not match
+/// `(pc, pa_key)`.
+#[inline]
+pub fn unpack_block_host(word: u64, pc: u64, pa_key: u64) -> Option<u64> {
+    if word == 0 || (word >> 32) as u32 != block_host_tag(pc, pa_key) {
+        return None;
+    }
+    Some(crate::views::CODE_EL1_VA_BASE + (word & 0xFFFF_FFFF))
+}
 
 /// Packs the full guest physical address (`pa < 2^48`) with the translation view fields in the free high bits.
 #[inline]
-pub const fn block_pa_key(pa: u64, el: u8, mmu_on: bool, tbi: bool, fp_en: bool) -> u64 {
+pub const fn block_pa_key(pa: u64, el: u8, mmu_on: bool, tbi: bool, fp_en: bool, direct: bool) -> u64 {
     (pa & 0x0000_FFFF_FFFF_FFFF)
         | ((el as u64) << 48)
         | ((mmu_on as u64) << 56)
         | ((tbi as u64) << 57)
         | ((fp_en as u64) << 58)
+        | ((direct as u64) << 59)
 }
 
 /// The PC that identifies a translation next to its [`block_pa_key`]. EL0 translations are relocatable: every
@@ -211,7 +336,8 @@ pub const fn block_key_pc(pc: u64, el: u8) -> u64 {
     if el == 0 { pc & 0xFFF } else { pc }
 }
 
-/// Direct-mapped slot index: cheap multiplicative hash of `pc >> 2` mixed with `pa_key`.
+/// First slot of a block: cheap multiplicative hash of `pc >> 2` mixed with `pa_key`. The block may also be in the
+/// neighbouring slot, `block_map_index(..) ^ 1`.
 #[inline]
 pub const fn block_map_index(pc: u64, pa_key: u64) -> usize {
     let h = ((pc >> 2) ^ pa_key).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -324,8 +450,8 @@ pub struct VcpuPrivState {
     pub el0_lookup_va: u64,
     pub soft_tlb_va: u64,
     pub fault_table_va: u64,
-    /// Sorted entry count per EL half, indexed by EL (0 = EL0, 1 = EL1).
-    pub fault_count: [AtomicU32; 2],
+    /// This vCPU's number, below [`SharedState::nr_vcpus`].
+    pub vcpu_index: u32,
     pub num_ram_regions: u32,
     pub pt_pool_va: u64,
     pub pt_pool_pa: u64,
@@ -345,9 +471,7 @@ pub struct VcpuPrivState {
     pub physmap_dirty: AtomicU32,
     /// `OSLAR_EL1.OSLK` latch bit.
     pub oslk: u32,
-    /// Bumped by the host whenever the code cache is reset, so the stub drops chain records into the old code.
-    pub jit_epoch: AtomicU32,
-    pub _cfg_pad: [u8; 2],
+    pub _cfg_pad: [u8; 6],
 
     // ---- Saved ring-0 RSP while running ring-3 EL0 code ----
     pub el0_saved_rsp: u64,
@@ -363,6 +487,11 @@ pub struct VcpuPrivState {
     pub irq_pending: AtomicU32,
     /// Set by host to break out of WFI or interrupt guest execution.
     pub host_stop: AtomicU32,
+    /// Non-zero while the host asks for one guest instruction at a time (GDB single step).
+    pub single_step: AtomicU32,
+    /// Non-zero while software breakpoints are installed: forward `BRK` to the host, which decides whether it is a
+    /// debugger breakpoint or a guest exception.
+    pub debug_brk: AtomicU32,
 
     // ---- Architectural arm64 system registers (see also `PlainSysRegs`) ----
     pub pstate: u64,
@@ -400,6 +529,18 @@ pub struct VcpuPrivState {
     pub panic_len: u32,
     pub _panic_pad: u32,
     pub panic_buf: [u8; PANIC_BUF_SIZE],
+
+    /// Block map hits and misses counted by the stub for `LUIGI_STATS` (not maintained when it is off).
+    pub block_map_hits: u64,
+    pub block_map_misses: u64,
+    /// Non-zero while `LUIGI_STATS` is enabled.
+    pub stats_enabled: u8,
+    /// Non-zero if this CPU raises `#GP` for a non-canonical `gs:` offset (probed by the stub).
+    pub gs_offset_checked: u8,
+    /// Non-zero if EL0 code of the current address space uses the direct form of the user view
+    /// ([`crate::views::USER_HIGH_BASE`]).
+    pub user_direct: u8,
+    pub _stats_pad: [u8; 5],
 }
 
 const _: () = {
@@ -408,7 +549,10 @@ const _: () = {
     assert!(core::mem::size_of::<SoftTlbEntry>() == 16);
     assert!(core::mem::size_of::<BlockMapEntry>() == 24);
     assert!(crate::views::CTRL_OFF_BLOCK_MAP.is_multiple_of(4096));
-    assert!(crate::views::CTRL_OFF_BLOCK_MAP + BLOCK_MAP_SIZE <= crate::views::CTRL_SIZE);
+    assert!(crate::views::CTRL_OFF_BLOCK_MAP + BLOCK_MAP_SIZE <= crate::views::CTRL_OFF_SHARED);
+    assert!(core::mem::size_of::<SharedState>() <= crate::views::CTRL_SHARED_SIZE);
+    assert!(core::mem::size_of::<ShootdownRing>() == 384);
+    assert!(core::mem::size_of::<VcpuShared>() == 64);
 };
 
 impl VcpuPrivState {
@@ -502,6 +646,7 @@ pub mod sysreg {
     pub const DCZID_EL0: u16 = enc(3, 3, 0, 0, 7);
     pub const CLIDR_EL1: u16 = enc(3, 1, 0, 0, 1);
     pub const CCSIDR_EL1: u16 = enc(3, 1, 0, 0, 0);
+    pub const AIDR_EL1: u16 = enc(3, 1, 0, 0, 7);
     pub const CSSELR_EL1: u16 = enc(3, 2, 0, 0, 0);
 
     // Core control & MMU registers.
@@ -566,11 +711,13 @@ pub mod sysreg {
             || (op0 == 3 && (op1 == 0 || op1 == 1) && crn == 12 && (crm == 8 || crm == 9 || crm == 11 || crm == 12))
     }
 
-    /// Synthesised ID register values advertised by Luigi (M5+M6 baseline).
-    /// `ID_AA64PFR0_EL1`: EL0=AArch64(1), EL1=AArch64(1), FP=0, AdvSIMD=0, GIC=1 (bits 27:24), CSV3=1 (bits 63:60).
-    pub const VAL_ID_AA64PFR0: u64 = 0x0000_0000_0100_0011 | (1u64 << 60);
-    /// `ID_AA64ISAR0_EL1`: AES=2 (AES+PMULL), SHA1=1, SHA2=1, CRC32=1, Atomic=2 (LSE).
-    pub const VAL_ID_AA64ISAR0: u64 = 0x0000_0000_0021_1120;
+    /// `ID_AA64PFR0_EL1`: EL0 and EL1 AArch64 only (1), FP and AdvSIMD with FP16 (1), GIC=1 (bits 27:24),
+    /// CSV3=1 (bits 63:60).
+    pub const VAL_ID_AA64PFR0: u64 = 0x0000_0000_0111_0011 | (1u64 << 60);
+    /// `ID_AA64ISAR0_EL1`: AES=2 (AES+PMULL), SHA1=1, SHA2=1, CRC32=1, Atomic=2 (LSE), DP=1 (DotProd).
+    pub const VAL_ID_AA64ISAR0: u64 = 0x0000_1000_0021_1120;
+    /// `ID_AA64ISAR1_EL1`: LRCPC=1 (bits 23:20; FEAT_LRCPC `LDAPR`).
+    pub const VAL_ID_AA64ISAR1: u64 = 1u64 << 20;
     /// `ID_AA64DFR0_EL1`: DebugVer=6 (ARMv8.0 debug), PMUVer=0 (none).
     pub const VAL_ID_AA64DFR0: u64 = 0x0000_0000_0000_0006;
     /// `ID_AA64MMFR0_EL1`: PARange=48bit(5), ASIDBits=8bit(0), TGran64=0xF, TGran16=0x0, TGran4=0 (supported).

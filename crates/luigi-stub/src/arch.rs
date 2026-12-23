@@ -24,6 +24,7 @@ const EFER_SCE: u64 = 1 << 0;
 /// before the exit (such as a stale `exit_res`) in optimized builds.
 #[inline]
 pub fn host_exit(priv_state: &mut VcpuPrivState, cmd: ExitCmd) {
+    crate::shootdown::leave_guest(priv_state);
     // SAFETY: `LUIGI_EXIT_PORT` is handled exclusively by the host VMM as our hypercall channel.
     unsafe {
         asm!(
@@ -34,6 +35,13 @@ pub fn host_exit(priv_state: &mut VcpuPrivState, cmd: ExitCmd) {
             options(nostack, preserves_flags),
         );
     }
+    crate::shootdown::enter_guest(priv_state);
+}
+
+#[inline]
+pub fn pause() {
+    // SAFETY: `pause` is a spin-wait hint with no side effects.
+    unsafe { asm!("pause", options(nomem, nostack, preserves_flags)) };
 }
 
 #[inline]
@@ -270,6 +278,8 @@ pub fn init_idt(
         }
         idt.add(6).write(IdtEntry::interrupt_gate(ud_handler, 2, 0));
         idt.add(8).write(IdtEntry::interrupt_gate(df_handler, 2, 0));
+        // A non-canonical address raises `#SS` instead of `#GP` if its base register is `rbp`. Both push an error code.
+        idt.add(12).write(IdtEntry::interrupt_gate(gp_handler, 2, 0));
         idt.add(13).write(IdtEntry::interrupt_gate(gp_handler, 2, 0));
         idt.add(14).write(IdtEntry::interrupt_gate(pf_handler, 1, 0));
         // Ring-0 only (`DPL = 0`) gate for `LDTR`/`STTR` inline soft-TLB misses.

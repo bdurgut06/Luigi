@@ -2,9 +2,9 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use luigi_mmu::proto::{FEAT_PCID, PHYSMAP_FLUSH, VcpuPrivState};
+use luigi_mmu::proto::{CODE_FLUSH, FEAT_PCID, PHYSMAP_FLUSH, PHYSMAP_SYNC, VcpuPrivState};
 use luigi_mmu::views::{
-    EL0_LOOKUP_RW_VA, EL0_LOOKUP_VA, PRIV_VA, code_exec_to_rw, kernel_va_to_x86, pa_to_physmap, user_va_to_x86,
+    EL0_LOOKUP_RW_VA, EL1_LOOKUP_VA, LOOKUP_ENTRIES, code_exec_to_rw, kernel_va_to_x86, pa_to_physmap, user_va_to_x86,
 };
 use luigi_mmu::walk::{TCR_A1, WalkResult};
 
@@ -26,6 +26,9 @@ const WINDOW_PML4_IDX: usize = 256;
 const WINDOW_PDPT_END: usize = 128;
 const USER_ROOT_SLOTS: usize = 16;
 const MAX_CHAINS: usize = 65536;
+/// How many used entries of a lookup table are remembered. Beyond that the whole table is cleared.
+const LOOKUP_LOG: usize = 8192;
+const _: () = assert!(LOOKUP_ENTRIES <= 1 << 16, "indices fit in u16");
 
 #[derive(Clone, Copy)]
 struct UserRoot {
@@ -36,6 +39,9 @@ struct UserRoot {
     pcid: u16,
     age: u64,
     valid: bool,
+    /// The process used addresses that the direct form of the user view cannot reach. While this is false, the root
+    /// maps nothing below guest address 2^47. Kept when the root is flushed, and found again by ASID and table.
+    masked: bool,
 }
 
 impl UserRoot {
@@ -48,6 +54,7 @@ impl UserRoot {
             pcid: 0,
             age: 0,
             valid: false,
+            masked: false,
         }
     }
 }
@@ -159,7 +166,7 @@ pub struct ShadowState {
     /// Recorded cross-page direct chain patches so `TLBI`/`IC`/`SCTLR.M` can unlink them atomically.
     chains: [ChainRecord; MAX_CHAINS],
     chain_count: usize,
-    /// `VcpuPrivState::jit_epoch` the chain records belong to.
+    /// `SharedState::jit_epoch` the chain records belong to.
     chain_epoch: u32,
     /// Code below bit 55 (`TTBR0_EL1`) and above it (`TTBR1_EL1`) that lookup entries and chains may lead to.
     low_code: CodeSet,
@@ -168,6 +175,8 @@ pub struct ShadowState {
     el1_low_code: bool,
     /// The kernel root or EL1 code depends on a non-global `TTBR1_EL1` mapping, i.e. on the current ASID.
     kernel_non_global: bool,
+    /// Used entries of the lookup tables of EL0 and EL1.
+    lookup_logs: [LookupLog; 2],
 }
 
 static mut SHADOW: ShadowState = ShadowState {
@@ -199,14 +208,15 @@ static mut SHADOW: ShadowState = ShadowState {
     high_code: CodeSet::new(),
     el1_low_code: false,
     kernel_non_global: false,
+    lookup_logs: [LookupLog::FULL; 2],
 };
 
-/// Returns mutable access to the single-vCPU shadow page-table manager.
+/// Returns mutable access to this vCPU's shadow page-table manager.
 ///
 /// # Safety
-/// The stub runs single-threaded per vCPU with interrupts disabled (`IF = 0`).
+/// The shadow state is private to this vCPU, and the stub runs with interrupts disabled (`IF = 0`).
 pub unsafe fn get() -> &'static mut ShadowState {
-    // SAFETY: single-vCPU stub with IF=0.
+    // SAFETY: `SHADOW` is private to this vCPU's stub copy and the stub runs with IF=0.
     unsafe { &mut *core::ptr::addr_of_mut!(SHADOW) }
 }
 
@@ -257,6 +267,7 @@ impl ShadowState {
                 },
                 age: 0,
                 valid: false,
+                masked: false,
             };
         }
         self.pool_base_used = self.pool_used;
@@ -347,14 +358,19 @@ impl ShadowState {
             return (slot.pml4_pa, slot.pcid);
         }
 
-        // Pick an invalid slot or the least-recently-used slot.
-        let victim = self
+        // Take the slot that a flush took away from this address space, an invalid one, or the least recently used one.
+        let previous = self
             .user_roots
             .iter()
-            .enumerate()
-            .min_by_key(|(_, r)| if r.valid { r.age } else { 0 })
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+            .position(|r| !r.valid && r.asid == asid && r.ttbr0_base == base);
+        let masked = previous.is_some_and(|i| self.user_roots[i].masked);
+        let victim = previous.unwrap_or_else(|| {
+            self.user_roots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| if r.valid { r.age } else { 0 })
+                .map_or(0, |(i, _)| i)
+        });
         let pml4_pa = self.user_roots[victim].pml4_pa;
         let pdpt256_pa = self.user_roots[victim].pdpt256_pa;
         let pcid = self.user_roots[victim].pcid;
@@ -368,8 +384,30 @@ impl ShadowState {
             pcid,
             age: clock,
             valid: true,
+            masked,
         };
         (pml4_pa, pcid)
+    }
+
+    /// Updates [`VcpuPrivState::user_direct`] for the current address space, before looking up EL0 code.
+    pub fn select_user_form(&mut self, priv_state: &mut VcpuPrivState) {
+        if priv_state.gs_offset_checked == 0 {
+            return;
+        }
+        let (root, _) = self.active_root(true, 0, priv_state.tcr_el1, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
+        let masked = self.user_roots.iter().any(|r| r.pml4_pa == root && r.masked);
+        priv_state.user_direct = !masked as u8;
+    }
+
+    /// Switches the current address space from the direct form of the user view to the masked one.
+    pub fn leave_direct_form(&mut self, priv_state: &mut VcpuPrivState) {
+        let (root, _) = self.active_root(true, 0, priv_state.tcr_el1, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
+        if let Some(slot) = self.user_roots.iter_mut().find(|r| r.pml4_pa == root) {
+            slot.masked = true;
+        }
+        priv_state.user_direct = 0;
+        // Chains only lead to blocks of the same form, so the lookup table is the only way back to the old ones.
+        self.clear_lookup(0);
     }
 
     /// Loads CR3 for `(pml4_pa, pcid)`. Uses bit 63 (no-flush) when PCID is supported and skips redundant writes.
@@ -541,13 +579,13 @@ impl ShadowState {
         match code.lookup(va) {
             CodeHit::None => {}
             CodeHit::Page => {
-                clear_lookup_page(priv_state.el1_lookup_va, va);
+                clear_lookup_page(1, va);
                 if !high {
-                    clear_lookup_page(priv_state.el0_lookup_va, va);
+                    clear_lookup_page(0, va);
                 }
                 self.unpatch_chains_to(va);
             }
-            CodeHit::Block => self.flush_code(priv_state),
+            CodeHit::Block => self.flush_code(),
         }
     }
 
@@ -555,7 +593,7 @@ impl ShadowState {
     pub fn flush_everything(&mut self, priv_state: &VcpuPrivState) {
         self.flush_all();
         clear_soft_tlb(priv_state.soft_tlb_va);
-        self.flush_code(priv_state);
+        self.flush_code();
         self.kernel_non_global = false;
     }
 
@@ -566,20 +604,52 @@ impl ShadowState {
             self.flush_kernel();
         }
         if self.el1_low_code || self.kernel_non_global {
-            self.flush_code(priv_state);
+            self.flush_code();
         } else if !self.low_code.empty {
             // Only EL0 ran this code, and EL0 code has no recorded chains.
-            clear_lookup(priv_state.el0_lookup_va);
+            self.clear_lookup(0);
             self.low_code.clear();
         }
     }
 
+    /// Notes that the entry for `pc` in the lookup table of `el` is about to be used.
+    pub fn log_lookup(&mut self, el: u8, pc: u64) {
+        let log = &mut self.lookup_logs[(el != 0) as usize];
+        if log.len < LOOKUP_LOG {
+            log.entries[log.len] = ((pc >> 2) as usize & (LOOKUP_ENTRIES - 1)) as u16;
+            log.len += 1;
+        } else {
+            log.len = LOOKUP_LOG + 1;
+        }
+    }
+
+    /// Enters the block of `pc` (a multiple of 4) at `host` into the lookup table of `el`.
+    pub fn lookup_store(&mut self, el: u8, pc: u64, host: u64) {
+        self.log_lookup(el, pc);
+        write_lookup(el, (pc >> 2) as usize & (LOOKUP_ENTRIES - 1), pc, host);
+    }
+
+    /// Empties the lookup table of `el`.
+    pub fn clear_lookup(&mut self, el: u8) {
+        let log = &mut self.lookup_logs[(el != 0) as usize];
+        if log.len <= LOOKUP_LOG {
+            for &idx in &log.entries[..log.len] {
+                write_lookup(el, idx as usize, u64::MAX, 0);
+            }
+        } else {
+            for idx in 0..LOOKUP_ENTRIES {
+                write_lookup(el, idx, u64::MAX, 0);
+            }
+        }
+        log.len = 0;
+    }
+
     /// Unlinks all recorded chains and empties both lookup tables, so that every page entered from now on is walked
     /// and checked again.
-    pub fn flush_code(&mut self, priv_state: &VcpuPrivState) {
+    pub fn flush_code(&mut self) {
         self.unpatch_all_chains();
-        clear_lookup(priv_state.el1_lookup_va);
-        clear_lookup(priv_state.el0_lookup_va);
+        self.clear_lookup(1);
+        self.clear_lookup(0);
         self.low_code.clear();
         self.high_code.clear();
         self.el1_low_code = false;
@@ -631,19 +701,26 @@ impl ShadowState {
         invpcid(self.features, 2, 0, 0);
     }
 
-    /// Applies pending host memory-map changes (`VcpuPrivState::physmap_dirty`).
+    /// Applies pending host memory-map changes (`VcpuPrivState::physmap_dirty`). Returns true if there were any.
     ///
     /// This may drop the currently loaded root's mappings; the next guest access faults and maps them again.
-    pub fn apply_physmap_changes(&mut self, priv_state: &VcpuPrivState) {
+    pub fn apply_physmap_changes(&mut self, priv_state: &VcpuPrivState) -> bool {
         let dirty = priv_state.physmap_dirty.swap(0, Ordering::AcqRel);
         if dirty == 0 {
-            return;
+            return false;
         }
-        self.sync_window_pdpt();
+        if (dirty & (PHYSMAP_SYNC | PHYSMAP_FLUSH)) != 0 {
+            self.sync_window_pdpt();
+        }
         if (dirty & PHYSMAP_FLUSH) != 0 {
             self.flush_all();
             clear_soft_tlb(priv_state.soft_tlb_va);
         }
+        if (dirty & CODE_FLUSH) != 0 {
+            self.flush_code();
+            clear_soft_tlb(priv_state.soft_tlb_va);
+        }
+        true
     }
 
     /// Flushes `flat`, `kernel`, and all `user` shadow roots and resets the PT pool.
@@ -767,8 +844,7 @@ fn current_asid(tcr: u64, ttbr0: u64, ttbr1: u64) -> u8 {
 
 /// Current code-cache generation, bumped by the host on every reset of the cache.
 pub fn jit_epoch() -> u32 {
-    // SAFETY: `PRIV_VA` is mapped for the whole lifetime of the stub, and the field is atomic.
-    unsafe { (*core::ptr::addr_of!((*(PRIV_VA as *const VcpuPrivState)).jit_epoch)).load(Ordering::Acquire) }
+    crate::shared().jit_epoch.load(Ordering::Acquire)
 }
 
 /// `PhysReader` reading guest physical memory through the window's linear physmap.
@@ -782,8 +858,15 @@ impl luigi_mmu::PhysReader for PhysmapReader<'_> {
             return None;
         }
         let va = pa_to_physmap(pa) as *const u64;
-        // SAFETY: `is_ram` confirmed `[pa, pa + 8)` is backed guest RAM mapped in `PHYSMAP_VA_BASE`.
-        Some(unsafe { va.read_unaligned() })
+        // SAFETY: `is_ram` confirmed `[pa, pa + 8)` is backed guest RAM mapped in `PHYSMAP_VA_BASE`. Guest page
+        // tables are shared with other vCPUs, so an aligned descriptor must be read in one 8-byte load.
+        Some(unsafe {
+            if pa.is_multiple_of(8) {
+                va.read_volatile()
+            } else {
+                va.read_unaligned()
+            }
+        })
     }
 }
 
@@ -793,39 +876,49 @@ pub fn clear_soft_tlb(soft_tlb_va: u64) {
     unsafe { core::ptr::write_bytes(soft_tlb_va as *mut u8, 0, luigi_mmu::views::CTRL_SOFT_TLB_SIZE) };
 }
 
-/// The supervisor-writable alias of a lookup table.
-fn lookup_rw(lookup_va: u64) -> *mut u64 {
-    if lookup_va == EL0_LOOKUP_VA {
+/// The supervisor-writable address of the lookup table of `el`.
+fn lookup_rw(el: u8) -> *mut u64 {
+    if el == 0 {
         EL0_LOOKUP_RW_VA as *mut u64
     } else {
-        lookup_va as *mut u64
+        EL1_LOOKUP_VA as *mut u64
     }
 }
 
-/// Clears all entries in a lookup table (setting `pc = u64::MAX`).
-pub fn clear_lookup(lookup_va: u64) {
-    let entries = lookup_rw(lookup_va);
-    for i in 0..4096usize {
-        // SAFETY: `entries` is a supervisor-writable 64 KiB alias holding 4096 `(pc, host)` 16-byte entries.
-        unsafe {
-            entries.add(i * 2).write(u64::MAX);
-            entries.add(i * 2 + 1).write(0);
-        }
+/// Writes entry `idx` of the lookup table of `el`.
+fn write_lookup(el: u8, idx: usize, pc: u64, host: u64) {
+    assert!(idx < LOOKUP_ENTRIES);
+    let entry = lookup_rw(el).wrapping_add(idx * 2);
+    // SAFETY: `entry` is one of the `LOOKUP_ENTRIES` 16-byte `(pc, host)` entries, through a supervisor-writable mapping.
+    unsafe {
+        entry.write_volatile(pc);
+        entry.add(1).write_volatile(host);
     }
 }
 
 /// Clears the entries of a lookup table for code in the page of `va`.
-fn clear_lookup_page(lookup_va: u64, va: u64) {
-    let entries = lookup_rw(lookup_va);
+fn clear_lookup_page(el: u8, va: u64) {
     // The index is the low bits of the instruction number, so a page has 1024 consecutive entries.
-    let first = ((va >> 12) as usize & 3) * 1024;
+    let first = ((va >> 12) as usize * 1024) & (LOOKUP_ENTRIES - 1);
     for i in first..first + 1024 {
-        // SAFETY: `entries` is a supervisor-writable 64 KiB alias holding 4096 `(pc, host)` 16-byte entries.
-        unsafe {
-            if same_page(entries.add(i * 2).read(), va) {
-                entries.add(i * 2).write(u64::MAX);
-                entries.add(i * 2 + 1).write(0);
-            }
+        // SAFETY: `i` is below `LOOKUP_ENTRIES`, a multiple of 1024.
+        if same_page(unsafe { lookup_rw(el).add(i * 2).read_volatile() }, va) {
+            write_lookup(el, i, u64::MAX, 0);
         }
     }
+}
+
+/// Which entries of a lookup table may be in use, so that clearing it costs no more than filling it did.
+struct LookupLog {
+    entries: [u16; LOOKUP_LOG],
+    /// Number of logged entries; `LOOKUP_LOG + 1` if there were too many to log.
+    len: usize,
+}
+
+impl LookupLog {
+    /// Everything has to be cleared, as at boot.
+    const FULL: Self = Self {
+        entries: [0; LOOKUP_LOG],
+        len: LOOKUP_LOG + 1,
+    };
 }

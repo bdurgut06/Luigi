@@ -6,6 +6,7 @@
 mod cache;
 mod context;
 mod memory;
+mod perf;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -13,7 +14,7 @@ use std::io;
 
 use luigi_ir::ExceptionKind;
 use luigi_x86::abi::{self, EMPTY_PC, LOOKUP_ENTRIES, LookupEntry, exit};
-use luigi_x86::asm::{Alu, Asm, Reg, Size};
+use luigi_x86::asm::{Alu, Asm, Mem, Reg, ShiftOp, Size};
 use luigi_x86::{CodegenError, Config};
 
 pub use cache::CodeCache;
@@ -113,12 +114,13 @@ pub struct Jit {
     lookup: Box<[LookupEntry]>,
     /// Bumped by every flush, so a chain site taken before one is not patched after it.
     generation: u64,
+    perf: perf::PerfMap,
     pub stats: Stats,
 }
 
 /// Size of the entry trampoline's frame: the spill slots plus padding that keeps `rsp` 16-byte aligned after the
 /// six pushes and the return address.
-const FRAME: i32 = (abi::FRAME_SLOTS * 8 + 8) as i32;
+const FRAME: i32 = (abi::FRAME_SLOTS * 8 + 24) as i32;
 const SAVED: [Reg; 6] = [Reg::RBX, Reg::RBP, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
 
 /// Rust helper dispatcher called by hosted translated code through `helper_trampoline`.
@@ -150,10 +152,28 @@ fn trampoline() -> (Vec<u8>, usize, usize) {
         a.push(r);
     }
     a.alu_ri(Alu::Sub, Size::Q, Reg::RSP, FRAME);
+    let saved_mxcsr = (abi::FRAME_SLOTS * 8) as i32;
+    let fresh_mxcsr = saved_mxcsr + 4;
+    a.stmxcsr(Mem::base(Reg::RSP, saved_mxcsr));
+    a.store_imm(Size::D, Mem::base(Reg::RSP, fresh_mxcsr), 0x1F80);
+    a.ldmxcsr(Mem::base(Reg::RSP, fresh_mxcsr));
     a.mov_rr(Size::Q, Reg::R15, Reg::RDI);
     a.jmp_indirect(Reg::RSI);
     a.align(16, 0);
     let epilogue = a.pos();
+    // Translated code owns MXCSR until it exits: add its sticky exception flags to FPSR (IE -> IOC; ZE, OE, UE, PE ->
+    // DZC, OFC, UFC, IXC).
+    a.stmxcsr(Mem::base(Reg::RSP, fresh_mxcsr));
+    a.load(Size::D, Reg::RAX, Mem::base(Reg::RSP, fresh_mxcsr));
+    a.mov_rr(Size::D, Reg::RCX, Reg::RAX);
+    a.alu_ri(Alu::And, Size::D, Reg::RCX, 1);
+    a.shift_ri(ShiftOp::Shr, Size::D, Reg::RAX, 1);
+    a.alu_ri(Alu::And, Size::D, Reg::RAX, 0x1E);
+    a.alu_rr(Alu::Or, Size::D, Reg::RAX, Reg::RCX);
+    let fpsr = Mem::base(Reg::R15, abi::ctx::FPSR);
+    a.alu_rm(Alu::Or, Size::D, Reg::RAX, fpsr);
+    a.store(Size::D, fpsr, Reg::RAX);
+    a.ldmxcsr(Mem::base(Reg::RSP, saved_mxcsr));
     a.alu_ri(Alu::Add, Size::Q, Reg::RSP, FRAME);
     for r in SAVED.iter().rev() {
         a.pop(*r);
@@ -166,6 +186,10 @@ fn trampoline() -> (Vec<u8>, usize, usize) {
     for r in HELPER_SAVED {
         a.push(r);
     }
+    a.alu_ri(Alu::Sub, Size::Q, Reg::RSP, 16);
+    a.stmxcsr(Mem::base(Reg::RSP, 0));
+    a.store_imm(Size::D, Mem::base(Reg::RSP, 4), 0x1F80);
+    a.ldmxcsr(Mem::base(Reg::RSP, 4));
     a.mov_rr(Size::Q, Reg::RDI, Reg::R15);
     a.mov_rr(Size::Q, Reg::RSI, Reg::RAX);
     a.mov_rr(Size::Q, Reg::R8, Reg::RCX);
@@ -173,6 +197,8 @@ fn trampoline() -> (Vec<u8>, usize, usize) {
     a.mov_rr(Size::Q, Reg::RDX, Reg::R8);
     a.mov_imm(Reg::R11, hosted_helper_rust as *const () as usize as u64, false);
     a.call_indirect(Reg::R11);
+    a.ldmxcsr(Mem::base(Reg::RSP, 0));
+    a.alu_ri(Alu::Add, Size::Q, Reg::RSP, 16);
     for r in HELPER_SAVED.iter().rev() {
         a.pop(*r);
     }
@@ -195,6 +221,7 @@ impl Jit {
             blocks: HashMap::new(),
             lookup: vec![LookupEntry { pc: EMPTY_PC, host: 0 }; LOOKUP_ENTRIES].into_boxed_slice(),
             generation: 0,
+            perf: perf::PerfMap::from_env(),
             stats: Stats::default(),
         })
     }
@@ -213,6 +240,7 @@ impl Jit {
         self.cache.truncate(self.fixed);
         self.blocks.clear();
         self.lookup.fill(LookupEntry { pc: EMPTY_PC, host: 0 });
+        self.perf.reset();
         self.generation += 1;
         self.stats.flushes += 1;
     }
@@ -241,6 +269,7 @@ impl Jit {
             }
         };
         self.blocks.insert(pc, host);
+        self.perf.record(host, compiled.code.len() as u64, pc);
         self.stats.translations += 1;
         self.stats.host_bytes += compiled.code.len() as u64;
         Ok(host)

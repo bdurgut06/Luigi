@@ -73,6 +73,8 @@ impl TestVm {
             trap_brk: 0,
             trap_hvc: 1,
             cntfrq_hz: 62_500_000,
+            max_vcpus: 1,
+            _pad: 0,
         };
         // SAFETY: valid config pointer.
         let vm = unsafe { luigi_vm_create(&cfg) };
@@ -687,4 +689,191 @@ fn undeliverable_exception_idles_until_reset() {
     t.reset();
     t.start_at(RAM + 4, &[]);
     t.run_to_hvc(0);
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn flush_guest_state_sees_rewritten_code() {
+    let t = TestVm::new();
+    t.code(RAM, &[0xD280_0024, HVC0]); // mov x4, #1; hvc #0
+    t.start_at(RAM, &[]);
+    assert_eq!(t.run_to_hvc(0).x[4], 1);
+    t.finish_hvc();
+
+    // The host rewrites guest RAM without the guest doing an IC.
+    t.code(RAM, &[0xD280_0044, HVC0]); // mov x4, #2; hvc #0
+    // SAFETY: valid vm handle, and every vCPU is stopped.
+    check(unsafe { luigi_vm_flush(t.vm) });
+    t.start_at(RAM, &[]);
+    assert_eq!(t.run_to_hvc(0).x[4], 2);
+    t.finish_hvc();
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn single_step_stops_after_exactly_one_instruction() {
+    let t = TestVm::new();
+    let step = || {
+        // SAFETY: valid vcpu handle.
+        check(unsafe { luigi_vcpu_set_debug(t.vcpu, true, false) });
+        let exit = t.run();
+        // SAFETY: valid vcpu handle, vCPU is stopped at the Debug exit.
+        check(unsafe { luigi_vcpu_set_debug(t.vcpu, false, false) });
+        exit
+    };
+
+    // Plain add.
+    t.code(RAM, &[0x9100_0400, HVC0]); // add x0, x0, #1; hvc #0
+    t.start_at(RAM, &[(0, 0)]);
+    let exit = step();
+    assert_eq!((exit.kind, exit.pc), (LuigiExitKind::Debug, RAM + 4), "{exit:?}");
+    assert_eq!(t.state().x[0], 1);
+    assert_eq!(t.run_to_hvc(0).x[0], 1);
+    t.finish_hvc();
+
+    // Taken branch: the target must not run yet, and the skipped instruction must not run at all.
+    t.reset();
+    t.code(
+        RAM,
+        &[
+            0x1400_0004, // b RAM + 0x10
+            0x9100_04A5, // add x5, x5, #1 (skipped)
+            0x9100_04A5, // add x5, x5, #1 (skipped)
+            0x9100_04A5, // add x5, x5, #1 (skipped)
+            0x9100_04C6, // RAM + 0x10: add x6, x6, #1
+            HVC0,
+        ],
+    );
+    t.start_at(RAM, &[(5, 0), (6, 0)]);
+    let exit = step();
+    assert_eq!((exit.kind, exit.pc), (LuigiExitKind::Debug, RAM + 0x10), "{exit:?}");
+    let st = t.state();
+    assert_eq!((st.x[5], st.x[6]), (0, 0));
+    let exit = step();
+    assert_eq!((exit.kind, exit.pc), (LuigiExitKind::Debug, RAM + 0x14), "{exit:?}");
+    assert_eq!(t.state().x[6], 1);
+    assert_eq!(t.run_to_hvc(0).x[6], 1);
+    t.finish_hvc();
+
+    // A branch to itself stops after every pass, although translated loops normally stay inside their block.
+    t.reset();
+    t.code(RAM, &[0xB500_0000, HVC0]); // cbnz x0, RAM; hvc #0
+    t.start_at(RAM, &[(0, 1)]);
+    for _ in 0..2 {
+        let exit = step();
+        assert_eq!((exit.kind, exit.pc), (LuigiExitKind::Debug, RAM), "{exit:?}");
+    }
+
+    // SVC: one instruction, taking the guest's synchronous exception, before any handler instruction.
+    t.reset();
+    t.code(RAM, &[0xD400_0001, HVC0]); // svc #0; hvc #0
+    t.start_at(RAM, &[(10, 0)]);
+    let exit = step();
+    assert_eq!((exit.kind, exit.pc), (LuigiExitKind::Debug, VBAR + 0x200), "{exit:?}");
+    let st = t.state();
+    assert_eq!((st.x[10], st.elr_el1), (0, RAM + 4));
+    assert_eq!((st.esr_el1 >> 26) & 0x3F, 0x15);
+    assert_eq!(t.run().addr_or_reg, HANDLER_IMM);
+    t.finish_hvc();
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn breakpoint_brk_is_debug_and_guest_brk_is_an_exception() {
+    let t = TestVm::new();
+
+    // A BRK at an inserted breakpoint address exits to the VMM, which turns it into EXCP_DEBUG and keeps the PC.
+    t.code(RAM, &[0x9100_0400, 0x9100_0800, HVC0]); // x0 += 1; x0 += 2; hvc #0
+    t.code(RAM + 4, &[0xD420_0000]); // breakpoint: BRK #0
+    // SAFETY: valid vm, guest physical page of the patched instruction.
+    check(unsafe { luigi_vm_drop_guest_page(t.vm, RAM + 4) });
+    // SAFETY: valid vcpu handle; breakpoints are installed without single-stepping.
+    check(unsafe { luigi_vcpu_set_debug(t.vcpu, false, true) });
+    t.start_at(RAM, &[(0, 0)]);
+    let exit = t.run();
+    assert_eq!(
+        (exit.kind, exit.pc, exit.addr_or_reg),
+        (LuigiExitKind::Brk, RAM + 4, 0),
+        "{exit:?}"
+    );
+    assert_eq!(t.state().x[0], 1);
+    t.complete(0); // the VMM handled the breakpoint: resume at the same PC
+
+    // Remove the breakpoint and invalidate the page as the C shim does.
+    t.code(RAM + 4, &[0x9100_0800]); // add x0, x0, #2
+    // SAFETY: valid vm handle, vCPU stopped at the Brk exit.
+    check(unsafe { luigi_vm_drop_guest_page(t.vm, RAM) });
+    assert_eq!(t.run_to_hvc(0).x[0], 3);
+    t.finish_hvc();
+
+    // A guest BRK with debug enabled but not at a breakpoint is reinjected as a guest exception.
+    t.reset();
+    t.code(RAM, &[0xD420_00A0, HVC0]); // brk #5; hvc #0
+    t.start_at(RAM, &[]);
+    let exit = t.run();
+    assert_eq!(
+        (exit.kind, exit.pc, exit.addr_or_reg),
+        (LuigiExitKind::Brk, RAM, 5),
+        "{exit:?}"
+    );
+    t.complete(1);
+    let st = t.run_to_hvc(HANDLER_IMM);
+    assert_eq!((st.x[10] >> 26) & 0x3F, 0x3C);
+    assert_eq!(st.x[10] & 0xFFFF, 5);
+    assert_eq!(st.x[12], RAM);
+    t.finish_hvc();
+
+    // Without debug enabled the stub takes the guest exception directly, with no Brk exit.
+    t.reset();
+    // SAFETY: valid vcpu handle.
+    check(unsafe { luigi_vcpu_set_debug(t.vcpu, false, false) });
+    t.code(RAM, &[0xD420_00A0, HVC0]); // brk #5; hvc #0
+    t.start_at(RAM, &[]);
+    let st = t.run_to_hvc(HANDLER_IMM);
+    assert_eq!((st.x[10] >> 26) & 0x3F, 0x3C);
+    assert_eq!(st.x[12], RAM);
+    t.finish_hvc();
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn counter_round_trips_while_stopped_and_continues() {
+    let t = TestVm::new();
+    let set_running = |running| {
+        // SAFETY: valid vm handle, vCPU stopped.
+        check(unsafe { luigi_vm_set_clock_running(t.vm, running) });
+    };
+    let set = |v: u64| {
+        // SAFETY: valid vm handle, vCPU stopped.
+        check(unsafe { luigi_vm_set_counter(t.vm, v) });
+    };
+    let get = || {
+        let mut v = 0u64;
+        // SAFETY: valid vm handle and writable out.
+        check(unsafe { luigi_vm_get_counter(t.vm, &mut v) });
+        v
+    };
+
+    set_running(false);
+    let before = get();
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(get(), before, "the counter must stand still while stopped");
+
+    let target = 123_456_789u64;
+    set(target);
+    let got = get();
+    assert!(
+        got.abs_diff(target) <= 2,
+        "restored counter {got} differs from {target}"
+    );
+
+    set_running(true);
+    thread::sleep(Duration::from_millis(100));
+    set_running(false);
+    let after = get();
+    // 62.5 MHz: 100 ms is 6.25 M ticks.
+    assert!(
+        after > target + 3_000_000 && after < target + 30_000_000,
+        "counter did not continue from {target}: {after}"
+    );
 }

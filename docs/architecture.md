@@ -94,21 +94,39 @@ device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
 ```
 
 - The **first translation** of a block happens on the requesting vCPU's host thread, which has the lowest
-  latency. In the same request the JIT also translates up to four blocks that follow through direct branches in the
-  same page. Without this each of them would cost its own exit and start with cold host caches.
-- A **background JIT worker pool** (later, M8) retranslates hot blocks into optimized superblocks and publishes
-  them atomically. vCPUs keep running the old version meanwhile.
+  latency. The vCPU copies the block's 4 KiB guest page under the memory map's read lock, then lifts, optimizes and
+  compiles outside the JIT lock, so several vCPUs can translate in parallel. Publication takes the JIT lock, checks
+  that the service generation did not change while the page was copied (otherwise the request retries), and writes
+  the code cache, block map and that vCPU's lookup table.
+- A **background translation worker** (one thread by default; `LUIGI_JIT_THREADS` selects 0..4, 0 disables it)
+  follows the direct exits of a requested block up to 16 blocks ahead through a bounded queue of 64 jobs. Each job
+  carries the physical address, translation mode and request generation. The worker copies the page under the
+  memory map's read lock, lifts, optimizes and compiles without the JIT lock, then takes the lock only to publish
+  into the block map, not into any lookup table. It never flushes: if the page was invalidated (`drop_page`,
+  `drop_all` and `flush_all` bump the generation), or the code cache or fault table has no room, it drops the job.
+  With the worker off the requesting thread translates up to four blocks ahead synchronously in the same page.
+- **Capacity:** the EL0 code cache is 512 MiB, the EL1 one 64 MiB, the fault table 256 MiB and the block map 48 MiB. A
+  full code cache or fault table drops **all** translations, so they are sized for a parallel kernel build. The host
+  provides the memory only when it is first used.
+- **Persistent cache storage** (`luigi-vmm::pcache`): compiled entries (key, words read, x86 code, fault sites,
+  direct exits, instruction count) are stored in `<dir>/<build_id>.ltc` (directory created 0700, file 0600, opened
+  with `O_NOFOLLOW` and only if owned by the effective uid and not group/world-writable). Open maps the file,
+  parses the index and decodes/checksums entries lazily; flush writes a merged file to a same-directory temp file
+  and atomically renames it. The checksum catches accidental damage, not tampering; JIT wiring is separate.
+- A **background recompiler** (idea, not planned yet) retranslates hot blocks into optimized superblocks and publishes them
+  atomically. vCPUs keep running the old version meanwhile.
 - **Blocks** end at branches, exception-generating instructions, system register writes that change translation
   state, and guest page boundaries.
 - **Lookup:** on a miss in the per-EL lookup table, the stub walks the guest page tables and probes the shared
-  direct-mapped block map (`BlockMapEntry` in `luigi-mmu`) before taking a `TRANSLATE` exit.
+  block map (`BlockMapEntry` in `luigi-mmu`, a hash table with two slots per block) before taking a `TRANSLATE` exit.
 - **Chaining:** direct branches to translated blocks are patched to jump directly. The stub patches chain slots
   through a supervisor-only RW alias, so no exit is needed; same-page chains are never unlinked, while cross-page
   chains are recorded and unlinked when a `TLBI` covers the page they lead to or the translation state changes
   ([memory §6](memory-and-mmu.md#6-tlb-maintenance--asids)). EL0 code chains only
   inside a page, because its translations are shared between virtual addresses
   ([memory §4.5](memory-and-mmu.md)). Indirect branches (`BR`,
-  `RET`) use an inline hash lookup plus a return-address prediction stack.
+  `RET`) and EL0 jumps to other pages use an inline hash lookup in a private 32 K-entry table per EL. The stub
+  remembers which entries it filled, so emptying the table at a process switch costs no more than filling it did.
 - **Interrupt checks:** a single flag test at block entry. QEMU (via the host) sets the flag in the shared
   context block. A pending IRQ makes the stub perform arm64 exception entry to `VBAR_EL1`. The same flag also
   signals other pending work, such as TLB shootdown requests from other vCPUs, so they add no cost to the test.
@@ -126,7 +144,7 @@ hot guest registers in x86 registers within a block and writes them back at exit
 | `TRANSLATE` (lookup miss) | Host JIT |
 | `INVALIDATE` (`IC IVAU`/`IC IALLU`) | Host JIT invalidates translations by PA |
 | MMIO access to a non-RAM physical address | QEMU memory dispatch (`address_space_rw`) |
-| GIC CPU interface sysregs (`ICC_*`) | QEMU GICv3 CPU interface (fast paths: Q6, decided later) |
+| GIC CPU interface sysregs (`ICC_*`) | QEMU GICv3 CPU interface (no fast paths, see Q6) |
 | `WFI` / `WFE` | Host thread sleeps until an interrupt or event |
 | `HVC`/`SMC` PSCI calls | Luigi PSCI → QEMU (CPU on/off, reset, poweroff) |
 | Unimplemented sysreg/instruction | Logged; UNDEF injected (abort in debug builds) |
@@ -154,8 +172,8 @@ and `SVC`/`ERET`, timer reads (`CNTVCT` from the TSC), and chain patching.
 
 ## 6. Supported guest architecture (target)
 
-- **ISA:** ARMv8.0-A A64 + LSE atomics (v8.1), CRC32, AES/SHA1/SHA2/PMULL, FP16 conversions. Later: other v8.x
-  features that distributions detect at runtime (`LDAPR`, DotProd, …).
+- **ISA:** ARMv8.0-A A64 + LSE atomics (v8.1), CRC32, AES/SHA1/SHA2/PMULL, FP16 and DotProd (v8.2), LRCPC (`LDAPR`,
+  v8.3). Later: other v8.x features that distributions detect at runtime.
 - **Exception levels:** EL0 and EL1. The guest boots at EL1 (`-M virt,virtualization=off,secure=off`).
 - **MMU:** 48-bit VA (no FEAT_LVA), 4 KiB granule first, then 16/64 KiB; 8-bit ASIDs; `CSV3 = 1`.
 - **Guest RAM:** up to ~120 GiB (window physmap limit; see [memory §3.1](memory-and-mmu.md#31-the-window-identical-in-both-views)).

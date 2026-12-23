@@ -24,15 +24,17 @@ as QEMU requires for new files. It implements:
 | QEMU hook | Luigi call |
 |---|---|
 | `AccelClass::init_machine` | `luigi_vm_create()` + memory listener registration |
-| `AccelOpsClass::create_vcpu_thread` | vCPU thread → `luigi_vcpu_create()` + run loop |
+| `AccelOpsClass::create_vcpu_thread` | one thread per vCPU → `luigi_vcpu_create()` + run loop |
+| `AccelOpsClass::kick_vcpu_thread` | `cpus_kick_thread()` (SIG_IPI) + `luigi_vcpu_kick()` |
+| `AccelOpsClass::cpu_reset_hold`, `post_reset` | `luigi_vcpu_reset()` (PSCI `CPU_ON`, system reset) |
 | memory listener `region_add/del` | `luigi_mem_map()` / `luigi_mem_unmap()` |
-| memory listener `log_start/stop/sync` | `luigi_mem_set_dirty_log()` / `luigi_mem_get_dirty_log()` (framebuffers, migration) |
+| memory listener `log_start/stop/sync` | `luigi_mem_set_dirty_log()` / `luigi_mem_get_dirty_log()`: `KVM_MEM_LOG_DIRTY_PAGES` per RAM slot (snapshots, migration) |
+| memory listener `eventfd_add/del` | ioeventfd table; matching MMIO writes signal the notifier without the BQL or a dispatch |
 | VM state change handler | `luigi_vm_set_clock_running()`: the guest counter stops while the VM is paused |
 | refused MMIO, sysreg and PSCI exits | `luigi_vcpu_fail_exit()`: raises an external abort or UNDEF in the guest |
-| `cpu_synchronize_state` / `post_reset` / `post_init` | `luigi_vcpu_get_state()` / `luigi_vcpu_set_state()` ↔ `CPUARMState` |
-| IRQ/FIQ line changes from the GIC | `luigi_vcpu_set_irq()` |
-| `kick_vcpu_thread` | `luigi_vcpu_kick()` |
-| gdbstub (later) | `luigi_vcpu_set_breakpoint()`, single-step |
+| `cpu_synchronize_state` / `post_reset` / `post_init` / `pre_loadvm` | `luigi_vcpu_get_state()` / `luigi_vcpu_set_state()` ↔ `CPUARMState`; `pre_loadvm` calls `luigi_vm_flush()` |
+| IRQ/FIQ line changes from the GIC | `luigi_vcpu_set_irq()` (per vCPU) |
+| gdbstub | software breakpoints via `BRK` + `luigi_vm_drop_guest_page()`, single step via `luigi_vcpu_set_debug()`; hardware breakpoints/watchpoints return `-ENOSYS` |
 
 ## 2. C ABI (`luigi-ffi`)
 
@@ -64,18 +66,31 @@ void       luigi_vcpu_kick(LuigiVcpu *vcpu);
 `luigi_vcpu_run()` handles `TRANSLATE` and `INVALIDATE` exits internally by running the JIT, and only returns to
 QEMU for MMIO, sysreg, PSCI, WFI and shutdown.
 
+The VM is created with `max_vcpus = ms->smp.max_cpus`; each realized CPU creates its own `LuigiVcpu` in its thread.
+A vCPU thread never holds the BQL while it is in `luigi_vcpu_run()`, so memory map/unmap (which waits for other vCPUs
+to leave the VM) can run on any thread that holds the BQL. MMIO is answered without the BQL (as KVM does); sysreg
+accesses and PSCI calls run with it. Ioeventfd registrations from the memory listener are matched before the MMIO
+dispatch, so a virtio queue kick only signals the notifier.
+
+MPIDR affinity is checked at vCPU creation: with the virt board and GICv3 (clusters of 16), QEMU's `mp_affinity`
+must be `(index & 15) | ((index >> 4) << 8)`; Luigi's guest-visible `MPIDR_EL1` adds the RES1 bit 31. A mismatched
+CPU is rejected with `error_report()`.
+
 ## 3. Interrupts, GIC and timers
 
 - **GICv3** distributor and redistributors are QEMU device models (MMIO).
 - **GIC CPU interface** (`ICC_*` system registers) initially exits to QEMU's existing CPU-interface code, as `hvf`
-  does. Moving hot registers into the stub is Q6, decided later.
+  does. Moving hot registers into the stub was measured and is not worth it (Q6). `ICC_SGI1R_EL1` writes run under the BQL and raise
+  the target vCPU's IRQ line and kick; every vCPU has its own IRQ/FIQ lines.
 - **Generic timer:** implemented by Luigi. `CNTVCT_EL0`/`CNTPCT_EL0` are computed from the TSC inside the VM
   (scaled to the advertised `CNTFRQ_EL0`). The QEMU shim tracks expiry with a `QEMU_CLOCK_VIRTUAL` timer per vCPU and
   asserts the timer PPI (27 virtual, 30 physical) into QEMU's GIC. Both the counter and that clock stop while the VM is
-  paused.
-- **PSCI** (`HVC` conduit on `virt`): `CPU_ON`, `CPU_OFF`, `SYSTEM_RESET`, `SYSTEM_OFF`, `PSCI_VERSION` and `FEATURES`
-  map to QEMU's existing paths. `CPU_ON` returns NOT_SUPPORTED until M7. A call through the other conduit is UNDEFINED,
-  and a non-zero immediate returns NOT_SUPPORTED.
+  paused; `luigi_vm_set_clock_running()` is called once per VM, not per vCPU.
+- **PSCI** (`HVC` conduit on `virt`): `CPU_ON`, `CPU_OFF`, `SYSTEM_RESET`, `SYSTEM_OFF`, `PSCI_VERSION`,
+  `AFFINITY_INFO` and `FEATURES` map to QEMU's existing paths. `CPU_ON` uses `arm_set_cpu_on()` (entry point, context
+  id, target EL1, AArch64); `CPU_OFF` uses `arm_set_cpu_off()`. Both are listed in `FEATURES`. A powered-off CPU
+  waits in `qemu_process_cpu_events()`; when started, `luigi_vcpu_reset()` and `set_state` push its reset state before
+  it runs. A call through the other conduit is UNDEFINED, and a non-zero immediate returns NOT_SUPPORTED.
 
 ## 4. CPU model
 
@@ -83,6 +98,9 @@ QEMU for MMIO, sysreg, PSCI, WFI and shutdown.
   no FEAT_LVA/HAFDBS/MTE/SVE, `CTR_EL0.DIC = 0`), so guests never pick unsupported paths.
 - This is Luigi's one fixed baseline, not QEMU's TCG `max`. Every other `-cpu` model is rejected with an error. `-cpu max`
   is the default on `virt`, and `-cpu max,cntfrq=<Hz>` sets the counter frequency (default 62.5 MHz).
+- `ID_AA64PFR0_EL1.GIC = 1` advertises the GICv3 CPU interface (`ICC_*_EL1`) that Luigi forwards, so `-M virt` with
+  `-accel luigi` defaults to `gic-version=3`; an explicit `gic-version=2` is rejected at startup with an error telling
+  the user to use 3.
 - Features the host cannot accelerate are emulated in helpers or hidden, as configured.
 
 ## 5. Accelerator properties
@@ -174,11 +192,56 @@ only then start phase 2.
   https://patchew.org/QEMU/20251009075026.505715-1-pbonzini@redhat.com/20251009075026.505715-14-pbonzini@redhat.com
 - virt-manager: https://github.com/virt-manager/virt-manager (`virtinst/capabilities.py`, `virtManager/createvm.py`)
 
-## 7. Compatibility checklist
+## 7. Snapshots, migration and gdbstub (M9)
 
-- [ ] Boots UEFI (EDK2 `QEMU_EFI.fd`) and direct `-kernel` Linux
+**Snapshots / loadvm.** `LuigiVcpuState` carries every guest register Luigi keeps in `VcpuPrivState` and `Context`,
+including `CNTVOFF_EL2` and the timer control/compare values. QEMU's CPU vmstate carries the rest of `CPUARMState`,
+PSCI `power_state`, `CPUState::halted` and pending interrupt lines; `luigi-cpu-extra` carries `AMAIR_EL1` and
+`AFSR{0,1}_EL1` (which QEMU models as constant zero). `luigi-vtimer` saves `CNTPCT_EL0` on pause and restores it on
+load, and timers are re-armed when the VM resumes, so guest time does not jump. `synchronize_pre_loadvm` calls
+`luigi_vm_flush()`: it drops translated code, the block map, lookup tables, chains, shadow page tables, soft TLB and
+clears the exclusive monitor before any vCPU resumes. Limits: verified in KVM/QEMU only by the commands below;
+both sides must use the same Luigi ABI/QEMU build/CPU baseline and `cntfrq`.
+
+**Migration / dirty log.** The memory listener enables `KVM_MEM_LOG_DIRTY_PAGES` on each mapped RAM slot.
+Translated code and the stub write guest RAM through KVM's EPT/NPT mappings, so KVM logs those writes; QEMU device
+or host writes mark QEMU's dirty bitmap directly. `luigi_mem_get_dirty_log()` requires the exact mapped range (a
+short buffer or wrong range is refused, and the shim marks the whole slot dirty on error rather than losing pages).
+Limits: only same-build live migration is supported; postcopy and multifd are untested. Use `-accel luigi` on both
+ends and give both the same `-smp`, RAM layout and devices. Do not migrate to TCG or KVM.
+
+**gdbstub.** `-s -S` uses the generic QEMU gdbstub with `supports_guest_debug`; software breakpoints (`Z0`) write
+`BRK #0` into guest memory after synchronizing `CPUARMState`, invalidate the translated page (falling back to a full
+flush if the current translation regime cannot map the address) and restore the saved word on removal. A `BRK`
+exit at an inserted breakpoint becomes `EXCP_DEBUG`; any other `BRK` is reinjected as the guest's Breakpoint
+exception. Single step advertises only `SSTEP_ENABLE` (interrupts/timers may still be taken): the stub resolves one
+uncached instruction with `max_insns=1`, no lookup/chaining, and stops with a precise PC after that instruction or
+its synchronous exception. Hardware breakpoints/watchpoints return `-ENOSYS`; breakpoints are per virtual address
+in the current translation regime, not per ASID.
+
+**Commands to verify (with `/dev/kvm`):**
+
+```sh
+CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 nice cargo test -p luigi-ffi --offline --test external_vmm_kvm -- --ignored
+CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 nice cargo xtask test --kvm
+# snapshot: boot, savevm s1, run some guest work, loadvm s1, check guest output/time
+target/qemu-build/qemu-system-aarch64 -M virt,gic-version=3,virtualization=off,secure=off \
+  -accel luigi -cpu max -smp 4 -m 1G -kernel target/linux/vmlinuz-virt \
+  -initrd target/linux/initramfs-virt -append "console=ttyAMA0" \
+  -monitor unix:/tmp/luigi-mon,server,nowait -serial mon:stdio
+# in the monitor: savevm s1; (continue guest); loadvm s1; info status
+# gdbstub: break and single-step, then check a guest BRK still traps
+target/qemu-build/qemu-system-aarch64 -M virt,gic-version=3,virtualization=off,secure=off \
+  -accel luigi -cpu max -smp 1 -m 512M -kernel target/linux/vmlinuz-virt \
+  -initrd target/linux/initramfs-virt -append "console=ttyAMA0" -serial none -S -s
+# gdb-multiarch: target remote :1234; b *0x...; c; si; z0 ...
+```
+
+## 8. Compatibility checklist
+
+- [x] Boots UEFI (EDK2 `edk2-aarch64-code.fd`/`edk2-arm-vars.fd` pflash) and direct `-kernel` Linux
 - [ ] virtio-blk, virtio-net, virtio-gpu, virtio-rng, virtio-console over PCIe and MMIO
 - [ ] `-smp N`, CPU hotplug (later)
-- [ ] `savevm`/`loadvm`, live migration between Luigi hosts (later)
-- [ ] QEMU gdbstub (`-s`) (later)
-- [ ] libvirt/virt-manager via phase 1 (`LUIGI_REPLACE_TCG`)
+- [x] `savevm`/`loadvm` and live migration between two Luigi processes on one host (2 vCPUs under load; not tested between hosts)
+- [x] QEMU gdbstub (`-s`): software breakpoints and single step (1 vCPU); hardware breakpoints return `-ENOSYS`
+- [x] libvirt via phase 1 (`LUIGI_REPLACE_TCG`): `cargo xtask libvirt test`; the virt-manager GUI itself is not tested

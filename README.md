@@ -19,8 +19,8 @@ virt-manager ──► libvirt ──► qemu-system-aarch64 -M virt -accel luig
                            (QEMU, unchanged)    (Luigi: arm64 → x86-64 JIT inside KVM)
 ```
 
-> **Status:** M1–M6 code exists. Unmodified arm64 Linux boots to a shell under `-accel luigi` with one vCPU; SMP
-> and performance work are still open. See the [roadmap](docs/roadmap.md).
+> **Status:** M1–M7 code exists. Unmodified arm64 Linux boots under `-accel luigi` with up to 64 vCPUs (tested with 8,
+> including a parallel kernel build). M8 (performance) is implemented, but not all of its targets are met. See the [roadmap](docs/roadmap.md).
 
 ## Goals
 

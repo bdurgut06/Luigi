@@ -1,4 +1,4 @@
-//! Dynamic guest physical memory map for [`crate::ExternalMachine`].
+//! Dynamic guest physical memory map shared by the external VMM's vCPUs.
 
 use luigi_mmu::proto::MAX_RAM_REGIONS;
 use luigi_mmu::views::{PHYSMAP_MAX_SIZE, RAM_GPA_BASE};
@@ -36,6 +36,10 @@ impl MemMap {
 
     pub fn regions(&self) -> &[MappedRegion] {
         &self.regions
+    }
+
+    pub fn regions_mut(&mut self) -> &mut [MappedRegion] {
+        &mut self.regions
     }
 
     /// Allocates a non-overlapping `(slot, x86_gpa)` for a new region and inserts it.
@@ -81,13 +85,6 @@ impl MemMap {
         };
         self.regions.push(region);
         Ok(region)
-    }
-
-    /// Finds the region matching `(guest_pa, size)` exactly.
-    pub fn find_mut(&mut self, guest_pa: u64, size: u64) -> Option<&mut MappedRegion> {
-        self.regions
-            .iter_mut()
-            .find(|r| r.guest_pa == guest_pa && r.size == size)
     }
 
     /// Removes the region matching `(guest_pa, size)` (or matching `guest_pa` if `size == 0`).
@@ -151,15 +148,26 @@ impl Default for MemMap {
 impl PhysReader for MemMap {
     fn read_u64(&self, pa: u64) -> Option<u64> {
         let p = self.lookup_ptr(pa, 8)?;
-        // SAFETY: `lookup_ptr` verified `[pa, pa + 8)` lies inside a mapped host region.
-        Some(unsafe { p.cast::<u64>().read_unaligned() })
+        if (pa & 7) == 0 {
+            // SAFETY: aligned and verified inside a mapped host region; volatile so another vCPU's concurrent
+            // page-table write is observed as a single load.
+            Some(unsafe { p.cast::<u64>().read_volatile() })
+        } else {
+            // SAFETY: `lookup_ptr` verified `[pa, pa + 8)` lies inside a mapped host region.
+            Some(unsafe { p.cast::<u64>().read_unaligned() })
+        }
     }
 }
 
 impl PhysMem for MemMap {
     fn read_u32(&self, pa: u64) -> Option<u32> {
         let p = self.lookup_ptr(pa, 4)?;
-        // SAFETY: `lookup_ptr` verified `[pa, pa + 4)` lies inside a mapped host region.
-        Some(unsafe { p.cast::<u32>().read_unaligned() })
+        if (pa & 3) == 0 {
+            // SAFETY: aligned and verified inside a mapped host region; volatile for concurrent guest writes.
+            Some(unsafe { p.cast::<u32>().read_volatile() })
+        } else {
+            // SAFETY: `lookup_ptr` verified `[pa, pa + 4)` lies inside a mapped host region.
+            Some(unsafe { p.cast::<u32>().read_unaligned() })
+        }
     }
 }

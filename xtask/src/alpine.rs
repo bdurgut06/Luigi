@@ -10,13 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::linux::{Console, Disk, END_TAG, find_end_marker};
+use crate::linux::{Console, Disk, END_TAG, SpawnOptions, find_end_marker};
 use crate::{Result, run_tool};
 
 const ISO: &str = "alpine-virt-3.21.10-aarch64.iso";
 const ISO_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64";
 const ISO_SHA256: &str = "119f78d3e6cb1412dc47acdb05c9b0b75147b4234b2b9d63a000eeb98bea4220";
-const APPEND: &str = "console=ttyAMA0 modules=loop,squashfs,sd-mod,usb-storage quiet";
+pub(crate) const APPEND: &str = "console=ttyAMA0 modules=loop,squashfs,sd-mod,usb-storage quiet";
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -28,11 +28,13 @@ const PROMPT_MARKER: &[u8] = b"\x1b]luigi\x07";
 /// Busybox prompt escapes that print `PROMPT_MARKER`. Typing this does not echo the marker itself.
 const SET_PROMPT: &str = r"PS1='\[\e]luigi\a\]\h:\w\$ '";
 
-pub const USAGE: &str = "usage: cargo xtask alpine [--accel <luigi|tcg>] [-c COMMAND]...";
+pub const USAGE: &str = "usage: cargo xtask alpine [--accel <luigi|tcg>] [--smp N] [--memory MIB] [-c COMMAND]...";
 
 #[derive(Debug)]
 pub struct Args {
     accel: String,
+    smp: u32,
+    memory_mib: u64,
     /// Commands to time; empty means an interactive shell.
     commands: Vec<String>,
 }
@@ -40,12 +42,16 @@ pub struct Args {
 pub fn parse(args: &[String]) -> Result<Args> {
     let mut out = Args {
         accel: "luigi".into(),
+        smp: 1,
+        memory_mib: 512,
         commands: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match (arg.as_str(), it.next()) {
             ("--accel", Some(accel)) if matches!(accel.as_str(), "luigi" | "tcg") => out.accel.clone_from(accel),
+            ("--smp", Some(n)) => out.smp = crate::parse_smp(n)?,
+            ("--memory", Some(m)) => out.memory_mib = crate::parse_memory_mib(m)?,
             // The command is typed into the guest's line editor, where Tab, Escape or a newline would act as keys.
             ("-c", Some(cmd)) if cmd.chars().any(char::is_control) => {
                 return Err(format!(
@@ -59,8 +65,31 @@ pub fn parse(args: &[String]) -> Result<Args> {
     Ok(out)
 }
 
+fn verify_sha256(path: &Path, expected: &str) -> Result {
+    let output = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("cannot run sha256sum: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "sha256sum failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let actual = stdout.split_whitespace().next().unwrap_or("");
+    if actual != expected {
+        return Err(format!(
+            "{} has SHA-256 `{actual}`, expected {expected}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Downloads the ISO if needed and returns the paths of the ISO, the kernel and the initramfs.
-fn fetch(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
+pub(crate) fn fetch(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
     let iso = dir.join(ISO);
     let files = ["boot/vmlinuz-virt", "boot/initramfs-virt"];
     if !iso.is_file() {
@@ -72,18 +101,7 @@ fn fetch(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
                 .arg(&part)
                 .arg(format!("{ISO_URL}/{ISO}")),
         )?;
-        let output = Command::new("sha256sum")
-            .arg(&part)
-            .output()
-            .map_err(|e| format!("cannot run sha256sum: {e}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let actual = stdout.split_whitespace().next().unwrap_or("");
-        if actual != ISO_SHA256 {
-            return Err(format!(
-                "{} has SHA-256 `{actual}`, expected {ISO_SHA256}",
-                part.display()
-            ));
-        }
+        verify_sha256(&part, ISO_SHA256)?;
         run_tool(
             Command::new("bsdtar")
                 .arg("-C")
@@ -95,6 +113,8 @@ fn fetch(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
         // Last, so that an ISO in place means that everything is.
         std::fs::rename(&part, &iso).map_err(|e| format!("cannot rename {}: {e}", part.display()))?;
     }
+    // An ISO cached by an earlier run must still match the pinned hash.
+    verify_sha256(&iso, ISO_SHA256)?;
     Ok((iso, dir.join(files[0]), dir.join(files[1])))
 }
 
@@ -102,10 +122,10 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-struct Outcome {
-    output: String,
-    status: i32,
-    elapsed: Duration,
+pub(crate) struct Outcome {
+    pub output: String,
+    pub status: i32,
+    pub elapsed: Duration,
 }
 
 /// Types `cmd` at the guest's shell prompt and measures, on the host clock, how long it runs.
@@ -127,12 +147,12 @@ fn run(console: &mut Console, cmd: &str, timeout: Duration) -> Result<Outcome> {
 }
 
 /// Like `run`, but isolated from the login shell: a syntax error, `exit` or reading stdin cannot stall it.
-fn run_isolated(console: &mut Console, cmd: &str, timeout: Duration) -> Result<Outcome> {
+pub(crate) fn run_isolated(console: &mut Console, cmd: &str, timeout: Duration) -> Result<Outcome> {
     run(console, &format!("(eval {}) </dev/null", sh_quote(cmd)), timeout)
 }
 
 /// Logs in and brings up the network and the online package repositories, so that `apk add` works.
-fn log_in(console: &mut Console) -> Result {
+pub(crate) fn log_in(console: &mut Console) -> Result {
     let login = console.wait_for(0, "localhost login:", BOOT_TIMEOUT)?;
     println!("\n\nlogin prompt after {:.2?}", console.start.elapsed());
     console.echo = false;
@@ -291,12 +311,14 @@ fn interact(mut console: Console) -> Result {
     }
 }
 
-pub fn alpine(target_dir: &Path, args: &Args) -> Result {
-    if args.commands.is_empty() && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
-        return Err(format!(
-            "the interactive shell needs a terminal; use `-c COMMAND`\n{USAGE}"
-        ));
-    }
+/// Boots the Alpine live system into a logged-in shell with network and repositories ready.
+pub(crate) fn boot(
+    target_dir: &Path,
+    accel: &str,
+    smp: u32,
+    memory_mib: u64,
+    extra_disks: &[&Path],
+) -> Result<Console> {
     let qemu = target_dir.join("qemu-build").join("qemu-system-aarch64");
     if !qemu.is_file() {
         return Err(format!(
@@ -306,10 +328,35 @@ pub fn alpine(target_dir: &Path, args: &Args) -> Result {
     }
     let (iso, kernel, initrd) = fetch(&target_dir.join("alpine"))?;
 
-    println!("booting Alpine with -accel {}", args.accel);
-    let disk = Some(Disk::ReadOnly(&iso));
-    let mut console = Console::spawn(&qemu, &kernel, &initrd, &args.accel, APPEND, disk)?;
+    println!("booting Alpine with -accel {accel}, -smp {smp}, {memory_mib} MiB");
+    let mut disks = Vec::with_capacity(1 + extra_disks.len());
+    disks.push(Disk::ReadOnly(&iso));
+    disks.extend(extra_disks.iter().copied().map(Disk::ReadOnly));
+    let mut console = Console::spawn(
+        &qemu,
+        SpawnOptions {
+            kernel: Some(&kernel),
+            initrd: Some(&initrd),
+            firmware: None,
+            accel,
+            append: APPEND,
+            smp,
+            memory_mib,
+            disks,
+            rng: false,
+        },
+    )?;
     log_in(&mut console)?;
+    Ok(console)
+}
+
+pub fn alpine(target_dir: &Path, args: &Args) -> Result {
+    if args.commands.is_empty() && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        return Err(format!(
+            "the interactive shell needs a terminal; use `-c COMMAND`\n{USAGE}"
+        ));
+    }
+    let console = boot(target_dir, &args.accel, args.smp, args.memory_mib, &[])?;
     if args.commands.is_empty() {
         interact(console)
     } else {
@@ -334,8 +381,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_smp_and_memory() {
+        let parsed = parse(&args(&["--smp", "4", "--memory", "4096"])).unwrap();
+        assert_eq!(parsed.smp, 4);
+        assert_eq!(parsed.memory_mib, 4096);
+        let default = parse(&[]).unwrap();
+        assert_eq!(default.smp, 1);
+        assert_eq!(default.memory_mib, 512);
+    }
+
+    #[test]
     fn rejects_bad_arguments() {
-        for bad in [&["-c"][..], &["--accel", "kvm"], &["ls"], &["-c", "a\nb"]] {
+        for bad in [
+            &["-c"][..],
+            &["--accel", "kvm"],
+            &["ls"],
+            &["-c", "a\nb"],
+            &["--smp", "0"],
+            &["--smp", "65"],
+            &["--memory", "0"],
+        ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
     }

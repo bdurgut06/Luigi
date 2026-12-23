@@ -41,6 +41,10 @@ cargo xtask linux-boot [--accel <luigi|tcg>]
                                   # boots Alpine arm64 Linux on -accel luigi (default) or TCG; checks M6 steps
 cargo xtask alpine [--accel <luigi|tcg>] [-c COMMAND]...
                                   # boots the full Alpine arm64 system and times commands in it
+cargo xtask uefi-boot [--accel <luigi|tcg>] [--smp N] [--memory MIB]
+                                  # boots the Alpine ISO through EDK2 UEFI pflash; checks /sys/firmware/efi and dmesg
+cargo xtask install <alpine|debian|fedora> [--accel <luigi|tcg>] [--smp N] [--memory MIB] [--disk-gb N] [--keep]
+                                  # unattended UEFI install onto a fresh qcow2 disk, then boots the installed disk
 cargo xtask gen-vectors           # regenerate tests/a64/vectors.txt (llvm-mc, clang, qemu-aarch64)
 cargo xtask fuzz-decoder [N]      # compare the decoder with llvm-mc on N random words
 cargo run --release -p luigi-jit --example translate_bench -- IMAGE [BLOCKS]
@@ -72,6 +76,22 @@ downloads into `target/alpine`. Without `-c` it opens a root shell and prints th
 after it; `poweroff` ends the session. With `-c COMMAND` (repeatable) it runs each command in its own subshell,
 prints a table of times and exits. Times are measured on the host. The root filesystem is in RAM, so changes are
 lost at poweroff.
+
+`cargo xtask uefi-boot [--accel <luigi|tcg>] [--smp N] [--memory MIB]` boots the Alpine ISO through EDK2 UEFI
+pflash firmware, unpacking `edk2-aarch64-code.fd` and `edk2-arm-vars.fd` from `target/qemu-src/pc-bios` into
+`target/firmware` and copying a fresh variable store on first use. It waits for `login:`, logs in as root, verifies
+`/sys/firmware/efi` exists and `dmesg` has no `BUG:`/`Oops`/`panic`, powers off and prints PASS with the elapsed time.
+
+`cargo xtask install <alpine|debian|fedora>` performs an unattended arm64 install onto a fresh qcow2 disk under
+`target/install/<distro>/` through UEFI firmware, with a virtio-blk disk, virtio-net user networking, virtio-rng and
+the serial console. Alpine uses `setup-alpine` and `setup-disk`; Debian boots the netinst kernel/initrd with an extra
+cpio preseed appended; Fedora uses a kickstart on an `OEMDRV` disk image. After the installer reboots, the disk is
+booted again without the ISO, the serial console logs in as root (`luigi`) and runs `uname -m`, `/etc/os-release` and
+`systemctl is-system-running || rc-status`, then the command prints PASS with install and boot times. Each boot
+writes `target/install/<distro>/{install,boot}.log`; failures print the last 40 serial lines and the log path.
+`--keep` leaves the installed qcow2 disk and EFI variable store in place. Downloads (Debian SHA256SUMS, Fedora
+release/CHECKSUM, Alpine's pinned ISO) are always verified with SHA-256. Creating the Fedora kickstart image needs
+one of mtools (`mformat`/`mcopy`), `xorriso`, `genisoimage` or `bsdtar`; Debian and Alpine extraction need `bsdtar`.
 
 `.github/workflows/ci.yml` has a `kvm` job that runs `cargo xtask test --kvm`; `cargo xtask qemu` and
 `cargo xtask linux-boot` are not run in CI, only by hand.
@@ -106,9 +126,20 @@ Correctness is the hardest part of an emulator, so testing is layered:
 | Encoder | Round-trip encode → disassemble | `iced-x86` |
 | Differential | Random instruction streams, compare full register state after each block | QEMU TCG (`qemu-aarch64`), arm64 hardware runners in CI |
 | System | `kvm-unit-tests` (arm), custom bare-metal tests via `luigi-harness` | Expected output |
+| SMP | `cargo xtask linux-boot --smp N` CPU online/`/proc/interrupts` checks; `cargo xtask guest-build --smp N --jobs J` parallel kernel build in the guest | Expected CPUs online, `arch/arm64/boot/Image` built, guest `dmesg` clean |
 | Integration | Boot Linux (buildroot, Debian, Alpine) on `-M virt`, run LTP subsets | Boot to shell, test pass rates |
 | Tiers (planned) | Whole suite with `LUIGI_HOST_TIER=v3` and `v4` | Bit-identical results |
 | Fuzzing | `cargo fuzz` on decoder, IR verifier, optimization passes (optimized ≡ unoptimized) | Interpreter equivalence |
+
+`cargo xtask test --kvm` builds every workspace test binary once (`cargo test --no-run --message-format=json`)
+and runs the binaries in parallel, so the slow KVM suites do not wait for one another. Only artifacts with
+`profile.test=true` are test binaries; a bin's plain executable (built for integration tests) has
+`target.test=true` but must not run. KVM targets are run with
+`--ignored`: `luigi-vmm`'s `m3_kvm`, `luigi-harness`'s `m4_system`, and every test binary of `luigi-ffi` (which
+includes `smp_kvm`). The output of each failed binary is printed in full. `linux-boot` accepts `--smp N` (1–64) and
+`--memory MIB`; with `--smp N` it checks `/sys/devices/system/cpu/online` and `/proc/interrupts` during the first
+boot. The M7 parallel kernel build is a separate, long-running command (`cargo xtask guest-build`) because it needs
+network access in the guest to install the build packages and a downloaded kernel tarball in `target/kernel/`.
 
 ## 4. Debugging aids
 
@@ -116,8 +147,33 @@ Correctness is the hardest part of an emulator, so testing is layered:
   the x86 code generated for an IR text file. The JIT differential test shrinks a failing instruction sequence
   and prints its IR. `luigi-harness run --interp/--no-opt/--no-chain/--regs` isolate a stage. Under QEMU, use
   `-accel luigi,max-insns=1,opt=off,max-regs=N`.
+- `LUIGI_DUMP_A64="8b2140e4 2a0103ee" [LUIGI_EL=0|1] cargo test -p luigi-jit --test dump -- --nocapture` prints the IR
+  and the x86 code for arm64 instruction words, for example those of a hot block from a block profile.
 - In-VM **trace ring buffer** in `VcpuPrivState`, drained by the host (`luigi-harness run --kvm --trace`); the
   stub has no direct I/O. Automatic flush on exit or crash is planned.
+- **Profiling maps**: `LUIGI_PERF_MAP=1` writes `/tmp/perf-<pid>.map` (hosted mode, e.g. `luigi-harness`:
+  `perf report` attributes samples in translated blocks) and a guest kallsyms file
+  `/tmp/luigi-guest-<pid>.kallsyms` (`LUIGI_PERF_GUEST=path` selects another path, `0` disables it). The
+  kallsyms file contains the stub ELF's function symbols plus one `el0_<guest pc>` / `el1_<guest pc>` symbol per
+  translated block at its code-cache VA. In a KVM guest the translated code runs at guest VAs, not host
+  addresses, so use `perf kvm --guest --guestkallsyms=<file> report` (and `--guestmodules` if a stub module is
+  split out); the host perf map is not used there. Both files are buffered and flushed every 2048 lines and at
+  VM shutdown. A code-cache reset truncates and rewrites the file for the new generation, because the old host
+  addresses are reused; samples from before a reset are no longer symbolized.
+- **Block profile**: `LUIGI_BLOCK_PROFILE=/tmp/blocks.txt` adds a plain `inc qword [counter]` at the entry of
+  every translated block (`Config::counter`) and writes a report at VM shutdown: totals (executed blocks,
+  executed guest instructions, average block length, shares of the top 10/100/1000) and the top 200 blocks by
+  execution count times guest instructions, with PC, EL, count, guest instruction count, host bytes and A64
+  words. Counters live in a 16 MiB region at `views::PROFILE_VA_BASE` (`U=1, RW, NX`, KVM GPA
+  `views::PROFILE_GPA_BASE`, slot 300) mapped only when profiling is on; ring-3 EL0 code can write it only
+  through the generated increment. Increments are non-atomic, so counts can be slightly low with several vCPUs.
+  There are 2 M counter slots (one per translation since VM start; after a code-cache reset new blocks get new
+  slots, and translations beyond 2 M are uncounted).
+- **Exit statistics**: `LUIGI_STATS=1` prints at VM shutdown to stderr: exits by `ExitCmd` (per vCPU), SysReg
+  exits per system-register encoding (GIC `ICC_*` marked), MMIO exits per 4 KiB page, blocks translated, host
+  time in translation, average translation time per block, guest instructions per block, host bytes per guest
+  instruction, capacity flushes, invalidations, and stub block-map hits/misses. Counting is skipped entirely
+  when off.
 - Planned: `LUIGI_LOG=trace` with per-subsystem filters (`jit`, `mmu`, `exit`, `exc`); `LUIGI_DUMP=ir,opt,asm`
   to dump guest code, IR before and after passes, and generated x86 for each block; `LUIGI_NO_CHAIN=1`,
   `LUIGI_OPT=0`, `LUIGI_SINGLE_STEP=1` (use `--no-chain`/`--no-opt` or QEMU `opt=off` today); lockstep mode
@@ -146,3 +202,16 @@ Correctness is the hardest part of an emulator, so testing is layered:
 | Micro-benchmarks: indirect branches, atomics, TLB-heavy | Specific subsystems |
 
 All benchmarks compare against **QEMU TCG on the same host and machine configuration**.
+
+`cargo xtask guest-bench [--accel <luigi|tcg|both>] [--smp N] [--only NAME,...]` automates that comparison. It boots
+the Alpine guest once per accelerator, sequentially, installs the guest tools with `apk add`, and runs each
+workload three times, reporting the median in a Markdown table with the Luigi/TCG ratio. Workloads are CoreMark
+(compiled with `gcc -O2` in the guest from the source on the second read-only disk, reporting iterations per
+second), sqlite3 (300k rows in one transaction, index and aggregates, in memory), `gzip -6`, `gunzip`, `xz -1`,
+`zstd -3` of a 32 MiB tar of `/usr`, `sha256sum`, `awk` floating point, 1000 fork+exec of `/bin/true`, and a shell
+loop. A failed workload appears as `failed: ...` in its row and the remaining workloads still run.
+`cargo xtask guest-build [--accel <luigi|tcg>] [--smp N] [--jobs J]` boots the same guest with 6 GiB and runs the
+M7 parallel arm64 kernel build (`linux-6.12.13`, pinned by `KERNEL_SHA256` in `xtask/src/guest.rs`), checking the
+resulting `Image` and that `dmesg` has no `BUG`/`Oops`/RCU stall/soft lockup/`WARNING` lines. The first run
+downloads the kernel tarball into `target/kernel/`; if the pinned hash is empty the command prints the actual hash
+and refuses to continue.

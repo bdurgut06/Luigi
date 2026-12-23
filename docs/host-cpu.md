@@ -33,43 +33,49 @@ Note: `PDEP`/`PEXT` are avoided on AMD Zen 1/2 (microcoded, slow). The backend c
 
 ## 2. Optimization tier: x86-64-v4 (AVX-512)
 
-Selected automatically when the host supports AVX-512 F/BW/CD/DQ/VL and AVX-512 is not penalized (no heavy
-frequency drop; Zen 4+, Ice Lake+, Sapphire Rapids).
+Selected automatically when the host supports AVX-512 F/BW/CD/DQ/VL with its XCR0 state. The v4 tier adds
+EVEX.128 encodings only for operations that have no VEX.128 form. Vector registers stay at 16 on every tier
+(`xmm0`–`xmm15`; `xmm0` is scratch and the implicit `sha256rnds2` operand, the cache holds guest V registers in
+`xmm1`–`xmm15`), so FP cold stubs keep saving 16 registers.
 
-| Gain | How |
+| EVEX-only lowering (v4) | How |
 |---|---|
-| **All 32 arm64 V registers in host registers** | `xmm0–xmm31` (EVEX) let the allocator pin V0–V31, removing spills in SIMD-heavy loops |
-| Bit-select ops (`BSL`, `BIT`, `BIF`, `EOR3`, `BCAX`) | One `vpternlogq` each |
-| IEEE `FMIN`/`FMAX`/`FMINNM`/`FMAXNM` | `vrangeps/pd` instead of compare+blend fixups |
-| NaN / special-value fixups | `vfixupimm`, `vfpclass` |
-| Lane predication & narrowing (`XTN`, `SQXTN`, `UQXTN`) | Masked ops, `vpmov[s,us]*` saturating narrows |
-| Opmask registers `k0–k7` | Compare results without consuming vector registers |
-| Wider unrolled helpers | 512-bit `memcpy`/`DC ZVA`/checksum helpers |
+| Bit-select patterns (`BSL`, `BIT`, `BIF`, `BIC`, `ORN`) | one `vpternlogq` (or legacy/VEX sequence on v3) |
+| Integer compares into masks | `vpcmp`/`vptestm` + `vpmovm2*` (VEX compares on v3) |
+| `ABS` on 64-bit lanes | `vpabsq` (VEX sign-mask sequence on v3) |
+| 64-bit arithmetic shift and 64-bit `SSHL`/`USHL` | `vpsraq`, `vpsllvq`/`vpsrlvq`/`vpsravq` (AVX2 sequence or helper on v3) |
+| Byte/word variable shifts | `vpsllvw`/`vpsrlvw`/`vpsravw` with `vpcmp` counts |
+| SHA-1 lane rotate | `vprold` |
+| Two-register `TBL`/`TBX` (AVX-512 VBMI) | `vpermi2b` with a valid-index mask |
+| `CNT` (AVX-512 BITALG) | `vpopcntb` (nibble `pshufb` lookup otherwise) |
 
-AVX-512 use inside the VM needs the stub to enable the matching XCR0 state (opmask, ZMM) and the VM's CPUID to
-pass the host features through. `luigi-vmm` sets both up.
+Every other inline vector operation uses VEX.128 three-operand encodings when AVX2 is present (both v3 and v4),
+and legacy SSE encodings when it is not. AVX-512 use inside the VM needs the stub to enable XCR0 bits 5–7
+(opmask, ZMM_Hi256, Hi16_ZMM) and the VM's CPUID to pass the host features through; `luigi-vmm` sets both up.
+Without those XCR0 bits any EVEX instruction faults inside the VM.
 
 ## 3. Optional extensions (detected individually)
 
 | Extension | Used for |
 |---|---|
-| AES-NI, PCLMULQDQ | `AESE/AESD/AESMC/AESIMC` (with key-order adaptation), `PMULL/PMULL2`, `CRC32` |
-| VAES, VPCLMULQDQ | Wider crypto helpers on v4 |
+| AES-NI, PCLMULQDQ | `AESE/AESD/AESMC/AESIMC` (with key-order adaptation, legacy SSE), `PMULL/PMULL2` (legacy `pclmulqdq`), `CRC32` |
 | SHA-NI | `SHA1*`, `SHA256*` (not part of any x86-64 level) |
-| GFNI | `RBIT` (bit reversal per byte via `gf2p8affineqb`) and some AdvSIMD bit ops |
-| AVX-512 VBMI / VBMI2 | `TBL`/`TBX` via `vpermb`/`vpermt2b`, compress/expand |
-| AVX-512 FP16 | Native half-precision arithmetic (FEAT_FP16) |
+| AVX-512 VBMI | Two-register `TBL`/`TBX` via `vpermi2b` on v4 |
+| AVX-512 BITALG | `CNT` via `vpopcntb` on v4 |
+| VAES, VPCLMULQDQ, GFNI | Detected in `HostFeatures`; no inline lowering uses them yet |
+| AVX-512 FP16 | Not used (half-precision still goes through helpers) |
 
 ## 4. Tier selection
 
 ```
 startup:
-  cpuid → HostFeatures { level: V3 | V4, ext: bitflags }
+  cpuid/xgetbv → HostFeatures { avx2, bmi, avx512, gfni, vaes, vpclmulqdq, avx512_vbmi, avx512_bitalg, aes, pclmulqdq, sha }
   if level < V3 → error
-  backend = IselRules::for(level, ext)    // immutable for the VM's lifetime
+  backend uses one tier for the VM's lifetime
 ```
 
 - All translated code in a VM uses one tier (no mixing). This simplifies the code cache and register conventions.
-- Override for testing: `LUIGI_HOST_TIER=v3` forces the baseline on v4 hosts. CI runs the full test suite on both
-  tiers (v4 tier also under Intel SDE if no AVX-512 hardware is available).
+- `LUIGI_HOST_TIER` is read once: `v3` forces the baseline on v4 hosts, `v4` requires AVX-512 F/BW/DQ/VL/CD; a v4
+  request on a host without them is reported as a VM-creation error. Unset selects the best the host supports.
+- Tests run v3 and, when the host supports it, v4 in the same test process by passing the tier explicitly.
 - Every v4/extension lowering must have a v3 equivalent tested for **bit-identical** results.
