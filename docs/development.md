@@ -36,7 +36,7 @@ cargo xtask build [--release]     # builds host crates, stub image and luigi.h
 cargo xtask qemu [--release]      # builds qemu-system-aarch64 from target/qemu-src with accel/luigi
 cargo test                        # unit tests (host only, no KVM needed)
 cargo xtask test --kvm            # host tests + KVM integration suites (needs /dev/kvm, clang, lld)
-cargo xtask ci                    # everything CI runs: fmt, clippy, tests, build
+cargo xtask ci                    # fmt, clippy, tests, build; run before every push
 cargo xtask linux-boot [--accel <luigi|tcg>]
                                   # boots Alpine arm64 Linux on -accel luigi (default) or TCG; checks M6 steps
 cargo xtask alpine [--accel <luigi|tcg>] [-c COMMAND]...
@@ -93,8 +93,14 @@ writes `target/install/<distro>/{install,boot}.log`; failures print the last 40 
 release/CHECKSUM, Alpine's pinned ISO) are always verified with SHA-256. Creating the Fedora kickstart image needs
 one of mtools (`mformat`/`mcopy`), `xorriso`, `genisoimage` or `bsdtar`; Debian and Alpine extraction need `bsdtar`.
 
-`.github/workflows/ci.yml` has a `kvm` job that runs `cargo xtask test --kvm`; `cargo xtask qemu` and
-`cargo xtask linux-boot` are not run in CI, only by hand.
+**There is no hosted CI.** The GitHub Actions workflow was removed on 2026-12-24 to save credits, so nothing checks a push
+or a pull request. Run these on a machine with `/dev/kvm` before you push or merge:
+
+```sh
+cargo xtask ci
+cargo xtask test --kvm
+cargo xtask qemu --release && cargo xtask linux-boot --smp 4   # after changes to the VMM, stub, JIT or QEMU patch
+```
 
 `cargo xtask build` writes the stub image to `target/luigi/<profile>/luigi-stub.elf` and the C header to
 `target/luigi/include/luigi.h`; `libluigi.so` / `libluigi.a` are in Cargo's usual `target/<profile>/`.
@@ -124,7 +130,7 @@ Correctness is the hardest part of an emulator, so testing is layered:
 | Address views | Exhaustive/property tests of the kernel- and user-view transforms (window unreachable, holes non-canonical) | Reference model in Rust |
 | Permissions | Generated page tables × every AP/XN/PAN/EL combination through `luigi-mmu` | Arm ARM pseudocode model |
 | Encoder | Round-trip encode → disassemble | `iced-x86` |
-| Differential | Random instruction streams, compare full register state after each block | QEMU TCG (`qemu-aarch64`), arm64 hardware runners in CI |
+| Differential | Random instruction streams, compare full register state after each block | QEMU TCG (`qemu-aarch64`), arm64 hardware |
 | System | `kvm-unit-tests` (arm), custom bare-metal tests via `luigi-harness` | Expected output |
 | SMP | `cargo xtask linux-boot --smp N` CPU online/`/proc/interrupts` checks; `cargo xtask guest-build --smp N --jobs J` parallel kernel build in the guest | Expected CPUs online, `arch/arm64/boot/Image` built, guest `dmesg` clean |
 | Integration | Boot Linux (buildroot, Debian, Alpine) on `-M virt`, run LTP subsets | Boot to shell, test pass rates |
@@ -187,7 +193,7 @@ network access in the guest to install the build packages and a downloaded kerne
 - No panics across FFI. Fallible APIs return `Result`, and guest-triggerable conditions never panic the host. A bad
   guest gets an arm64 exception, never a host crash.
 - Every instruction lowering has a test vector. Every new IR op has interpreter semantics before backend support.
-- `cargo fmt` and `cargo clippy -- -D warnings` are clean in CI.
+- `cargo fmt` and `cargo clippy -- -D warnings` are clean (`cargo xtask ci`).
 - Performance-sensitive changes include benchmark numbers in the commit message.
 
 ## 6. Benchmarks

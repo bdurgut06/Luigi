@@ -24,7 +24,7 @@ usage: cargo xtask <command> [options]
 
 commands:
   build [--release]   build the host crates, the stub image and luigi.h
-  ci                  run every CI check: fmt, clippy, tests, build
+  ci                  run the checks required before a push: fmt, clippy, tests, build
   test --kvm          run host unit tests plus KVM integration tests in parallel
   qemu [--release]    build qemu-system-aarch64 with accel/luigi
   linux-boot [--accel <luigi|tcg>] [--smp N] [--memory MIB]
@@ -432,7 +432,7 @@ fn parse_test_binaries(json: &str) -> Result<Vec<TestBinary>> {
     Ok(out)
 }
 
-/// `cargo xtask ci`: the same checks as `.github/workflows/ci.yml`.
+/// `cargo xtask ci`: the checks to run before a push. There is no hosted CI.
 fn ci() -> Result {
     let root = workspace_root();
     cargo(&root, ["fmt", "--all", "--check"], &[])?;
