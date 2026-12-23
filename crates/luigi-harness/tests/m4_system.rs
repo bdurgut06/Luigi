@@ -119,6 +119,12 @@ fn m4_mmu_views_and_faults() {
 
 #[test]
 #[ignore = "requires /dev/kvm and clang+lld"]
+fn m4_el0_low_shadow() {
+    run_kernel("el0_low_shadow", "EL0_LOW_SHADOW_PASS");
+}
+
+#[test]
+#[ignore = "requires /dev/kvm and clang+lld"]
 fn m4_permissions_p1() {
     run_kernel("permissions_p1", "PERM_P1_PASS");
 }

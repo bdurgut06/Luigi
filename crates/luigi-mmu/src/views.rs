@@ -11,8 +11,8 @@ pub const WINDOW_END: u64 = WINDOW_BASE + WINDOW_SIZE;
 
 /// `GS.base` in the kernel (EL1, TTBR1) view: `2^47 + WINDOW_SIZE`.
 pub const KERNEL_GS_BASE: u64 = (1u64 << 47) + WINDOW_SIZE;
-/// `GS.base` in the user (EL0, TTBR0) view: `WINDOW_SIZE - 2^47 (mod 2^64)`.
-pub const USER_GS_BASE: u64 = WINDOW_SIZE.wrapping_sub(1u64 << 47);
+/// `GS.base` in the user (EL0, TTBR0) view: `WINDOW_SIZE`.
+pub const USER_GS_BASE: u64 = WINDOW_SIZE;
 
 /// Mask stripping the Top Byte Ignore (TBI) byte (bits 63:56).
 pub const USER_TBI_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
@@ -158,6 +158,17 @@ pub const fn kernel_x86_to_va(x86: u64) -> u64 {
     x86.wrapping_sub(KERNEL_GS_BASE)
 }
 
+/// User-view x86 `gs:` offset for an arm64 VA: `((va & USER_TBI_MASK) ^ 2^47) - 2^47 (mod 2^64)`.
+///
+/// The `gs:` offset itself must be canonical, not only the final linear address: on Zen 4 a non-canonical
+/// offset raises `#GP` even when `offset + USER_GS_BASE` is canonical. Whenever the final linear address is
+/// canonical for a VA with bits 55:48 zero, this offset is canonical too.
+#[inline]
+pub const fn user_va_to_offset(va: u64) -> u64 {
+    let t = (va & USER_TBI_MASK) ^ (1u64 << 47);
+    t.wrapping_sub(1u64 << 47)
+}
+
 /// Maps an arm64 VA in the user (TTBR0) view to its x86 linear address.
 ///
 /// Returns `None` if `tbi` is false and bits 63:48 are non-zero, or if the resulting x86 address is non-canonical
@@ -167,22 +178,22 @@ pub const fn user_va_to_x86(va: u64, tbi: bool) -> Option<u64> {
     if !tbi && (va >> 48) != 0 {
         return None;
     }
-    let t = (va & USER_TBI_MASK) ^ (1u64 << 47);
-    let x86 = t.wrapping_add(USER_GS_BASE);
+    let x86 = user_va_to_x86_raw(va);
     if is_canonical(x86) { Some(x86) } else { None }
 }
 
-/// Raw hardware sequence emitted for user-view memory accesses: `((va & USER_TBI_MASK) ^ 2^47) + USER_GS_BASE`.
+/// Raw hardware sequence emitted for user-view memory accesses:
+/// `((va & USER_TBI_MASK) ^ 2^47) - 2^47 + USER_GS_BASE`.
 #[inline]
 pub const fn user_va_to_x86_raw(va: u64) -> u64 {
-    let t = (va & USER_TBI_MASK) ^ (1u64 << 47);
-    t.wrapping_add(USER_GS_BASE)
+    user_va_to_offset(va).wrapping_add(USER_GS_BASE)
 }
 
 /// Inverse of [`user_va_to_x86`], used by the `#PF` handler to recover the arm64 TTBR0 VA from `CR2`.
 #[inline]
 pub const fn user_x86_to_va(x86: u64) -> Option<u64> {
-    let t = x86.wrapping_sub(USER_GS_BASE);
+    let offset = x86.wrapping_sub(USER_GS_BASE);
+    let t = offset.wrapping_add(1u64 << 47);
     let va = t ^ (1u64 << 47);
     if (va >> 48) == 0 { Some(va) } else { None }
 }
@@ -229,7 +240,7 @@ mod tests {
         }
         const { assert!(CTRL_OFF_PT_POOL + CTRL_PT_POOL_SIZE <= CTRL_SIZE) };
         assert_eq!(KERNEL_GS_BASE, 0x0000_8020_0000_0000);
-        assert_eq!(USER_GS_BASE, 0xFFFF_8020_0000_0000);
+        assert_eq!(USER_GS_BASE, 0x0000_0020_0000_0000);
         assert_eq!(WINDOW_BASE >> 39 & 0x1FF, 256);
     }
 
@@ -253,6 +264,45 @@ mod tests {
                             assert!(
                                 !is_canonical(x86) || !in_window(x86),
                                 "WINDOW BREACH: va={va:#018x} -> x86={x86:#018x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn user_view_offset_matches_old_linear_address_and_is_canonical() {
+        // The final linear address must be identical to the old formula ((va & MASK) ^ 2^47) + (W - 2^47).
+        let old_gs_base = WINDOW_SIZE.wrapping_sub(1u64 << 47);
+        let top_bytes = [0x00, 0x01, 0x55, 0x7F, 0x80, 0xAA, 0xFE, 0xFF];
+        for &top in &top_bytes {
+            for &mid in &[0x00, 0x01, 0x40, 0xFF] {
+                for bit47 in [0u64, 1u64] {
+                    for slice in [0u64, 1, 0x3F, 0x40, 0x3FF] {
+                        for &off in &[0u64, 0xFFF, 0x1_2345] {
+                            let va = (top << 56) | (mid << 48) | (bit47 << 47) | (slice << 37) | off;
+                            let old_x86 = ((va & USER_TBI_MASK) ^ (1u64 << 47)).wrapping_add(old_gs_base);
+                            let new_x86 = user_va_to_offset(va).wrapping_add(USER_GS_BASE);
+                            assert_eq!(new_x86, old_x86, "linear address changed for va={va:#018x}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // With bits 55:48 zero, whenever the final linear address is canonical the `gs:` offset is too.
+        for &top in &top_bytes {
+            for bit47 in [0u64, 1u64] {
+                for slice in 0..1024u64 {
+                    for &off in &[0u64, 1, 0xFFF, 0x1_0000, (1 << 37) - 1] {
+                        let va = (top << 56) | (bit47 << 47) | (slice << 37) | off;
+                        let x86 = user_va_to_x86_raw(va);
+                        if is_canonical(x86) {
+                            assert!(
+                                is_canonical(user_va_to_offset(va)),
+                                "non-canonical offset for canonical x86: va={va:#018x} x86={x86:#018x}"
                             );
                         }
                     }

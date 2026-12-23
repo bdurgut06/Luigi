@@ -39,10 +39,10 @@ Useful facts about Linux arm64 (48-bit VA, 4 KiB pages):
 ## 3. Solution: two address-space views + a reserved window
 
 Luigi builds **two kinds of x86 address spaces** (separate CR3 roots, PCID-tagged) and uses the **GS segment base**
-to relocate guest addresses. In 64-bit mode, `gs:[ea]` accesses linear address `GS.base + ea (mod 2^64)`. On the
-tested Zen 4 host (Ryzen 7 8845HS), the canonical check applies to the offset `ea` as well as the final address: a
-GS-relative access raises `#GP` when `ea` is non-canonical, even if `GS.base + ea` is canonical. Other CPUs were
-not tested. A GS base can still shift a guest range into or out of the canonical area.
+to relocate guest addresses. In 64-bit mode, `gs:[ea]` accesses linear address `GS.base + ea (mod 2^64)`. The
+canonical check applies to the offset `ea` as well as to the final address: Zen 4 raises `#GP` for a non-canonical
+offset even when the sum is canonical (Intel and other AMD CPUs are untested). So a GS base can shift a guest
+range into or out of the canonical area only while the offset itself stays canonical.
 
 ```
 x86 linear address space (both views)
@@ -89,23 +89,28 @@ x86 = va + Bk      Bk = 2^47 + W = 0x0000_8020_0000_0000   (in r14, GS.base = 0)
 ### 3.3 User view (EL0, TTBR0)
 
 ```
-t   = (va AND 0x00FF_FFFF_FFFF_FFFF) XOR 2^47      ; strip TBI tag, swap the two TTBR0 halves
-x86 = t + Bu        Bu = W - 2^47 = 0xFFFF_8020_0000_0000   (in GS.base)
+offset = ((va AND 0x00FF_FFFF_FFFF_FFFF) XOR 2^47) - 2^47   ; strip TBI tag, swap the two TTBR0 halves
+x86    = offset + Bu        Bu = W = 0x0000_0020_0000_0000   (GS.base)
 ```
+
+The `- 2^47` keeps the `gs:` offset itself canonical for every mapped VA. Folding it into `Bu` would give the same
+linear address, but VAs below 2^47 would then have a non-canonical offset and take the `#GP` slow path on Zen 4.
 
 | arm64 VA | x86 result |
 |---|---|
 | TTBR0 `[2^47, 2^48)` (PIE binaries, heap, mmap, stack) | canonical: upper half above the window, wrapping into the first 128 GiB of the lower half |
-| TTBR0 `[0, 2^47 − W)` (low binaries, Go, …) | final address canonical lower half, but offset non-canonical → `#GP` slow path on Zen 4 (correct, slow) |
+| TTBR0 `[0, 2^47 − W)` (low binaries, Go, …) | canonical lower half |
 | TTBR0 `[0x0000_7FE0_0000_0000, 0x0000_8000_0000_0000)` (128 GiB just below 128 TiB) | non-canonical → slow path (the **user hole**) |
 | Any address with bits 55:48 ≠ 0 (TTBR1 addresses, garbage) | non-canonical → slow path |
 
-**Cost: two extra ALU µops** (`and` with a reserved mask register, `btc 47`) plus a `lea` when the address has an
-offset. This is still well below a software-TLB lookup (TCG: ~8–10 instructions including a compare and branch).
+**Cost: four extra ALU µops** (`and` with a reserved mask register, `btc 47`, loading `2^47` into `rax`, and
+`sub`) plus a `lea` when the address has an offset. This is still well below a software-TLB lookup (TCG: ~8–10
+instructions including a compare and branch).
 
 The `and` doubles as **Top Byte Ignore** handling: Linux always enables TBI0 for user space, so tagged pointers
 work at full speed. For a regime with `TBI0 = 0` the lifter instead emits an explicit "bits 63:48 must be zero"
-check. Without TBI the mask would turn invalid tagged addresses into valid ones.
+check; its bit-50 poison is applied before the subtract, so an invalid tagged address cannot alias a valid one.
+Without TBI the mask would turn invalid tagged addresses into valid ones.
 
 Because the user transform is not linear across `2^47`, the JIT computes it on the **final effective address**.
 Folding immediates after the transform is only allowed for base registers proven to be in range (a later
@@ -113,8 +118,9 @@ optimization: one range check per block, then `gs:[t_base + imm]` for every acce
 
 ### 3.4 Guarantees
 
-- **The window is unreachable from user-view guest accesses.** Every possible value of `t + Bu` is either outside
-  the window or non-canonical. This is verified by exhaustive property tests over the bit patterns that matter.
+- **The window is unreachable from user-view guest accesses.** Every possible value of `offset + Bu` is either
+  outside the window or non-canonical. This is verified by exhaustive property tests over the bit patterns that
+  matter.
 - **Kernel-view alias:** addresses `[0xFFFE_FFE0_0000_0000, 0xFFFF_0000_0000_0000)` are architecturally invalid in
   a 48-bit TTBR1 regime (bits 63:48 ≠ all-ones), but `va + Bk` maps them into the window. A buggy or malicious
   **guest kernel** dereferencing such a wild pointer would hit Luigi's in-VM state instead of faulting. Mitigations:

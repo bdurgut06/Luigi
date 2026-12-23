@@ -315,6 +315,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         shadow.load_cr3(root_pa, pcid);
 
         if mmu_on && el == 0 {
+            // `USER_GS_BASE` is `WINDOW_SIZE`; the JIT emits the user-view offset as `gs:`.
             arch::wrgsbase(USER_GS_BASE);
         } else {
             // `KERNEL_GS_BASE` (0x0000_8020_0000_0000) is non-canonical on 4-level x86-64, so `WRGSBASE`
