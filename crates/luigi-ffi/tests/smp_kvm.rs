@@ -17,7 +17,7 @@ const CFG_PA: u64 = 0x4FF0_0000;
 const PL011_PA: u64 = 0x0900_0000;
 const GIC_RAISE_PA: u64 = 0x0800_0000;
 const GIC_LOWER_PA: u64 = 0x0800_1000;
-const WATCHDOG: Duration = Duration::from_secs(60);
+const WATCHDOG: Duration = Duration::from_secs(180);
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Raw pointer carried across host threads; the VM and vCPUs outlive every host thread (joined before destroy).
@@ -702,7 +702,13 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn build_kernel(name: &str) -> Vec<u8> {
+/// The kernels spin at barriers, so with too few host CPUs each round waits for the host scheduler and the full number of
+/// rounds takes minutes. Run fewer rounds there.
+fn reduced(cpus: u32) -> bool {
+    thread::available_parallelism().is_ok_and(|host| host.get() < 2 * cpus as usize)
+}
+
+fn build_kernel(name: &str, reduced: bool) -> Vec<u8> {
     let root = workspace_root();
     let m7 = root.join("tests/baremetal/m7");
     let out_dir = root.join("target/luigi/m7-tests");
@@ -721,8 +727,9 @@ fn build_kernel(name: &str) -> Vec<u8> {
             "-fno-stack-protector",
             "-O2",
             "-fuse-ld=lld",
-            "-I",
         ])
+        .args(reduced.then_some("-DM7_REDUCED"))
+        .arg("-I")
         .arg(&m7)
         .arg("-T")
         .arg(m7.join("link.ld"))
@@ -740,7 +747,7 @@ fn build_kernel(name: &str) -> Vec<u8> {
 fn run_kernel_test(name: &str, cpus: u32) {
     let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = &guard;
-    let elf = build_kernel(name);
+    let elf = build_kernel(name, reduced(cpus));
     let mut vm = SmpVm::new(cpus, &elf);
     let outcome = vm.run();
     if !matches!(outcome, Outcome::Pass { .. }) {

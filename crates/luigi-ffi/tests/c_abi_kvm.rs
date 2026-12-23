@@ -358,8 +358,9 @@ fn two_vcpus_run_while_memory_maps_change() {
     let extra = PageBuf::new(1 << 20);
     let ram_base = 0x4000_0000u64;
     let extra_base = 0x8000_0000u64;
-    // loop: add x0, x0, #1; b loop
-    emit_u32s(&mut ram.as_mut_slice()[..8], &[0x9100_0400, 0x17FF_FFFF]);
+    // loop: add x0, x0, #1; str x0, [x1]; b loop
+    emit_u32s(&mut ram.as_mut_slice()[..12], &[0x9100_0400, 0xF900_0020, 0x17FF_FFFE]);
+    let counter_offset = |index: usize| 0x1000 + 8 * index;
     assert_eq!(
         // SAFETY: `vm` is live and `ram` outlives the VM.
         unsafe { luigi_mem_map(vm, ram_base, ram.ptr, ram.len as u64, 0) },
@@ -368,11 +369,12 @@ fn two_vcpus_run_while_memory_maps_change() {
         last_err()
     );
 
-    for vcpu in [vcpu0, vcpu1] {
+    for (index, vcpu) in [vcpu0, vcpu1].into_iter().enumerate() {
         let mut st = LuigiVcpuState::default();
         // SAFETY: valid handle and writable state pointer.
         assert_eq!(unsafe { luigi_vcpu_get_state(vcpu, &mut st) }, 0);
         st.pc = ram_base;
+        st.x[1] = ram_base + counter_offset(index) as u64;
         st.sp = ram_base + 0x10_000;
         st.pstate = PSTATE_EL1H | PSTATE_DAIF_MASK;
         // SAFETY: valid handle and readable state pointer.
@@ -401,8 +403,15 @@ fn two_vcpus_run_while_memory_maps_change() {
         })
         .collect();
 
-    let until = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < until {
+    // On a slow host the vCPUs may need longer than that to start, so also wait until both have run.
+    let started = |index: usize| {
+        // SAFETY: the counter is an aligned word inside `ram`, which the guest writes concurrently.
+        unsafe { ram.ptr.add(counter_offset(index)).cast::<u64>().read_volatile() != 0 }
+    };
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_millis(300)
+        || (begin.elapsed() < Duration::from_secs(20) && !(started(0) && started(1)))
+    {
         assert_eq!(
             // SAFETY: `vm` is live and `extra` outlives the VM.
             unsafe { luigi_mem_map(vm, extra_base, extra.ptr, extra.len as u64, 0) },

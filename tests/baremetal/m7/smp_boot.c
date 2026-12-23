@@ -13,7 +13,7 @@ static volatile uint64_t g_ldadd __attribute__((aligned(64)));
 static volatile uint64_t g_off_flag;
 static volatile uint64_t g_off_ack;
 static volatile uint64_t g_reboot;
-static volatile uint64_t g_reboot_cpu;
+static volatile uint64_t g_reboot_checked;
 
 static inline void inc_llsc(volatile uint64_t *p)
 {
@@ -54,6 +54,9 @@ void smp_secondary(uint32_t cpu, uint64_t context)
 {
     if (context == REBOOT_CTX) {
         m7_stlr(&g_reboot, cpu + 1);
+        /* Returning powers this CPU off, so wait until CPU 0 has seen it on. */
+        while (!m7_ldar(&g_reboot_checked)) {
+        }
         return;
     }
     M7_CHECK_TRUE("cpu index", cpu > 0 && cpu < m7_cpu_count(), 5);
@@ -117,6 +120,7 @@ int main(void)
     M7_CHECK_EQ("reboot cpu_on", (uint64_t)r, 0, 60);
     int64_t rai = m7_psci_affinity_info(m7_mpidr_aff(1), 0);
     M7_CHECK_EQ("affinity reboot", (uint64_t)rai, 0, 62);
+    m7_stlr(&g_reboot_checked, 1);
     while (m7_ldar(&g_reboot) == 0) {
     }
     M7_CHECK_EQ("reboot cpu", m7_ldar(&g_reboot), 2, 61);
