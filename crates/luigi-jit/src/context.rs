@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use luigi_ir::GuestState;
 use luigi_x86::abi::ctx;
 
-#[repr(C)]
+/// 16-byte aligned, because translated code accesses `vregs` with aligned SSE loads and stores.
+#[repr(C, align(16))]
 #[derive(Debug)]
 pub struct Context {
     /// `X0`–`X30`, then `SP`.
@@ -90,7 +91,7 @@ const _: () = {
     assert!(offset_of!(Context, excl_size) == ctx::EXCL_SIZE as usize);
     assert!(offset_of!(Context, cas_old_lo) == ctx::CAS_OLD_LO as usize);
     assert!(offset_of!(Context, cas_old_hi) == ctx::CAS_OLD_HI as usize);
-    assert!(size_of::<Context>() == ctx::SIZE);
+    assert!(size_of::<Context>() == ctx::SIZE.next_multiple_of(16));
 };
 
 impl Context {

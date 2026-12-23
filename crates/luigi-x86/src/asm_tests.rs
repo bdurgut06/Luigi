@@ -271,6 +271,86 @@ fn instruction_forms() {
 }
 
 #[test]
+fn sse_encodings() {
+    let (x1, x9) = (Xmm(1), Xmm(9));
+    let m = Mem::base(Reg::R15, 0x140);
+    check(&[
+        ("movdqa xmm1, xmm9", &|a| a.sse(Sse::Movdqa, x1, x9)),
+        ("movdqa xmm9, [r15+0x140]", &|a| a.sse(Sse::Movdqa, x9, m)),
+        ("movdqa [r15+0x140], xmm9", &|a| a.movdqa_store(m, x9)),
+        ("movq xmm9, xmm1", &|a| a.sse(Sse::Movq, x9, x1)),
+        ("movq xmm1, [r15+0x140]", &|a| a.sse(Sse::Movq, x1, m)),
+        ("movhps xmm9, [r15+0x140]", &|a| a.movhps_load(x9, m)),
+        ("movq xmm9, rax", &|a| a.mov_to_xmm(Size::Q, x9, Reg::RAX)),
+        ("movd xmm1, r9d", &|a| a.mov_to_xmm(Size::D, x1, Reg::R9)),
+        ("pinsrq xmm9, rax, 0x1", &|a| a.pinsrq_high(x9, Reg::RAX)),
+        ("pextrq rcx, xmm9, 0x1", &|a| a.pextrq_high(Reg::RCX, x9)),
+        ("pxor xmm1, xmm9", &|a| a.sse(Sse::Pxor, x1, x9)),
+        ("por xmm1, xmm9", &|a| a.sse(Sse::Por, x1, x9)),
+        ("pand xmm1, xmm9", &|a| a.sse(Sse::Pand, x1, x9)),
+        ("pandn xmm1, xmm9", &|a| a.sse(Sse::Pandn, x1, x9)),
+        ("paddb xmm1, xmm9", &|a| a.sse(Sse::Paddb, x1, x9)),
+        ("paddw xmm1, xmm9", &|a| a.sse(Sse::Paddw, x1, x9)),
+        ("paddd xmm1, xmm9", &|a| a.sse(Sse::Paddd, x1, x9)),
+        ("paddq xmm1, xmm9", &|a| a.sse(Sse::Paddq, x1, x9)),
+        ("psubb xmm1, xmm9", &|a| a.sse(Sse::Psubb, x1, x9)),
+        ("psubw xmm1, xmm9", &|a| a.sse(Sse::Psubw, x1, x9)),
+        ("psubd xmm1, xmm9", &|a| a.sse(Sse::Psubd, x1, x9)),
+        ("psubq xmm1, xmm9", &|a| a.sse(Sse::Psubq, x1, x9)),
+        ("phaddw xmm1, xmm9", &|a| a.sse(Sse::Phaddw, x1, x9)),
+        ("phaddd xmm1, xmm9", &|a| a.sse(Sse::Phaddd, x1, x9)),
+        ("pmuludq xmm1, xmm9", &|a| a.sse(Sse::Pmuludq, x1, x9)),
+        ("pmuldq xmm1, xmm9", &|a| a.sse(Sse::Pmuldq, x1, x9)),
+        ("pmovsxbw xmm1, xmm9", &|a| a.sse(Sse::Pmovsxbw, x1, x9)),
+        ("pmovsxwd xmm1, xmm9", &|a| a.sse(Sse::Pmovsxwd, x1, x9)),
+        ("pmovsxdq xmm1, xmm9", &|a| a.sse(Sse::Pmovsxdq, x1, x9)),
+        ("pmovzxbw xmm1, xmm9", &|a| a.sse(Sse::Pmovzxbw, x1, x9)),
+        ("pmovzxwd xmm1, xmm9", &|a| a.sse(Sse::Pmovzxwd, x1, x9)),
+        ("pmovzxdq xmm1, xmm9", &|a| a.sse(Sse::Pmovzxdq, x1, x9)),
+        ("paddusb xmm1, xmm9", &|a| a.sse(Sse::Paddusb, x1, x9)),
+        ("pcmpeqd xmm1, xmm9", &|a| a.sse(Sse::Pcmpeqd, x1, x9)),
+        ("punpcklbw xmm1, xmm9", &|a| a.sse(Sse::Punpcklbw, x1, x9)),
+        ("punpckhbw xmm1, xmm9", &|a| a.sse(Sse::Punpckhbw, x1, x9)),
+        ("punpcklwd xmm1, xmm9", &|a| a.sse(Sse::Punpcklwd, x1, x9)),
+        ("punpckhwd xmm1, xmm9", &|a| a.sse(Sse::Punpckhwd, x1, x9)),
+        ("punpckldq xmm1, xmm9", &|a| a.sse(Sse::Punpckldq, x1, x9)),
+        ("punpckhdq xmm1, xmm9", &|a| a.sse(Sse::Punpckhdq, x1, x9)),
+        ("punpcklqdq xmm1, xmm9", &|a| a.sse(Sse::Punpcklqdq, x1, x9)),
+        ("punpckhqdq xmm1, xmm9", &|a| a.sse(Sse::Punpckhqdq, x1, x9)),
+        ("pshufb xmm1, xmm9", &|a| a.sse(Sse::Pshufb, x1, x9)),
+        ("aesenc xmm1, xmm9", &|a| a.sse(Sse::Aesenc, x1, x9)),
+        ("aesenclast xmm1, xmm9", &|a| a.sse(Sse::Aesenclast, x1, x9)),
+        ("aesdec xmm1, xmm9", &|a| a.sse(Sse::Aesdec, x1, x9)),
+        ("aesdeclast xmm1, xmm9", &|a| a.sse(Sse::Aesdeclast, x1, x9)),
+        ("aesimc xmm1, xmm9", &|a| a.sse(Sse::Aesimc, x1, x9)),
+        ("sha256rnds2 xmm1, xmm9", &|a| a.sse(Sse::Sha256rnds2, x1, x9)),
+        ("sha256msg1 xmm1, xmm9", &|a| a.sse(Sse::Sha256msg1, x1, x9)),
+        ("sha256msg2 xmm1, xmm9", &|a| a.sse(Sse::Sha256msg2, x1, x9)),
+        ("pshufd xmm1, xmm9, 0x1b", &|a| a.sse_imm(SseImm::Pshufd, x1, x9, 0x1b)),
+        ("palignr xmm1, xmm9, 0x4", &|a| a.sse_imm(SseImm::Palignr, x1, x9, 4)),
+        ("pclmulhqhqdq xmm1, xmm9", &|a| {
+            a.sse_imm(SseImm::Pclmulqdq, x1, x9, 0x11)
+        }),
+        ("sha1rnds4 xmm1, xmm9, 0x2", &|a| {
+            a.sse_imm(SseImm::Sha1rnds4, x1, x9, 2)
+        }),
+        ("pslld xmm9, 0x1", &|a| a.sse_shift(SseShift::Pslld, x9, 1)),
+        ("psrld xmm9, 0x1f", &|a| a.sse_shift(SseShift::Psrld, x9, 31)),
+        ("psllw xmm9, 0xf", &|a| a.sse_shift(SseShift::Psllw, x9, 15)),
+        ("psrlw xmm9, 0xf", &|a| a.sse_shift(SseShift::Psrlw, x9, 15)),
+        ("psrlq xmm9, 0x3f", &|a| a.sse_shift(SseShift::Psrlq, x9, 63)),
+        ("psllq xmm9, 0x20", &|a| a.sse_shift(SseShift::Psllq, x9, 32)),
+        ("pslldq xmm9, 0xc", &|a| a.sse_shift(SseShift::Pslldq, x9, 12)),
+        ("psrldq xmm9, 0x4", &|a| a.sse_shift(SseShift::Psrldq, x9, 4)),
+        ("crc32 eax, dl", &|a| a.crc32c(Size::B, Reg::RAX, Reg::RDX)),
+        ("crc32 eax, sil", &|a| a.crc32c(Size::B, Reg::RAX, Reg::RSI)),
+        ("crc32 eax, dx", &|a| a.crc32c(Size::W, Reg::RAX, Reg::RDX)),
+        ("crc32 eax, r9d", &|a| a.crc32c(Size::D, Reg::RAX, Reg::R9)),
+        ("crc32 rax, rdx", &|a| a.crc32c(Size::Q, Reg::RAX, Reg::RDX)),
+    ]);
+}
+
+#[test]
 fn labels_and_branches() {
     let mut a = Asm::new();
     let top = a.new_label();

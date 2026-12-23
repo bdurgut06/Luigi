@@ -229,6 +229,7 @@ name = "luigi-x86"
 version = "0.0.0"
 dependencies = [
  "iced-x86",
+ "luigi-helpers",
  "luigi-ir",
 ]
 

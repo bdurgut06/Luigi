@@ -221,6 +221,168 @@ impl From<Mem> for Rm {
     }
 }
 
+/// An SSE register (`xmm0`–`xmm15`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Xmm(pub u8);
+
+/// SSE-register-or-memory operand. A 128-bit memory operand must be 16-byte aligned.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum XmmRm {
+    Reg(Xmm),
+    Mem(Mem),
+}
+
+impl From<Xmm> for XmmRm {
+    fn from(x: Xmm) -> XmmRm {
+        XmmRm::Reg(x)
+    }
+}
+
+impl From<Mem> for XmmRm {
+    fn from(m: Mem) -> XmmRm {
+        XmmRm::Mem(m)
+    }
+}
+
+impl XmmRm {
+    /// The same operand for [`Asm::modrm`], which only looks at register numbers.
+    const fn rm(self) -> Rm {
+        match self {
+            XmmRm::Reg(x) => Rm::Reg(Reg(x.0)),
+            XmmRm::Mem(m) => Rm::Mem(m),
+        }
+    }
+}
+
+/// Two-operand 128-bit integer instructions `op dst, src` (legacy SSE encoding).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Sse {
+    Movdqa,
+    /// Copies the low 64 bits and clears the high ones.
+    Movq,
+    Pxor,
+    Por,
+    Pand,
+    /// `dst = !dst & src`.
+    Pandn,
+    Paddb,
+    Paddw,
+    Paddd,
+    Paddq,
+    Psubb,
+    Psubw,
+    Psubd,
+    Psubq,
+    Phaddw,
+    Phaddd,
+    /// Multiplies the even 32-bit lanes into 64-bit lanes.
+    Pmuludq,
+    Pmuldq,
+    Pmovsxbw,
+    Pmovsxwd,
+    Pmovsxdq,
+    Pmovzxbw,
+    Pmovzxwd,
+    Pmovzxdq,
+    /// Adds unsigned bytes with saturation.
+    Paddusb,
+    Pcmpeqd,
+    Punpcklbw,
+    Punpckhbw,
+    Punpcklwd,
+    Punpckhwd,
+    Punpckldq,
+    Punpckhdq,
+    Punpcklqdq,
+    Punpckhqdq,
+    Pshufb,
+    Aesenc,
+    Aesenclast,
+    Aesdec,
+    Aesdeclast,
+    Aesimc,
+    /// Uses `xmm0` as an implicit third operand.
+    Sha256rnds2,
+    Sha256msg1,
+    Sha256msg2,
+}
+
+impl Sse {
+    /// Mandatory prefix and opcode bytes.
+    const fn encoding(self) -> (Option<u8>, &'static [u8]) {
+        const P66: Option<u8> = Some(0x66);
+        match self {
+            Sse::Movdqa => (P66, &[0x0F, 0x6F]),
+            Sse::Movq => (Some(0xF3), &[0x0F, 0x7E]),
+            Sse::Pxor => (P66, &[0x0F, 0xEF]),
+            Sse::Por => (P66, &[0x0F, 0xEB]),
+            Sse::Pand => (P66, &[0x0F, 0xDB]),
+            Sse::Pandn => (P66, &[0x0F, 0xDF]),
+            Sse::Paddb => (P66, &[0x0F, 0xFC]),
+            Sse::Paddw => (P66, &[0x0F, 0xFD]),
+            Sse::Paddd => (P66, &[0x0F, 0xFE]),
+            Sse::Paddq => (P66, &[0x0F, 0xD4]),
+            Sse::Psubb => (P66, &[0x0F, 0xF8]),
+            Sse::Psubw => (P66, &[0x0F, 0xF9]),
+            Sse::Psubd => (P66, &[0x0F, 0xFA]),
+            Sse::Psubq => (P66, &[0x0F, 0xFB]),
+            Sse::Phaddw => (P66, &[0x0F, 0x38, 0x01]),
+            Sse::Phaddd => (P66, &[0x0F, 0x38, 0x02]),
+            Sse::Pmuludq => (P66, &[0x0F, 0xF4]),
+            Sse::Pmuldq => (P66, &[0x0F, 0x38, 0x28]),
+            Sse::Pmovsxbw => (P66, &[0x0F, 0x38, 0x20]),
+            Sse::Pmovsxwd => (P66, &[0x0F, 0x38, 0x23]),
+            Sse::Pmovsxdq => (P66, &[0x0F, 0x38, 0x25]),
+            Sse::Pmovzxbw => (P66, &[0x0F, 0x38, 0x30]),
+            Sse::Pmovzxwd => (P66, &[0x0F, 0x38, 0x33]),
+            Sse::Pmovzxdq => (P66, &[0x0F, 0x38, 0x35]),
+            Sse::Paddusb => (P66, &[0x0F, 0xDC]),
+            Sse::Pcmpeqd => (P66, &[0x0F, 0x76]),
+            Sse::Punpcklbw => (P66, &[0x0F, 0x60]),
+            Sse::Punpckhbw => (P66, &[0x0F, 0x68]),
+            Sse::Punpcklwd => (P66, &[0x0F, 0x61]),
+            Sse::Punpckhwd => (P66, &[0x0F, 0x69]),
+            Sse::Punpckldq => (P66, &[0x0F, 0x62]),
+            Sse::Punpckhdq => (P66, &[0x0F, 0x6A]),
+            Sse::Punpcklqdq => (P66, &[0x0F, 0x6C]),
+            Sse::Punpckhqdq => (P66, &[0x0F, 0x6D]),
+            Sse::Pshufb => (P66, &[0x0F, 0x38, 0x00]),
+            Sse::Aesenc => (P66, &[0x0F, 0x38, 0xDC]),
+            Sse::Aesenclast => (P66, &[0x0F, 0x38, 0xDD]),
+            Sse::Aesdec => (P66, &[0x0F, 0x38, 0xDE]),
+            Sse::Aesdeclast => (P66, &[0x0F, 0x38, 0xDF]),
+            Sse::Aesimc => (P66, &[0x0F, 0x38, 0xDB]),
+            Sse::Sha256rnds2 => (None, &[0x0F, 0x38, 0xCB]),
+            Sse::Sha256msg1 => (None, &[0x0F, 0x38, 0xCC]),
+            Sse::Sha256msg2 => (None, &[0x0F, 0x38, 0xCD]),
+        }
+    }
+}
+
+/// `op dst, src, imm8`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SseImm {
+    Pshufd,
+    /// `dst = (dst:src) >> 8 * imm`.
+    Palignr,
+    /// Bit 0 of the immediate selects the half of `dst`, bit 4 the half of `src`.
+    Pclmulqdq,
+    Sha1rnds4,
+}
+
+/// Shifts by an immediate: `Ps?ldq` count in bytes, the others in bits per lane.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SseShift {
+    Psllw,
+    Psrlw,
+    Pslld,
+    Psrld,
+    Psllq,
+    Psrlq,
+    Pslldq,
+    Psrldq,
+}
+
 struct Fixup {
     /// Offset of the rel32 field.
     at: usize,
@@ -839,6 +1001,91 @@ impl Asm {
     /// `ud2`.
     pub fn ud2(&mut self) {
         self.bytes(&[0x0F, 0x0B]);
+    }
+
+    // ---- SSE, AES-NI, PCLMULQDQ, SHA-NI, CRC32 --------------------------------------------------------------
+
+    /// `op dst, src`.
+    pub fn sse(&mut self, op: Sse, dst: Xmm, src: impl Into<XmmRm>) {
+        let (prefix, opcode) = op.encoding();
+        self.modrm(Size::D, prefix, opcode, dst.0, src.into().rm(), (false, false));
+    }
+
+    /// `op dst, src, imm`.
+    pub fn sse_imm(&mut self, op: SseImm, dst: Xmm, src: impl Into<XmmRm>, imm: u8) {
+        let (prefix, opcode): (_, &[u8]) = match op {
+            SseImm::Pshufd => (Some(0x66), &[0x0F, 0x70]),
+            SseImm::Palignr => (Some(0x66), &[0x0F, 0x3A, 0x0F]),
+            SseImm::Pclmulqdq => (Some(0x66), &[0x0F, 0x3A, 0x44]),
+            SseImm::Sha1rnds4 => (None, &[0x0F, 0x3A, 0xCC]),
+        };
+        self.modrm(Size::D, prefix, opcode, dst.0, src.into().rm(), (false, false));
+        self.byte(imm);
+    }
+
+    /// `op dst, imm`.
+    pub fn sse_shift(&mut self, op: SseShift, dst: Xmm, imm: u8) {
+        let (opcode, digit) = match op {
+            SseShift::Psllw => (0x71, 6),
+            SseShift::Psrlw => (0x71, 2),
+            SseShift::Pslld => (0x72, 6),
+            SseShift::Psrld => (0x72, 2),
+            SseShift::Psllq => (0x73, 6),
+            SseShift::Psrlq => (0x73, 2),
+            SseShift::Pslldq => (0x73, 7),
+            SseShift::Psrldq => (0x73, 3),
+        };
+        let rm = Rm::Reg(Reg(dst.0));
+        self.modrm(Size::D, Some(0x66), &[0x0F, opcode], digit, rm, (false, false));
+        self.byte(imm);
+    }
+
+    /// `movdqa [dst], src`.
+    pub fn movdqa_store(&mut self, dst: Mem, src: Xmm) {
+        self.modrm(Size::D, Some(0x66), &[0x0F, 0x7F], src.0, Rm::Mem(dst), (false, false));
+    }
+
+    /// `movhps dst, [src]`: loads the high 64 bits and keeps the low ones.
+    pub fn movhps_load(&mut self, dst: Xmm, src: Mem) {
+        self.modrm(Size::D, None, &[0x0F, 0x16], dst.0, Rm::Mem(src), (false, false));
+    }
+
+    /// `movd`/`movq dst, src` from a general-purpose register or memory (`D` or `Q`); clears the rest of `dst`.
+    pub fn mov_to_xmm(&mut self, size: Size, dst: Xmm, src: impl Into<Rm>) {
+        self.modrm(size, Some(0x66), &[0x0F, 0x6E], dst.0, src.into(), (false, false));
+    }
+
+    /// `pinsrq dst, src, 1`: replaces the high 64 bits.
+    pub fn pinsrq_high(&mut self, dst: Xmm, src: Reg) {
+        self.modrm(
+            Size::Q,
+            Some(0x66),
+            &[0x0F, 0x3A, 0x22],
+            dst.0,
+            Rm::Reg(src),
+            (false, false),
+        );
+        self.byte(1);
+    }
+
+    /// `pextrq dst, src, 1`: reads the high 64 bits.
+    pub fn pextrq_high(&mut self, dst: Reg, src: Xmm) {
+        self.modrm(
+            Size::Q,
+            Some(0x66),
+            &[0x0F, 0x3A, 0x16],
+            src.0,
+            Rm::Reg(dst),
+            (false, false),
+        );
+        self.byte(1);
+    }
+
+    /// `crc32 dst, src` (CRC-32C) over `size` bytes of `src`; clears the high 32 bits of `dst`.
+    pub fn crc32c(&mut self, size: Size, dst: Reg, src: Reg) {
+        let opcode = if size == Size::B { 0xF0 } else { 0xF1 };
+        let byte_regs = (false, size == Size::B);
+        self.modrm(size, Some(0xF2), &[0x0F, 0x38, opcode], dst.0, Rm::Reg(src), byte_regs);
     }
 
     /// Pads with single-byte `nop`s until `(pos + offset) % align == 0`.

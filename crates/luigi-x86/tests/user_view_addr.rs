@@ -20,6 +20,7 @@ fn compile_load(tbi: bool) -> Vec<u8> {
         &Config {
             mem_mode: MemMode::UserView { tbi },
             max_regs: ALLOCATABLE.len() - 1,
+            ..Config::default()
         },
     )
     .expect("compile user-view load")

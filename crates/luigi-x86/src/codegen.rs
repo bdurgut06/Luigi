@@ -21,6 +21,8 @@ use luigi_ir::{
 use crate::abi::{self, ctx, exit};
 use crate::asm::{Alu, Asm, Cc, Label, Mem, Reg, Rm, ShiftOp, ShiftX, Size, Unary};
 
+mod simd;
+
 /// Software interrupt vector emitted by `LDTR`/`STTR` inline soft-TLB misses (ring-0 only, `DPL=0`).
 pub const SOFT_TLB_INT: u8 = 0x80;
 /// Software interrupt vector emitted by the EL0 helper trampoline (ring-3 callable, `DPL=3`).
@@ -45,12 +47,39 @@ pub enum MemMode {
     UserView { tbi: bool },
 }
 
+/// Host CPU features beyond the x86-64-v3 baseline that generated code may use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HostFeatures {
+    pub aes: bool,
+    pub pclmulqdq: bool,
+    pub sha: bool,
+}
+
+impl HostFeatures {
+    /// Only the baseline: crypto instructions go through the `luigi-helpers` routines.
+    pub const NONE: HostFeatures = HostFeatures {
+        aes: false,
+        pclmulqdq: false,
+        sha: false,
+    };
+
+    /// The features of the CPU this process runs on, which also runs the generated code.
+    pub fn detect() -> HostFeatures {
+        HostFeatures {
+            aes: std::arch::is_x86_feature_detected!("aes"),
+            pclmulqdq: std::arch::is_x86_feature_detected!("pclmulqdq"),
+            sha: std::arch::is_x86_feature_detected!("sha"),
+        }
+    }
+}
+
 /// Backend options.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub mem_mode: MemMode,
     /// Number of allocatable registers to use (at most 10; at most 9 in [`MemMode::UserView`]).
     pub max_regs: usize,
+    pub host: HostFeatures,
 }
 
 impl Default for Config {
@@ -58,6 +87,7 @@ impl Default for Config {
         Config {
             mem_mode: MemMode::Hosted32,
             max_regs: ALLOCATABLE.len(),
+            host: HostFeatures::detect(),
         }
     }
 }
@@ -669,6 +699,12 @@ struct Emitter<'a> {
     stubs: Vec<(Label, Stub)>,
     chain_sites: Vec<(usize, u64)>,
     fault_sites: Vec<FaultSite>,
+    /// Guest vector registers held in host SSE registers.
+    xmm: simd::XmmCache,
+    /// The instructions behind the current one in its block.
+    rest: &'a [Value],
+    /// A following instruction whose effect has already been emitted.
+    fused: Option<Value>,
 }
 
 enum Stub {
@@ -719,6 +755,9 @@ impl<'a> Emitter<'a> {
             stubs: Vec::new(),
             chain_sites: Vec::new(),
             fault_sites: Vec::new(),
+            xmm: simd::XmmCache::default(),
+            rest: &[],
+            fused: None,
         }
     }
 
@@ -1672,7 +1711,11 @@ impl<'a> Emitter<'a> {
         for (k, &b) in order.iter().enumerate() {
             self.a.bind(self.labels[b.index()]);
             let next = order.get(k + 1).copied();
-            for &v in self.r.block_insts(b) {
+            self.xmm = simd::XmmCache::default();
+            let r = self.r;
+            let insts = r.block_insts(b);
+            for (i, &v) in insts.iter().enumerate() {
+                self.rest = &insts[i + 1..];
                 self.inst(v, next)?;
             }
         }
@@ -1754,6 +1797,10 @@ impl<'a> Emitter<'a> {
         if matches!(kind, Kind::Folded | Kind::Const(_)) {
             return Ok(());
         }
+        if self.fused == Some(v) {
+            self.fused = None;
+            return Ok(());
+        }
         let inst = self.r.inst(v).clone();
         match inst {
             Inst::Const { .. } => {}
@@ -1794,6 +1841,7 @@ impl<'a> Emitter<'a> {
                 self.finish(v, d);
             }
             Inst::SetVregHalf { reg, hi, value } => {
+                self.xmm.half_written(reg);
                 let m = ctx_mem(ctx::vreg_half(reg, hi));
                 match self.opnd(value, Reg::RAX) {
                     Opnd::Imm(i) => self.a.store_imm(Size::Q, m, i),
@@ -1829,6 +1877,10 @@ impl<'a> Emitter<'a> {
                 self.finish(v, d);
             }
             Inst::CallHelper { id, imm, arg0, arg1 } => {
+                if self.inline_helper(v, id, imm, arg0, arg1) {
+                    return Ok(());
+                }
+                self.xmm = simd::XmmCache::default();
                 self.move_into(Reg::RCX, arg0);
                 self.move_into(Reg::RDX, arg1);
                 let packed = ((id as u64) << 32) | (imm as u64);

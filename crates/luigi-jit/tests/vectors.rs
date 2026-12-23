@@ -3,7 +3,7 @@
 
 use luigi_jit::{Context, Exit, FlatMemory, Jit, Options};
 use luigi_testvec::{CODE_BASE, DATA_BASE, DATA_SIZE, SLOT, shipped_vectors};
-use luigi_x86::{Config, MemMode};
+use luigi_x86::{Config, HostFeatures, MemMode};
 
 fn run_vectors(options: Options) {
     let vectors = shipped_vectors();
@@ -60,11 +60,11 @@ fn non_atomic_fault_sites_are_at_most_8_bytes() {
     let configs = [
         Config {
             mem_mode: MemMode::KernelView,
-            max_regs: luigi_x86::ALLOCATABLE.len(),
+            ..Config::default()
         },
         Config {
             mem_mode: MemMode::UserView { tbi: true },
-            max_regs: luigi_x86::ALLOCATABLE.len(),
+            ..Config::default()
         },
     ];
     for v in shipped_vectors() {
@@ -83,6 +83,17 @@ fn non_atomic_fault_sites_are_at_most_8_bytes() {
             }
         }
     }
+}
+
+#[test]
+fn vectors_without_host_crypto() {
+    run_vectors(Options {
+        codegen: Config {
+            host: HostFeatures::NONE,
+            ..Config::default()
+        },
+        ..Options::default()
+    });
 }
 
 #[test]

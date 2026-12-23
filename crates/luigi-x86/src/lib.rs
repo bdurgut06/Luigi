@@ -7,7 +7,8 @@ pub mod asm;
 mod codegen;
 
 pub use codegen::{
-    ALLOCATABLE, CodegenError, Compiled, Config, FaultSite, HELPER_INT, MemMode, SCRATCH_SLOT_VA, SOFT_TLB_INT, compile,
+    ALLOCATABLE, CodegenError, Compiled, Config, FaultSite, HELPER_INT, HostFeatures, MemMode, SCRATCH_SLOT_VA,
+    SOFT_TLB_INT, compile,
 };
 
 #[cfg(test)]

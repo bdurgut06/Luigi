@@ -53,7 +53,7 @@ pass the host features through. `luigi-vmm` sets both up.
 
 | Extension | Used for |
 |---|---|
-| AES-NI, PCLMULQDQ | `AESE/AESD/AESMC/AESIMC` (with key-order adaptation), `PMULL/PMULL2` |
+| AES-NI, PCLMULQDQ | `AESE/AESD/AESMC/AESIMC` (with key-order adaptation), `PMULL/PMULL2`, `CRC32` |
 | VAES, VPCLMULQDQ | Wider crypto helpers on v4 |
 | SHA-NI | `SHA1*`, `SHA256*` (not part of any x86-64 level) |
 | GFNI | `RBIT` (bit reversal per byte via `gf2p8affineqb`) and some AdvSIMD bit ops |

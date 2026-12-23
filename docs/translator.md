@@ -209,6 +209,14 @@ in correct arm64 code (arm64 requires alignment for exclusives) and go to a help
   `vpshufb`/`vpermt2*` patterns, with `vpermb`/`vpermt2b` when AVX-512 VBMI is present.
 - Floating-point exceptions are accumulated into `FPSR` lazily (read `MXCSR` sticky bits when `FPSR` is read).
 
+**Implemented so far:** most FP and AdvSIMD instructions call a `luigi-helpers` routine, which at EL0 costs a
+software interrupt each. `luigi-x86/src/codegen/simd.rs` emits inline SSE code instead for the instructions crypto
+loops are made of: AES, SHA-1, SHA-256, 64-bit `PMULL`, CRC32, and the bitwise, `ADD`/`SUB`, shift-by-immediate,
+`REV`, `EXT`, `ZIP`, one-register `TBL`, `ADDP`, `XTN`, `SHRN`, `SSHLL`/`USHLL` and 32×32→64-bit multiply
+instructions. Within a block it keeps V registers in `xmm1`–`xmm15`, written
+through to the context block, so faults and exits always find the current values there. An `AESE`+`AESMC` or
+`AESD`+`AESIMC` pair becomes one host instruction.
+
 ## 9. Code invalidation (self-modifying code)
 
 - Guest code changes are invalidated through `IC IVAU` / `IC IALLU` (the stub sends an `INVALIDATE` exit), and

@@ -13,7 +13,7 @@ use luigi_mmu::views::{
     CTRL_OFF_BLOCK_MAP, CTRL_OFF_EL0_LOOKUP, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE,
 };
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, PhysReader, walk};
-use luigi_x86::{Config, MemMode};
+use luigi_x86::{Config, HostFeatures, MemMode};
 
 /// Translation cache key: `(pc, pa, el, mmu_on, tbi, fp_en)`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -235,6 +235,7 @@ impl JitService {
             &Config {
                 mem_mode,
                 max_regs: self.max_regs,
+                host: HostFeatures::detect(),
             },
         ) {
             Ok(c) => c,

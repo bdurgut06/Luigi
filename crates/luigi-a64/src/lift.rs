@@ -1193,6 +1193,9 @@ impl Lifter {
                 0b1010 => (2, 1), // LD1/ST1 (2 regs)
                 _ => (1, 1),
             };
+            // LD1/ST1 copy whole registers. The guest is little-endian, so the element size makes no difference,
+            // and 64-bit elements need the fewest accesses.
+            let size = if selem == 1 { 3 } else { size };
             let ebytes = 1usize << size;
             let elems = datasize / ebytes;
             let t = mem_type(size);
