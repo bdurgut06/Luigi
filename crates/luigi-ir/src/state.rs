@@ -1,11 +1,13 @@
 //! The arm64 guest CPU state that IR instructions read and write.
 
+use crate::types::{GuestReg, PlainSysReg};
+
 /// Full arm64 guest CPU state. `#[repr(C)]` because translated code addresses it through the vCPU context
 /// block; the `*_OFFSET` constants give its layout.
 #[repr(C)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct GuestState {
-    /// `X0`–`X30` at indices 0–30, the current `SP` at index 31 (see [`crate::GuestReg::index`]).
+    /// `X0`–`X30` at indices 0–30, the current `SP` at index 31.
     pub regs: [u64; 32],
     pub pc: u64,
     /// NZCV in the `NZCV` system register layout: N = bit 31, Z = bit 30, C = bit 29, V = bit 28; other bits are zero.
@@ -23,6 +25,8 @@ pub struct GuestState {
     /// Old pair returned by `CASP` (`Inst::CasPair`).
     pub cas_old_lo: u64,
     pub cas_old_hi: u64,
+    /// Indexed by [`PlainSysReg`].
+    pub sys: [u64; PlainSysReg::ALL.len()],
 }
 
 impl Default for GuestState {
@@ -41,11 +45,28 @@ impl Default for GuestState {
             _excl_pad: [0; 7],
             cas_old_lo: 0,
             cas_old_hi: 0,
+            sys: [0; PlainSysReg::ALL.len()],
         }
     }
 }
 
 impl GuestState {
+    pub fn reg(&self, reg: GuestReg) -> u64 {
+        match reg {
+            GuestReg::X(n) => self.regs[n as usize],
+            GuestReg::Sp => self.regs[31],
+            GuestReg::Sys(r) => self.sys[r as usize],
+        }
+    }
+
+    pub fn set_reg(&mut self, reg: GuestReg, value: u64) {
+        match reg {
+            GuestReg::X(n) => self.regs[n as usize] = value,
+            GuestReg::Sp => self.regs[31] = value,
+            GuestReg::Sys(r) => self.sys[r as usize] = value,
+        }
+    }
+
     pub const REGS_OFFSET: usize = 0;
     pub const PC_OFFSET: usize = 256;
     pub const NZCV_OFFSET: usize = 264;
@@ -58,7 +79,8 @@ impl GuestState {
     pub const EXCL_SIZE_OFFSET: usize = 816;
     pub const CAS_OLD_LO_OFFSET: usize = 824;
     pub const CAS_OLD_HI_OFFSET: usize = 832;
-    pub const SIZE: usize = 840;
+    pub const SYS_OFFSET: usize = 840;
+    pub const SIZE: usize = 904;
 
     /// Offset of register `index` (0–31) in the struct.
     pub const fn reg_offset(index: usize) -> usize {
@@ -88,5 +110,6 @@ const _: () = {
     assert!(core::mem::offset_of!(GuestState, excl_size) == GuestState::EXCL_SIZE_OFFSET);
     assert!(core::mem::offset_of!(GuestState, cas_old_lo) == GuestState::CAS_OLD_LO_OFFSET);
     assert!(core::mem::offset_of!(GuestState, cas_old_hi) == GuestState::CAS_OLD_HI_OFFSET);
+    assert!(core::mem::offset_of!(GuestState, sys) == GuestState::SYS_OFFSET);
     assert!(core::mem::size_of::<GuestState>() == GuestState::SIZE);
 };

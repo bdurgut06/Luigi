@@ -92,6 +92,10 @@ back to building the nibble.
 - Complex or rare instructions (for example `FRECPE`, `SHA512H`, cache maintenance, some sysregs) lower to
   `call_helper`. Each helper is a plain Rust function, easy to test against architecture pseudocode.
 - PC-relative values (`ADR`, `ADRP`, literal loads) are folded to constants at lift time.
+- System registers without side effects (`SP_EL0`, `TPIDR_EL0`, `TPIDRRO_EL0`, `TPIDR_EL1`, `ELR_EL1`, `SPSR_EL1`,
+  `ESR_EL1`, `FAR_EL1`) are fields of the context block, and `MRS`/`MSR` of them become `get_reg`/`set_reg`. Linux
+  reads `SP_EL0` to find the current task, so leaving translated code for each read dominated the boot time. The lifter
+  is told the exception level and does this only where the access is allowed; every other access goes to the stub.
 
 ## 4. Optimization passes (`luigi-opt`)
 
@@ -113,7 +117,8 @@ Passes must be **linear or near-linear** in region size. Superlinear passes need
 
 **Status (M2):** passes 1, 2, 3 (with identity simplifications such as `x - x`, `trunc(zext x)` and constant
 `cond_br`) and 5 run in `luigi_opt::optimize`; 4 is in the backend. Forwarding keeps every `set_reg` that comes
-before a possibly faulting access, so guest state stays precise at faults.
+before a possibly faulting access, so guest state stays precise at faults. Pass 3 also shares repeated `trunc` and
+`extract` operations within a block, because the lifter truncates at every 32-bit use of a register.
 
 ## 5. Register allocation
 
@@ -123,7 +128,9 @@ before a possibly faulting access, so guest state stays precise at faults.
   guest register. Guest-to-x86 address relocation lives in `GS.base`, so it costs no register.
 - **Linear-scan allocator** over the SSA region in reverse postorder. Regions are acyclic, so each value's
   interval runs from its definition to its last use, and it keeps one location (register or spill slot) for that
-  whole interval. When registers run out, the interval that ends last is spilled. Guest registers are loaded from
+  whole interval. When registers run out, the interval that ends last is spilled. A result takes over the register of
+  an operand that ends at the same instruction where the x86 form allows it, which saves the move that two-operand
+  instructions otherwise need. Guest registers are loaded from
   the context block on first use and written back at exits only if modified (the forwarding pass).
 - **Status (M2):** allocatable registers are `rbx, rsi, rdi, r8, r9, r10, r12, r13, r14, rbp`; `rax, rcx, rdx,
   r11` are scratch for instruction sequences (division, shifts by `cl`, spilled operands), `r15` is the context

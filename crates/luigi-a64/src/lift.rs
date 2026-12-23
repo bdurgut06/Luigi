@@ -2,8 +2,8 @@
 
 use luigi_helpers::HelperId;
 use luigi_ir::{
-    AtomicOp, BinaryOp, Builder, Cond, ExceptionKind, FenceKind, GuestReg, IntCC, Ordering, Region, Type, UnaryOp,
-    Value,
+    AtomicOp, BinaryOp, Builder, Cond, ExceptionKind, FenceKind, GuestReg, IntCC, Ordering, PlainSysReg, Region, Type,
+    UnaryOp, Value,
 };
 
 use crate::decode::decode;
@@ -18,38 +18,55 @@ pub const PAGE_SIZE: u64 = 4096;
 /// page boundary, or after `max_insns` instructions. `fetch` returns the instruction word at a guest address, or
 /// `None` if it cannot be fetched (the region then ends with an `insn_abort` exit at that address).
 pub fn lift_block(pc: u64, max_insns: usize, fetch: &mut dyn FnMut(u64) -> Option<u32>) -> Region {
-    lift_block_with_fp(pc, max_insns, true, fetch)
+    lift_block_with(pc, max_insns, LiftConfig::default(), fetch)
 }
 
-/// Lifts the guest block starting at `pc`, emitting `ExceptionKind::FpTrap` when `!fp_enabled` and an
-/// FP/AdvSIMD instruction is encountered (per `CPACR_EL1.FPEN`).
-pub fn lift_block_with_fp(
+/// The CPU state that a block is lifted for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LiftConfig {
+    /// `CPACR_EL1.FPEN` allows FP/AdvSIMD instructions. If not, the first one becomes an `ExceptionKind::FpTrap`.
+    pub fp_enabled: bool,
+    /// The Exception level, to access [`PlainSysReg`]s in the block. `None` makes every such access an exception exit.
+    pub el: Option<u8>,
+}
+
+impl Default for LiftConfig {
+    fn default() -> LiftConfig {
+        LiftConfig {
+            fp_enabled: true,
+            el: None,
+        }
+    }
+}
+
+/// Like [`lift_block`], for a given CPU state.
+pub fn lift_block_with(
     pc: u64,
     max_insns: usize,
-    fp_enabled: bool,
+    config: LiftConfig,
     fetch: &mut dyn FnMut(u64) -> Option<u32>,
 ) -> Region {
-    lift(Builder::new(pc), max_insns, fp_enabled, fetch)
+    lift(Builder::new(pc), max_insns, config, fetch)
 }
 
-/// Like [`lift_block_with_fp`], but the region is relocatable ([`Region::relocatable`]): it can run wherever a
+/// Like [`lift_block_with`], but the region is relocatable ([`Region::relocatable`]): it can run wherever a
 /// page with the same contents is mapped.
 pub fn lift_block_relocatable(
     pc: u64,
     max_insns: usize,
-    fp_enabled: bool,
+    config: LiftConfig,
     fetch: &mut dyn FnMut(u64) -> Option<u32>,
 ) -> Region {
     let page = pc & !(PAGE_SIZE - 1);
     let builder = Builder::new_relocatable(pc - page);
-    lift(builder, max_insns, fp_enabled, &mut |offset| {
+    lift(builder, max_insns, config, &mut |offset| {
         fetch(page.wrapping_add(offset))
     })
 }
 
-fn lift(builder: Builder, max_insns: usize, fp_enabled: bool, fetch: &mut dyn FnMut(u64) -> Option<u32>) -> Region {
+fn lift(builder: Builder, max_insns: usize, config: LiftConfig, fetch: &mut dyn FnMut(u64) -> Option<u32>) -> Region {
     let mut pc = builder.region().entry_pc;
-    let mut lifter = Lifter { b: builder };
+    let mut lifter = Lifter { b: builder, config };
     for i in 0..max_insns.max(1) {
         if i > 0 && pc.is_multiple_of(PAGE_SIZE) {
             break;
@@ -60,7 +77,7 @@ fn lift(builder: Builder, max_insns: usize, fp_enabled: bool, fetch: &mut dyn Fn
             return lifter.b.finish();
         };
         let insn = decode(word);
-        if !fp_enabled && insn.is_fp_simd() {
+        if !config.fp_enabled && insn.is_fp_simd() {
             lifter.b.exit_exception(ExceptionKind::FpTrap, pc, 0);
             return lifter.b.finish();
         }
@@ -75,7 +92,27 @@ fn lift(builder: Builder, max_insns: usize, fp_enabled: bool, fetch: &mut dyn Fn
 
 struct Lifter {
     b: Builder,
+    config: LiftConfig,
 }
+
+/// Returns the plain system register that `reg` encodes, if `el` may access it.
+fn plain_sysreg(reg: SysReg, el: Option<u8>, write: bool) -> Option<GuestReg> {
+    let (reg, el0) = match reg {
+        SysReg::SP_EL0 => (PlainSysReg::SpEl0, false),
+        SysReg::TPIDR_EL0 => (PlainSysReg::TpidrEl0, true),
+        SysReg::TPIDRRO_EL0 => (PlainSysReg::TpidrroEl0, !write),
+        SysReg::TPIDR_EL1 => (PlainSysReg::TpidrEl1, false),
+        SysReg::ELR_EL1 => (PlainSysReg::ElrEl1, false),
+        SysReg::SPSR_EL1 => (PlainSysReg::SpsrEl1, false),
+        SysReg::ESR_EL1 => (PlainSysReg::EsrEl1, false),
+        SysReg::FAR_EL1 => (PlainSysReg::FarEl1, false),
+        _ => return None,
+    };
+    (el? != 0 || el0).then_some(GuestReg::Sys(reg))
+}
+
+/// Bytes that `DC ZVA` clears (`DCZID_EL0.BS`).
+const ZVA_SIZE: u64 = 64;
 
 const fn ty(sf: bool) -> Type {
     if sf { Type::I64 } else { Type::I32 }
@@ -348,11 +385,21 @@ impl Lifter {
                 self.b.set_fpsr(v);
             }
             Insn::Mrs { rt, reg } => {
+                if let Some(reg) = plain_sysreg(reg, self.config.el, false) {
+                    let v = self.b.get_reg(reg);
+                    self.set(rt, v, false);
+                    return false;
+                }
                 let imm = ((reg.0 as u32) << 5) | rt as u32;
                 self.b.exit_exception(ExceptionKind::Mrs, pc, imm);
                 return true;
             }
             Insn::Msr { reg, rt } => {
+                if let Some(reg) = plain_sysreg(reg, self.config.el, true) {
+                    let v = self.x(rt, false);
+                    self.b.set_reg(reg, v);
+                    return false;
+                }
                 let imm = ((reg.0 as u32) << 5) | rt as u32;
                 self.b.exit_exception(ExceptionKind::Msr, pc, imm);
                 return true;
@@ -362,6 +409,42 @@ impl Lifter {
                 self.b.exit_exception(ExceptionKind::MsrImm, pc, imm);
                 return true;
             }
+            // DC ZVA
+            Insn::Sys {
+                l: false,
+                op1: 3,
+                crn: 7,
+                crm: 4,
+                op2: 1,
+                rt,
+            } => {
+                let va = self.x(rt, false);
+                let align = self.b.i64(!(ZVA_SIZE - 1));
+                let line = self.b.and(va, align);
+                let zero = self.b.i64(0);
+                for offset in (0..ZVA_SIZE).step_by(8) {
+                    let offset = self.b.i64(offset);
+                    let addr = self.b.add(line, offset);
+                    self.b.store(addr, zero, Ordering::Plain);
+                }
+            }
+            // DC CVAC, CVAU, CVAP, CIVAC (EL0 and EL1), IVAC, ISW, CSW, CISW (EL1): the host's caches are coherent.
+            Insn::Sys {
+                l: false,
+                op1: 3,
+                crn: 7,
+                crm: 10..=12 | 14,
+                op2: 1,
+                ..
+            } => {}
+            Insn::Sys {
+                l: false,
+                op1: 0,
+                crn: 7,
+                crm: 6 | 10 | 14,
+                op2: 1 | 2,
+                ..
+            } if self.config.el == Some(1) => {}
             Insn::Sys {
                 l,
                 op1,

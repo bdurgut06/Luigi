@@ -6,9 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
-
-use luigi_ir::{BinaryOp, Block, ExtOp, GuestReg, Inst, Region, Value, interp, mask, verify};
+use luigi_ir::{BinaryOp, ExtOp, GuestReg, Inst, PlainSysReg, Region, Type, Value, interp, mask, verify};
 
 /// Runs the standard pass pipeline. In debug builds the region is verified after every pass.
 pub fn optimize(region: &mut Region) {
@@ -62,24 +60,115 @@ fn slot_write(inst: &Inst) -> Option<(Slot, Value)> {
     }
 }
 
-fn is_fp_slot(slot: Slot) -> bool {
-    !matches!(slot, Slot::Reg(_) | Slot::PcPage)
+impl Slot {
+    const COUNT: usize = 31 + 1 + PlainSysReg::ALL.len() + 1 + 1 + 2 + 64;
+
+    /// A dense number: first what helpers leave alone, then the slots from [`FIRST_FP_SLOT`] on.
+    fn index(self) -> usize {
+        match self {
+            Slot::Reg(GuestReg::X(n)) => n as usize,
+            Slot::Reg(GuestReg::Sp) => 31,
+            Slot::Reg(GuestReg::Sys(reg)) => 32 + reg as usize,
+            Slot::PcPage => FIRST_FP_SLOT - 1,
+            Slot::Flags => FIRST_FP_SLOT,
+            Slot::Fpcr => FIRST_FP_SLOT + 1,
+            Slot::Fpsr => FIRST_FP_SLOT + 2,
+            Slot::VregHalf(reg, hi) => FIRST_FP_SLOT + 3 + 2 * reg as usize + hi as usize,
+        }
+    }
 }
 
-/// Applies a substitution map (value → replacement, possibly chained) to every operand.
-fn substitute(region: &mut Region, subst: &HashMap<Value, Value>) {
-    if subst.is_empty() {
-        return;
+/// Helpers may access the slots from this one on (flags and FP/SIMD state).
+const FIRST_FP_SLOT: usize = 32 + PlainSysReg::ALL.len() + 1;
+
+/// A set of [`Slot`]s.
+#[derive(Clone, Copy, Default)]
+struct SlotSet(u128);
+
+const _: () = assert!(Slot::COUNT <= 128);
+
+impl SlotSet {
+    fn contains(self, slot: Slot) -> bool {
+        self.0 >> slot.index() & 1 != 0
     }
-    let resolve = |mut v: Value| {
-        while let Some(&next) = subst.get(&v) {
+
+    fn insert(&mut self, slot: Slot) {
+        self.0 |= 1 << slot.index();
+    }
+
+    fn remove(&mut self, slot: Slot) {
+        self.0 &= !(1 << slot.index());
+    }
+
+    fn remove_fp(&mut self) {
+        self.0 &= (1 << FIRST_FP_SLOT) - 1;
+    }
+}
+
+/// The values that guest state is known to hold.
+#[derive(Clone)]
+struct Known {
+    set: SlotSet,
+    /// Meaningful for the slots in `set`.
+    values: [Value; Slot::COUNT],
+}
+
+impl Known {
+    const NOTHING: Known = Known {
+        set: SlotSet(0),
+        values: [Value(0); Slot::COUNT],
+    };
+
+    fn get(&self, slot: Slot) -> Option<Value> {
+        self.set.contains(slot).then(|| self.values[slot.index()])
+    }
+
+    fn insert(&mut self, slot: Slot, value: Value) {
+        self.set.insert(slot);
+        self.values[slot.index()] = value;
+    }
+}
+
+/// Replacements for values, possibly chained.
+struct Substitution {
+    /// By value; a value that is not replaced maps to itself.
+    to: Vec<Value>,
+    empty: bool,
+}
+
+impl Substitution {
+    fn new(region: &Region) -> Substitution {
+        Substitution {
+            to: (0..region.num_insts() as u32).map(Value).collect(),
+            empty: true,
+        }
+    }
+
+    fn insert(&mut self, from: Value, to: Value) {
+        self.to[from.index()] = to;
+        self.empty = false;
+    }
+
+    fn resolve(&self, mut v: Value) -> Value {
+        loop {
+            let next = self.to[v.index()];
+            if next == v {
+                return v;
+            }
             v = next;
         }
-        v
-    };
-    for b in region.blocks().collect::<Vec<_>>() {
-        for v in region.block_insts(b).to_vec() {
-            region.inst_mut(v).for_each_arg_mut(|a| *a = resolve(*a));
+    }
+}
+
+/// Applies a substitution to every operand.
+fn substitute(region: &mut Region, subst: &Substitution) {
+    if subst.empty {
+        return;
+    }
+    for b in region.blocks() {
+        for i in 0..region.block_insts(b).len() {
+            let v = region.block_insts(b)[i];
+            region.inst_mut(v).for_each_arg_mut(|a| *a = subst.resolve(*a));
         }
     }
 }
@@ -93,59 +182,62 @@ fn substitute(region: &mut Region, subst: &HashMap<Value, Value>) {
 pub fn forward_guest_state(region: &mut Region) {
     let order = region.reverse_postorder();
     let preds = region.predecessors();
-    let mut end_state: HashMap<Block, HashMap<Slot, Value>> = HashMap::new();
-    let mut subst = HashMap::new();
+    // What is known at the end of each block, if another block may continue from there.
+    let mut end_state: Vec<Option<Known>> = vec![None; region.num_blocks()];
+    let mut subst = Substitution::new(region);
+    let mut known = Known::NOTHING;
 
     for &b in &order {
-        let mut known = match preds[b.index()].as_slice() {
-            [single] => end_state.get(single).cloned().unwrap_or_default(),
-            _ => HashMap::new(),
-        };
-        let insts = region.block_insts(b).to_vec();
-        let mut keep = Vec::with_capacity(insts.len());
-        for v in insts {
+        match preds[b.index()].as_slice() {
+            [single] if let Some(state) = &end_state[single.index()] => known.clone_from(state),
+            _ => known.set = SlotSet::default(),
+        }
+        let mut insts = std::mem::take(region.block_insts_mut(b));
+        insts.retain(|&v| {
             let inst = region.inst(v);
             if let Some(slot) = slot_read(inst) {
-                if let Some(&value) = known.get(&slot) {
+                if let Some(value) = known.get(slot) {
                     subst.insert(v, value);
-                    continue;
+                    return false;
                 }
                 known.insert(slot, v);
             } else if let Some((slot, value)) = slot_write(inst) {
                 known.insert(slot, value);
             } else if matches!(inst, Inst::CallHelper { .. }) {
-                known.retain(|&s, _| !is_fp_slot(s));
+                known.set.remove_fp();
             }
-            keep.push(v);
+            true
+        });
+        *region.block_insts_mut(b) = insts;
+        if order.len() > 1 {
+            end_state[b.index()] = Some(known.clone());
         }
-        *region.block_insts_mut(b) = keep;
-        end_state.insert(b, known);
     }
     substitute(region, &subst);
 
     // Dead stores, per block, scanning backwards.
     for b in order {
-        let insts = region.block_insts(b).to_vec();
-        let mut overwritten: Vec<Slot> = Vec::new();
-        let mut keep = Vec::with_capacity(insts.len());
-        for &v in insts.iter().rev() {
+        let mut insts = std::mem::take(region.block_insts_mut(b));
+        let mut overwritten = SlotSet::default();
+        insts.reverse();
+        insts.retain(|&v| {
             let inst = region.inst(v);
             if let Some((slot, _)) = slot_write(inst) {
-                if overwritten.contains(&slot) {
-                    continue;
+                if overwritten.contains(slot) {
+                    return false;
                 }
-                overwritten.push(slot);
+                overwritten.insert(slot);
             } else if let Some(slot) = slot_read(inst) {
-                overwritten.retain(|s| *s != slot);
+                overwritten.remove(slot);
             } else if matches!(inst, Inst::CallHelper { .. }) {
-                overwritten.retain(|s| !is_fp_slot(*s));
+                overwritten.remove_fp();
             } else if inst.may_fault() {
-                overwritten.clear();
+                overwritten = SlotSet::default();
             }
-            keep.push(v);
-        }
-        keep.reverse();
-        *region.block_insts_mut(b) = keep;
+            true
+        });
+        insts.reverse();
+        *region.block_insts_mut(b) = insts;
     }
 }
 
@@ -153,17 +245,15 @@ pub fn forward_guest_state(region: &mut Region) {
 /// identities (`x + 0`, `x & -1`, `trunc(zext(x))`, `select` on a constant, …) are replaced by their operand;
 /// `cond_br` on a constant becomes `br`.
 pub fn fold_constants(region: &mut Region) {
-    let mut subst: HashMap<Value, Value> = HashMap::new();
-    let resolve = |subst: &HashMap<Value, Value>, mut v: Value| {
-        while let Some(&n) = subst.get(&v) {
-            v = n;
-        }
-        v
-    };
+    let mut subst = Substitution::new(region);
+    // Narrowing instructions of the current block, to share repeated ones: the lifter truncates at every 32-bit use.
+    let mut narrowed: Vec<(Narrowing, Value)> = Vec::new();
 
     for b in region.reverse_postorder() {
-        for v in region.block_insts(b).to_vec() {
-            region.inst_mut(v).for_each_arg_mut(|a| *a = resolve(&subst, *a));
+        narrowed.clear();
+        for i in 0..region.block_insts(b).len() {
+            let v = region.block_insts(b)[i];
+            region.inst_mut(v).for_each_arg_mut(|a| *a = subst.resolve(*a));
             let inst = region.inst(v).clone();
 
             if let Inst::CondBr { cond, then, els } = inst {
@@ -177,30 +267,49 @@ pub fn fold_constants(region: &mut Region) {
             if region.data(v).ty.is_none() || matches!(inst, Inst::Const { .. }) {
                 continue;
             }
-            let mut all_const = true;
-            inst.for_each_arg(|a| all_const &= region.as_const(a).is_some());
-            if all_const && !inst.args().is_empty() {
-                let consts: HashMap<Value, u128> = inst
-                    .args()
-                    .into_iter()
-                    .map(|a| (a, region.as_const(a).expect("checked")))
-                    .collect();
-                if let Some(value) = interp::eval_pure(region, v, |a| consts[&a]) {
-                    *region.inst_mut(v) = Inst::Const { value };
-                    continue;
-                }
+            let (mut has_args, mut all_const) = (false, true);
+            inst.for_each_arg(|a| {
+                has_args = true;
+                all_const &= region.as_const(a).is_some();
+            });
+            if has_args
+                && all_const
+                && let Some(value) = interp::eval_pure(region, v, |a| region.as_const(a).expect("checked"))
+            {
+                *region.inst_mut(v) = Inst::Const { value };
+                continue;
             }
             if let Some(replacement) = simplify(region, &inst, v) {
                 match replacement {
-                    Simplified::Value(r) => {
-                        subst.insert(v, r);
-                    }
+                    Simplified::Value(r) => subst.insert(v, r),
                     Simplified::Const(c) => *region.inst_mut(v) = Inst::Const { value: c },
+                }
+            } else if let Some(key) = narrowing(region, &inst, v) {
+                match narrowed.iter().find(|(k, _)| *k == key) {
+                    Some(&(_, first)) => subst.insert(v, first),
+                    None => narrowed.push((key, v)),
                 }
             }
         }
     }
     substitute(region, &subst);
+}
+
+/// Identifies a truncation or bit-field extraction: `(arg, result type, lsb, width, signed)`.
+type Narrowing = (Value, Type, u8, u8, bool);
+
+fn narrowing(region: &Region, inst: &Inst, v: Value) -> Option<Narrowing> {
+    let ty = region.data(v).ty?;
+    match *inst {
+        Inst::Ext { op: ExtOp::Trunc, arg } => Some((arg, ty, 0, 0, false)),
+        Inst::Extract {
+            arg,
+            lsb,
+            width,
+            signed,
+        } => Some((arg, ty, lsb, width, signed)),
+        _ => None,
+    }
 }
 
 enum Simplified {

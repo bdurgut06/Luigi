@@ -19,8 +19,8 @@ pub use inst::{Block, Inst, InstData, Value};
 pub use region::{Builder, Region};
 pub use state::GuestState;
 pub use types::{
-    AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp, mask,
-    sign_extend,
+    AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, PlainSysReg, Type, UnaryOp,
+    mask, sign_extend,
 };
 pub use verify::{VerifyError, verify};
 

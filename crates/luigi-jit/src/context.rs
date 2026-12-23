@@ -3,7 +3,7 @@
 use std::mem::{offset_of, size_of};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use luigi_ir::GuestState;
+use luigi_ir::{GuestState, PlainSysReg};
 use luigi_x86::abi::ctx;
 
 /// 16-byte aligned, because translated code accesses `vregs` with aligned SSE loads and stores.
@@ -40,6 +40,8 @@ pub struct Context {
     pub cas_old_hi: u64,
     /// Guest address of the page that relocatable code runs from.
     pub pc_page: u64,
+    /// Indexed by [`PlainSysReg`].
+    pub sys: [u64; PlainSysReg::ALL.len()],
 }
 
 impl Default for Context {
@@ -68,6 +70,7 @@ impl Default for Context {
             cas_old_lo: 0,
             cas_old_hi: 0,
             pc_page: 0,
+            sys: [0; PlainSysReg::ALL.len()],
         }
     }
 }
@@ -95,6 +98,7 @@ const _: () = {
     assert!(offset_of!(Context, cas_old_lo) == ctx::CAS_OLD_LO as usize);
     assert!(offset_of!(Context, cas_old_hi) == ctx::CAS_OLD_HI as usize);
     assert!(offset_of!(Context, pc_page) == ctx::PC_PAGE as usize);
+    assert!(offset_of!(Context, sys) == ctx::SYS as usize);
     assert!(size_of::<Context>() == ctx::SIZE.next_multiple_of(16));
 };
 
@@ -122,6 +126,7 @@ impl Context {
         self.excl_size = state.excl_size;
         self.cas_old_lo = state.cas_old_lo;
         self.cas_old_hi = state.cas_old_hi;
+        self.sys = state.sys;
     }
 
     pub fn store(&self, state: &mut GuestState) {
@@ -137,6 +142,7 @@ impl Context {
         state.excl_size = self.excl_size;
         state.cas_old_lo = self.cas_old_lo;
         state.cas_old_hi = self.cas_old_hi;
+        state.sys = self.sys;
     }
 
     pub fn to_state(&self) -> GuestState {

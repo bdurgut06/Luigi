@@ -3,10 +3,12 @@
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
+use luigi_ir::PlainSysReg;
 use luigi_jit::Context;
 use luigi_mmu::proto::{
-    CALL_UNDEF, ESR_UNDEF, ExitCmd, FEAT_FSGSBASE, FEAT_INVPCID, FEAT_PCID, FEAT_SMEP, LUIGI_EXIT_PORT, PHYSMAP_FLUSH,
-    PHYSMAP_SYNC, PSTATE_DAIF_MASK, PSTATE_EL1H, PSTATE_NZCV_MASK, RAM_FLAG_READONLY, RamRegion, VcpuPrivState, sysreg,
+    CALL_UNDEF, CTX_OFF_SYS, ESR_UNDEF, ExitCmd, FEAT_FSGSBASE, FEAT_INVPCID, FEAT_PCID, FEAT_SMEP, LUIGI_EXIT_PORT,
+    PHYSMAP_FLUSH, PHYSMAP_SYNC, PSTATE_DAIF_MASK, PSTATE_EL1H, PSTATE_NZCV_MASK, PlainSysRegs, RAM_FLAG_READONLY,
+    RamRegion, VcpuPrivState, sysreg,
 };
 use luigi_mmu::views::{
     CODE_EL1_SIZE, CODE_GPA_BASE, CODE_RW_SIZE, CTRL_GPA_BASE, CTRL_OFF_CTX, CTRL_OFF_PRIV, CTRL_OFF_PT_POOL,
@@ -746,7 +748,7 @@ impl ExternalMachine {
         let (sp_el0, sp_el1) = if (pstate & 0xF) == 0 || (pstate & 1) == 0 {
             (ctx.regs[31], ps.sp_el1)
         } else {
-            (ps.sp_el0, ctx.regs[31])
+            (ctx.sys[PlainSysReg::SpEl0 as usize], ctx.regs[31])
         };
         VcpuState {
             x,
@@ -763,15 +765,15 @@ impl ExternalMachine {
             mair_el1: ps.mair_el1,
             vbar_el1: ps.vbar_el1,
             cpacr_el1: ps.cpacr_el1,
-            elr_el1: ps.elr_el1,
-            spsr_el1: ps.spsr_el1,
-            esr_el1: ps.esr_el1,
-            far_el1: ps.far_el1,
+            elr_el1: ctx.sys[PlainSysReg::ElrEl1 as usize],
+            spsr_el1: ctx.sys[PlainSysReg::SpsrEl1 as usize],
+            esr_el1: ctx.sys[PlainSysReg::EsrEl1 as usize],
+            far_el1: ctx.sys[PlainSysReg::FarEl1 as usize],
             sp_el0,
             sp_el1,
-            tpidr_el0: ps.tpidr_el0,
-            tpidrro_el0: ps.tpidrro_el0,
-            tpidr_el1: ps.tpidr_el1,
+            tpidr_el0: ctx.sys[PlainSysReg::TpidrEl0 as usize],
+            tpidrro_el0: ctx.sys[PlainSysReg::TpidrroEl0 as usize],
+            tpidr_el1: ctx.sys[PlainSysReg::TpidrEl1 as usize],
             cntv_ctl_el0: ps.cntv_ctl_el0,
             cntv_cval_el0: ps.cntv_cval_el0,
             cntp_ctl_el0: ps.cntp_ctl_el0,
@@ -798,6 +800,14 @@ impl ExternalMachine {
         ctx.vregs = state.vregs;
         ctx.fpcr = state.fpcr;
         ctx.fpsr = state.fpsr;
+        ctx.sys[PlainSysReg::SpEl0 as usize] = state.sp_el0;
+        ctx.sys[PlainSysReg::TpidrEl0 as usize] = state.tpidr_el0;
+        ctx.sys[PlainSysReg::TpidrroEl0 as usize] = state.tpidrro_el0;
+        ctx.sys[PlainSysReg::TpidrEl1 as usize] = state.tpidr_el1;
+        ctx.sys[PlainSysReg::ElrEl1 as usize] = state.elr_el1;
+        ctx.sys[PlainSysReg::SpsrEl1 as usize] = state.spsr_el1;
+        ctx.sys[PlainSysReg::EsrEl1 as usize] = state.esr_el1;
+        ctx.sys[PlainSysReg::FarEl1 as usize] = state.far_el1;
 
         let ps = self.priv_state_mut();
         let needs_flush = ps.sctlr_el1 != state.sctlr_el1
@@ -814,15 +824,7 @@ impl ExternalMachine {
         ps.mair_el1 = state.mair_el1;
         ps.vbar_el1 = state.vbar_el1;
         ps.cpacr_el1 = state.cpacr_el1;
-        ps.elr_el1 = state.elr_el1;
-        ps.spsr_el1 = state.spsr_el1;
-        ps.esr_el1 = state.esr_el1;
-        ps.far_el1 = state.far_el1;
-        ps.sp_el0 = state.sp_el0;
         ps.sp_el1 = state.sp_el1;
-        ps.tpidr_el0 = state.tpidr_el0;
-        ps.tpidrro_el0 = state.tpidrro_el0;
-        ps.tpidr_el1 = state.tpidr_el1;
         ps.cntv_ctl_el0 = state.cntv_ctl_el0;
         ps.cntv_cval_el0 = state.cntv_cval_el0;
         ps.cntp_ctl_el0 = state.cntp_ctl_el0;
@@ -863,18 +865,14 @@ impl ExternalMachine {
         ctx.excl_val_lo = 0;
         ctx.excl_val_hi = 0;
         ctx.excl_size = 0;
+        ctx.sys = Default::default();
 
         let cntfrq = self.cntfrq_hz;
         let ps = self.priv_state_mut();
         ps.pstate = PSTATE_EL1H | PSTATE_DAIF_MASK;
         ps.active_el = 1;
         ps.active_mmu = 0;
-        ps.sp_el0 = 0;
         ps.sp_el1 = 0;
-        ps.elr_el1 = 0;
-        ps.spsr_el1 = 0;
-        ps.esr_el1 = 0;
-        ps.far_el1 = 0;
         ps.vbar_el1 = 0;
         ps.sctlr_el1 = 0;
         ps.tcr_el1 = 0;
@@ -883,9 +881,6 @@ impl ExternalMachine {
         ps.mair_el1 = 0;
         ps.cpacr_el1 = 0;
         ps.contextidr_el1 = 0;
-        ps.tpidr_el0 = 0;
-        ps.tpidrro_el0 = 0;
-        ps.tpidr_el1 = 0;
         ps.par_el1 = 0;
         ps.amair_el1 = 0;
         ps.afsr0_el1 = 0;
@@ -1035,7 +1030,7 @@ impl ExternalMachine {
                             let ps = unsafe { &mut *(ctrl.as_mut_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
                             let is_all = ps.exit_arg[0] != 0;
                             let val = ps.exit_arg[1];
-                            self.jit.invalidate(is_all, val, ctrl, ps);
+                            ps.exit_res[0] = self.jit.invalidate(is_all, val, ctrl, ps) as u64;
                         }
                         ExitCmd::TraceFlush => {
                             // SAFETY: `CTRL_OFF_PRIV` is owned by `self.ctrl_mem`.
@@ -1146,6 +1141,21 @@ impl ExternalMachine {
         }
     }
 }
+
+// The stub and translated code agree on where the plain system registers are.
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(Context, sys) == CTX_OFF_SYS);
+    assert!(std::mem::size_of::<PlainSysRegs>() == PlainSysReg::ALL.len() * 8);
+    assert!(offset_of!(PlainSysRegs, sp_el0) == PlainSysReg::SpEl0 as usize * 8);
+    assert!(offset_of!(PlainSysRegs, tpidr_el0) == PlainSysReg::TpidrEl0 as usize * 8);
+    assert!(offset_of!(PlainSysRegs, tpidrro_el0) == PlainSysReg::TpidrroEl0 as usize * 8);
+    assert!(offset_of!(PlainSysRegs, tpidr_el1) == PlainSysReg::TpidrEl1 as usize * 8);
+    assert!(offset_of!(PlainSysRegs, elr_el1) == PlainSysReg::ElrEl1 as usize * 8);
+    assert!(offset_of!(PlainSysRegs, spsr_el1) == PlainSysReg::SpsrEl1 as usize * 8);
+    assert!(offset_of!(PlainSysRegs, esr_el1) == PlainSysReg::EsrEl1 as usize * 8);
+    assert!(offset_of!(PlainSysRegs, far_el1) == PlainSysReg::FarEl1 as usize * 8);
+};
 
 /// `OSLSR_EL1.OSLM` value for "OS lock implemented".
 const OSLSR_OSLM: u64 = 0x8;

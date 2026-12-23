@@ -3,15 +3,20 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use luigi_mmu::proto::{FEAT_PCID, PHYSMAP_FLUSH, VcpuPrivState};
-use luigi_mmu::views::{PRIV_VA, code_exec_to_rw, pa_to_physmap};
-use luigi_mmu::walk::TCR_A1;
+use luigi_mmu::views::{
+    EL0_LOOKUP_RW_VA, EL0_LOOKUP_VA, PRIV_VA, code_exec_to_rw, kernel_va_to_x86, pa_to_physmap, user_va_to_x86,
+};
+use luigi_mmu::walk::{TCR_A1, WalkResult};
 
-use crate::arch::{invpcid, read_cr3, write_cr3};
+use crate::arch::{invpcid, read_cr3, wrgsbase, write_cr3};
 
 const PTE_P: u64 = 1 << 0;
 const PTE_RW: u64 = 1 << 1;
 const PTE_US: u64 = 1 << 2;
 const PTE_PS: u64 = 1 << 7;
+/// Software bit in a non-leaf entry: some leaf below it is only a piece of a guest block at least as large as the
+/// range of this entry. A `TLBI` for any address in the block must drop all pieces, so it drops the whole range.
+const PTE_SPLIT: u64 = 1 << 9;
 const PTE_NX: u64 = 1 << 63;
 const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -50,7 +55,84 @@ impl UserRoot {
 #[derive(Clone, Copy)]
 struct ChainRecord {
     site_va: u64,
+    /// Guest address of the page that the branch goes to.
+    target_page: u64,
     orig_rel32: u32,
+}
+
+/// Guest addresses that lookup entries and chains may lead to, as hashed bitmaps: `contains` can return true for an
+/// address that was never inserted, but not the other way round.
+struct CodeSet {
+    /// 4 KiB pages, by the low bits of the page number.
+    pages: [u64; 64],
+    /// 2 MiB ranges with code that is mapped by a guest block. A `TLBI` for one address covers the whole block.
+    blocks: [u64; 64],
+    /// Code in a 1 GiB guest block.
+    huge: bool,
+    empty: bool,
+}
+
+enum CodeHit {
+    None,
+    Page,
+    Block,
+}
+
+impl CodeSet {
+    const fn new() -> CodeSet {
+        CodeSet {
+            pages: [0; 64],
+            blocks: [0; 64],
+            huge: false,
+            empty: true,
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.empty {
+            *self = CodeSet::new();
+        }
+    }
+
+    const fn bit(number: u64) -> (usize, u64) {
+        ((number >> 6) as usize & 63, 1 << (number & 63))
+    }
+
+    fn insert(&mut self, va: u64, page_size: u64) {
+        self.empty = false;
+        let (map, (word, mask)) = match page_size {
+            0..0x20_0000 => (&mut self.pages, Self::bit(va >> 12)),
+            0x20_0000..0x4000_0000 => (&mut self.blocks, Self::bit(va >> 21)),
+            _ => {
+                self.huge = true;
+                return;
+            }
+        };
+        map[word] |= mask;
+    }
+
+    fn lookup(&self, va: u64) -> CodeHit {
+        let (word, mask) = Self::bit(va >> 21);
+        if self.huge || (self.blocks[word] & mask) != 0 {
+            return CodeHit::Block;
+        }
+        let (word, mask) = Self::bit(va >> 12);
+        if (self.pages[word] & mask) != 0 {
+            CodeHit::Page
+        } else {
+            CodeHit::None
+        }
+    }
+}
+
+/// True if `va` is translated by `TTBR1_EL1`.
+const fn is_high(va: u64) -> bool {
+    (va & (1 << 55)) != 0
+}
+
+/// Compares the page numbers of two addresses, ignoring the tag byte.
+const fn same_page(a: u64, b: u64) -> bool {
+    (a ^ b) & 0x00FF_FFFF_FFFF_F000 == 0
 }
 
 pub struct ShadowState {
@@ -73,11 +155,19 @@ pub struct ShadowState {
     lru_clock: u64,
     features: u64,
     loaded_cr3: u64,
+    loaded_gs: Option<u64>,
     /// Recorded cross-page direct chain patches so `TLBI`/`IC`/`SCTLR.M` can unlink them atomically.
     chains: [ChainRecord; MAX_CHAINS],
     chain_count: usize,
     /// `VcpuPrivState::jit_epoch` the chain records belong to.
     chain_epoch: u32,
+    /// Code below bit 55 (`TTBR0_EL1`) and above it (`TTBR1_EL1`) that lookup entries and chains may lead to.
+    low_code: CodeSet,
+    high_code: CodeSet,
+    /// EL1 ran code from a `TTBR0_EL1` address, so the EL1 lookup table and chains depend on `TTBR0_EL1` too.
+    el1_low_code: bool,
+    /// The kernel root or EL1 code depends on a non-global `TTBR1_EL1` mapping, i.e. on the current ASID.
+    kernel_non_global: bool,
 }
 
 static mut SHADOW: ShadowState = ShadowState {
@@ -97,12 +187,18 @@ static mut SHADOW: ShadowState = ShadowState {
     lru_clock: 0,
     features: 0,
     loaded_cr3: 0,
+    loaded_gs: None,
     chains: [ChainRecord {
         site_va: 0,
+        target_page: 0,
         orig_rel32: 0,
     }; MAX_CHAINS],
     chain_count: 0,
     chain_epoch: 0,
+    low_code: CodeSet::new(),
+    high_code: CodeSet::new(),
+    el1_low_code: false,
+    kernel_non_global: false,
 };
 
 /// Returns mutable access to the single-vCPU shadow page-table manager.
@@ -125,6 +221,7 @@ impl ShadowState {
         self.flat_pdpt256_pa = priv_state.window_pdpt_pa;
         self.features = priv_state.features;
         self.loaded_cr3 = read_cr3() & (PTE_ADDR_MASK | 0xFFF);
+        self.loaded_gs = None;
 
         // After a vCPU reset the flat root still points at tables from the previous run, but `pool_used` was just
         // rewound and those pages are about to be reused. Drop the old entries before allocating anything.
@@ -136,6 +233,10 @@ impl ShadowState {
         self.lru_clock = 0;
         self.chain_count = 0;
         self.chain_epoch = jit_epoch();
+        self.low_code.clear();
+        self.high_code.clear();
+        self.el1_low_code = false;
+        self.kernel_non_global = false;
 
         let pml4_256_flags = PTE_P | PTE_RW | PTE_US;
         let (k_pml4, k_pdpt) = self.new_root_with_window(pml4_256_flags);
@@ -289,7 +390,17 @@ impl ShadowState {
         }
     }
 
+    /// Sets `GS.base`, skipping redundant writes.
+    pub fn load_gs(&mut self, base: u64) {
+        if self.loaded_gs != Some(base) {
+            self.loaded_gs = Some(base);
+            wrgsbase(base);
+        }
+    }
+
     /// Maps a single guest leaf page (4 KiB or 2 MiB) into `pml4_pa`. Always sets `NX = 1` (P-1).
+    ///
+    /// `guest_size` is the size of the guest page or block that the leaf is (a piece of).
     #[allow(clippy::too_many_arguments)]
     pub fn map_leaf(
         &mut self,
@@ -300,20 +411,22 @@ impl ShadowState {
         user: bool,
         large_2m: bool,
         el0_accessible_in_kernel: bool,
+        guest_size: u64,
     ) {
         if self
-            .try_map_leaf(pml4_pa, x86_va, gpa, writable, user, large_2m)
+            .try_map_leaf(pml4_pa, x86_va, gpa, writable, user, large_2m, guest_size)
             .is_err()
         {
             // Pool exhausted: flush all non-window shadow roots and retry once.
             self.flush_all();
-            let _ = self.try_map_leaf(pml4_pa, x86_va, gpa, writable, user, large_2m);
+            let _ = self.try_map_leaf(pml4_pa, x86_va, gpa, writable, user, large_2m, guest_size);
         }
         if pml4_pa == self.kernel_pml4_pa && el0_accessible_in_kernel {
             self.ttbr1_el0_count = self.ttbr1_el0_count.saturating_add(1);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_map_leaf(
         &mut self,
         pml4_pa: u64,
@@ -322,6 +435,7 @@ impl ShadowState {
         writable: bool,
         user: bool,
         large_2m: bool,
+        guest_size: u64,
     ) -> Result<(), ()> {
         let i4 = ((x86_va >> 39) & 0x1FF) as usize;
         let i3 = ((x86_va >> 30) & 0x1FF) as usize;
@@ -333,6 +447,9 @@ impl ShadowState {
 
         let pdpt_pa = self.ensure_table(pml4_pa, i4)?;
         let pd_pa = self.ensure_table(pdpt_pa, i3)?;
+        if guest_size >= (1 << 30) {
+            self.mark_split(pdpt_pa, i3);
+        }
 
         let leaf_flags = PTE_P | if writable { PTE_RW } else { 0 } | if user { PTE_US } else { 0 } | PTE_NX;
 
@@ -349,12 +466,143 @@ impl ShadowState {
         }
 
         let pt_pa = self.ensure_table(pd_pa, i2)?;
+        if guest_size >= (2 << 20) {
+            self.mark_split(pd_pa, i2);
+        }
         let old = self.read_table_entry(pt_pa, i1);
         self.write_table_entry(pt_pa, i1, (gpa & !0xFFF) | leaf_flags);
         if (old & PTE_P) != 0 {
             crate::arch::invlpg(x86_va);
         }
         Ok(())
+    }
+
+    fn mark_split(&mut self, table_pa: u64, idx: usize) {
+        let entry = self.read_table_entry(table_pa, idx);
+        self.write_table_entry(table_pa, idx, entry | PTE_SPLIT);
+    }
+
+    /// Removes the leaf that maps `x86_va` from `pml4_pa`, together with all other pieces of the same guest block.
+    fn unmap_leaf(&mut self, pml4_pa: u64, pcid: u16, x86_va: u64) {
+        let i4 = ((x86_va >> 39) & 0x1FF) as usize;
+        let mut table = self.read_table_entry(pml4_pa, i4);
+        if (table & PTE_P) == 0 || (i4 == WINDOW_PML4_IDX && ((x86_va >> 30) & 0x1FF) < WINDOW_PDPT_END as u64) {
+            return;
+        }
+        for shift in [30, 21, 12] {
+            let table_pa = table & PTE_ADDR_MASK;
+            let idx = ((x86_va >> shift) & 0x1FF) as usize;
+            let entry = self.read_table_entry(table_pa, idx);
+            if (entry & PTE_P) == 0 {
+                return;
+            }
+            if shift == 12 || (entry & PTE_PS) != 0 {
+                self.write_table_entry(table_pa, idx, 0);
+                invpcid(self.features, 0, pcid, x86_va);
+                return;
+            }
+            if (entry & PTE_SPLIT) != 0 {
+                self.write_table_entry(table_pa, idx, 0);
+                invpcid(self.features, 1, pcid, 0);
+                return;
+            }
+            table = entry;
+        }
+    }
+
+    /// `TLBI VAE1` and its variants: drops everything derived from the translation of `va`.
+    ///
+    /// This ignores the ASID in the operand, because global entries match every ASID.
+    pub fn flush_va(&mut self, priv_state: &VcpuPrivState, va: u64) {
+        clear_soft_tlb(priv_state.soft_tlb_va);
+        let high = is_high(va);
+        if high {
+            if let Some(x86_va) = kernel_va_to_x86(va) {
+                let pcid = if (self.features & FEAT_PCID) != 0 { 2 } else { 0 };
+                self.unmap_leaf(self.kernel_pml4_pa, pcid, x86_va);
+            }
+        } else {
+            if let Some(x86_va) = user_va_to_x86(va, true) {
+                for i in 0..USER_ROOT_SLOTS {
+                    let UserRoot {
+                        valid, pml4_pa, pcid, ..
+                    } = self.user_roots[i];
+                    if valid {
+                        self.unmap_leaf(pml4_pa, pcid, x86_va);
+                    }
+                }
+            }
+            if self.kernel_low_used {
+                self.flush_kernel();
+            }
+        }
+
+        let code = if high { &self.high_code } else { &self.low_code };
+        match code.lookup(va) {
+            CodeHit::None => {}
+            CodeHit::Page => {
+                clear_lookup_page(priv_state.el1_lookup_va, va);
+                if !high {
+                    clear_lookup_page(priv_state.el0_lookup_va, va);
+                }
+                self.unpatch_chains_to(va);
+            }
+            CodeHit::Block => self.flush_code(priv_state),
+        }
+    }
+
+    /// `TLBI VMALLE1`: drops everything derived from any translation.
+    pub fn flush_everything(&mut self, priv_state: &VcpuPrivState) {
+        self.flush_all();
+        clear_soft_tlb(priv_state.soft_tlb_va);
+        self.flush_code(priv_state);
+        self.kernel_non_global = false;
+    }
+
+    /// Drops what depends on the current user address space (`TTBR0_EL1` and the ASID) and is not tagged with it.
+    pub fn leave_user_space(&mut self, priv_state: &VcpuPrivState) {
+        clear_soft_tlb(priv_state.soft_tlb_va);
+        if self.kernel_low_used || self.kernel_non_global {
+            self.flush_kernel();
+        }
+        if self.el1_low_code || self.kernel_non_global {
+            self.flush_code(priv_state);
+        } else if !self.low_code.empty {
+            // Only EL0 ran this code, and EL0 code has no recorded chains.
+            clear_lookup(priv_state.el0_lookup_va);
+            self.low_code.clear();
+        }
+    }
+
+    /// Unlinks all recorded chains and empties both lookup tables, so that every page entered from now on is walked
+    /// and checked again.
+    pub fn flush_code(&mut self, priv_state: &VcpuPrivState) {
+        self.unpatch_all_chains();
+        clear_lookup(priv_state.el1_lookup_va);
+        clear_lookup(priv_state.el0_lookup_va);
+        self.low_code.clear();
+        self.high_code.clear();
+        self.el1_low_code = false;
+    }
+
+    /// Records that lookup entries or chains may lead to `pc`, which `page` translates.
+    pub fn note_code(&mut self, el: u8, pc: u64, page: &WalkResult) {
+        if is_high(pc) {
+            self.high_code.insert(pc, page.page_size);
+            self.kernel_non_global |= !page.global;
+        } else {
+            self.low_code.insert(pc, page.page_size);
+            self.el1_low_code |= el != 0;
+        }
+    }
+
+    /// Records that the kernel root maps `va`, which `page` translates.
+    pub fn note_kernel_leaf(&mut self, va: u64, page: &WalkResult) {
+        if is_high(va) {
+            self.kernel_non_global |= !page.global;
+        } else {
+            self.kernel_low_used = true;
+        }
     }
 
     fn ensure_table(&mut self, parent_pa: u64, idx: usize) -> Result<u64, ()> {
@@ -439,10 +687,11 @@ impl ShadowState {
 
     /// Patches a direct branch's `rel32` field through `CODE_RW_VA_BASE`.
     ///
-    /// `cross_page` records the patch in `chains` so `TLBI`/`IC`/permission changes can unlink it. Same-page chains
+    /// `cross_page` records the patch in `chains` so `TLBI`/`IC`/permission changes to the page of the guest address
+    /// `target_pc` can unlink it. Same-page chains
     /// stay patched: both ends share the page's translation and permissions, and entry into the page re-checks at
     /// the dispatcher, so they never need unlinking.
-    pub fn patch_chain(&mut self, site_va: u64, target_va: u64, cross_page: bool) {
+    pub fn patch_chain(&mut self, site_va: u64, target_va: u64, target_pc: u64, cross_page: bool) {
         let Some(rw_va) = code_exec_to_rw(site_va) else {
             return;
         };
@@ -459,9 +708,26 @@ impl ShadowState {
         if cross_page {
             self.chains[self.chain_count] = ChainRecord {
                 site_va,
+                target_page: target_pc & !0xFFF,
                 orig_rel32: orig,
             };
             self.chain_count += 1;
+            self.el1_low_code |= !is_high(target_pc);
+        }
+    }
+
+    /// Unlinks the recorded chains that lead to the page of `va`.
+    fn unpatch_chains_to(&mut self, va: u64) {
+        self.drop_stale_chains();
+        let mut i = 0;
+        while i < self.chain_count {
+            if same_page(self.chains[i].target_page, va) {
+                unpatch(&self.chains[i]);
+                self.chain_count -= 1;
+                self.chains[i] = self.chains[self.chain_count];
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -469,12 +735,7 @@ impl ShadowState {
     pub fn unpatch_all_chains(&mut self) {
         self.drop_stale_chains();
         for i in (0..self.chain_count).rev() {
-            let rec = self.chains[i];
-            if let Some(rw_va) = code_exec_to_rw(rec.site_va) {
-                // SAFETY: `rw_va` is the supervisor-writable alias of the 4-byte aligned `rel32` field.
-                let field = unsafe { AtomicU32::from_ptr(rw_va as *mut u32) };
-                field.store(rec.orig_rel32, Ordering::Release);
-            }
+            unpatch(&self.chains[i]);
         }
         self.chain_count = 0;
     }
@@ -486,6 +747,15 @@ impl ShadowState {
             self.chain_epoch = epoch;
             self.chain_count = 0;
         }
+    }
+}
+
+/// Restores the original jump of a patched chain.
+fn unpatch(rec: &ChainRecord) {
+    if let Some(rw_va) = code_exec_to_rw(rec.site_va) {
+        // SAFETY: `rw_va` is the supervisor-writable alias of the 4-byte aligned `rel32` field.
+        let field = unsafe { AtomicU32::from_ptr(rw_va as *mut u32) };
+        field.store(rec.orig_rel32, Ordering::Release);
     }
 }
 
@@ -523,19 +793,39 @@ pub fn clear_soft_tlb(soft_tlb_va: u64) {
     unsafe { core::ptr::write_bytes(soft_tlb_va as *mut u8, 0, luigi_mmu::views::CTRL_SOFT_TLB_SIZE) };
 }
 
+/// The supervisor-writable alias of a lookup table.
+fn lookup_rw(lookup_va: u64) -> *mut u64 {
+    if lookup_va == EL0_LOOKUP_VA {
+        EL0_LOOKUP_RW_VA as *mut u64
+    } else {
+        lookup_va as *mut u64
+    }
+}
+
 /// Clears all entries in a lookup table (setting `pc = u64::MAX`).
 pub fn clear_lookup(lookup_va: u64) {
-    let target = if lookup_va == luigi_mmu::views::EL0_LOOKUP_VA {
-        luigi_mmu::views::EL0_LOOKUP_RW_VA
-    } else {
-        lookup_va
-    };
-    let entries = target as *mut u64;
+    let entries = lookup_rw(lookup_va);
     for i in 0..4096usize {
-        // SAFETY: `target` is a supervisor-writable 64 KiB alias holding 4096 `(pc, host)` 16-byte entries.
+        // SAFETY: `entries` is a supervisor-writable 64 KiB alias holding 4096 `(pc, host)` 16-byte entries.
         unsafe {
             entries.add(i * 2).write(u64::MAX);
             entries.add(i * 2 + 1).write(0);
+        }
+    }
+}
+
+/// Clears the entries of a lookup table for code in the page of `va`.
+fn clear_lookup_page(lookup_va: u64, va: u64) {
+    let entries = lookup_rw(lookup_va);
+    // The index is the low bits of the instruction number, so a page has 1024 consecutive entries.
+    let first = ((va >> 12) as usize & 3) * 1024;
+    for i in first..first + 1024 {
+        // SAFETY: `entries` is a supervisor-writable 64 KiB alias holding 4096 `(pc, host)` 16-byte entries.
+        unsafe {
+            if same_page(entries.add(i * 2).read(), va) {
+                entries.add(i * 2).write(u64::MAX);
+                entries.add(i * 2 + 1).write(0);
+            }
         }
     }
 }

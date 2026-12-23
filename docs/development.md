@@ -43,6 +43,9 @@ cargo xtask alpine [--accel <luigi|tcg>] [-c COMMAND]...
                                   # boots the full Alpine arm64 system and times commands in it
 cargo xtask gen-vectors           # regenerate tests/a64/vectors.txt (llvm-mc, clang, qemu-aarch64)
 cargo xtask fuzz-decoder [N]      # compare the decoder with llvm-mc on N random words
+cargo run --release -p luigi-jit --example translate_bench -- IMAGE [BLOCKS]
+                                  # time the translator alone on a raw arm64 image; its output hash shows whether a
+                                  # speedup changed the generated code
 cargo xtask coremark [--iterations N] [-- HARNESS-OPTIONS]
                                   # fetch pinned CoreMark into target/, build it with clang, run it hosted
 ```

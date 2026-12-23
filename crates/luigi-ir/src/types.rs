@@ -118,20 +118,17 @@ pub const fn sign_extend(v: u128, bits: u32) -> i128 {
 pub enum GuestReg {
     X(u8),
     Sp,
+    /// A system register without side effects.
+    Sys(PlainSysReg),
 }
 
 impl GuestReg {
-    /// Index into [`crate::GuestState`]'s register file: 0–30 for `X0`–`X30`, 31 for `SP`.
-    pub const fn index(self) -> usize {
-        match self {
-            GuestReg::X(n) => n as usize,
-            GuestReg::Sp => 31,
-        }
-    }
-
     pub fn parse(s: &str) -> Option<GuestReg> {
         if s == "sp" {
             return Some(GuestReg::Sp);
+        }
+        if let Some(reg) = PlainSysReg::from_name(s) {
+            return Some(GuestReg::Sys(reg));
         }
         let n: u8 = s.strip_prefix('x')?.parse().ok()?;
         (n <= 30).then_some(GuestReg::X(n))
@@ -143,6 +140,7 @@ impl fmt::Display for GuestReg {
         match self {
             GuestReg::X(n) => write!(f, "x{n}"),
             GuestReg::Sp => f.write_str("sp"),
+            GuestReg::Sys(reg) => reg.fmt(f),
         }
     }
 }
@@ -171,6 +169,22 @@ macro_rules! named_enum {
             }
         }
     };
+}
+
+named_enum! {
+    /// System registers that only hold a value: a write has no effect other than on later reads. Translated code
+    /// accesses them like general registers. The discriminant is the index in [`crate::GuestState::sys`].
+    PlainSysReg {
+        /// The banked `SP_EL0`. While it is the current stack pointer, its value is in [`GuestReg::Sp`] instead.
+        SpEl0 = "sp_el0",
+        TpidrEl0 = "tpidr_el0",
+        TpidrroEl0 = "tpidrro_el0",
+        TpidrEl1 = "tpidr_el1",
+        ElrEl1 = "elr_el1",
+        SpsrEl1 = "spsr_el1",
+        EsrEl1 = "esr_el1",
+        FarEl1 = "far_el1",
+    }
 }
 
 named_enum! {

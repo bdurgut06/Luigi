@@ -74,6 +74,26 @@ b2:
 }
 
 #[test]
+fn repeated_narrowing_is_shared_within_a_block() {
+    let out = run_pass(
+        "region 0x0\nb0:\n  v0:i64 = get_reg x1\n  v1:i32 = trunc v0\n  v2:i32 = trunc v0\n  v3:i8 = trunc v0\n\
+         v4:i32 = add v1, v2\n  v5:i64 = zext v4\n  v6:i64 = zext v3\n  set_reg x0, v5\n  set_reg x2, v6\n  br b1\n\
+         b1:\n  v7:i32 = trunc v0\n  v8:i64 = zext v7\n  set_reg x3, v8\n  exit_direct 0x4\n",
+        |r| {
+            fold_constants(r);
+            eliminate_dead_code(r);
+        },
+    );
+    assert_eq!(out.matches("i32 = trunc").count(), 2, "one per block: {out}");
+    assert_eq!(
+        out.matches("i8 = trunc").count(),
+        1,
+        "another width is another value: {out}"
+    );
+    assert!(out.contains("add v1, v1"), "{out}");
+}
+
+#[test]
 fn flags_of_constants_fold() {
     let out = run_pass(
         "region 0x0\nb0:\n  v0:i32 = const 0x0\n  v1:i32 = const 0x1\n  v2:flags = sub_flags v0, v1\n  set_flags v2\n  exit_direct 0x4\n",

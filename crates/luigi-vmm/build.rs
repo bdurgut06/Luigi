@@ -55,6 +55,8 @@ fn main() {
     if release {
         cmd.arg("--release");
     }
+    // The stub uses the large code model, and link-time optimization cannot combine it with the prebuilt `core`.
+    cmd.args(["--config", "profile.release.lto=\"off\""]);
     for var in HOST_ONLY_ENV {
         cmd.env_remove(var);
     }

@@ -99,9 +99,23 @@ These are aspirational and will be revised after M2/M3 measurements.
 | Steady-state integer code vs native x86 equivalent | within 2–3× |
 | Translation speed | < 20 µs per average block |
 
-**Measured (2026-12-22, Ryzen 7 8845HS, QEMU 10.2.0, 1 vCPU, 512 MiB, same machine config):** Alpine boot to
-shell takes 2.7 s with Luigi against 1.3 s with TCG, so the "≥ 2× faster" boot target is **not met**; before the
-fixes for issue #8 it took 39.6 s. Profiling ruled out the FP/SIMD/crypto helpers: the time went to re-sorting the
-fault table on every translation, chaining that stopped after 2048 links, JIT flushes caused by a VIPT `CTR_EL0`,
-and exits for already translated blocks. What remains (profiled build, approximate): 1.15 s translating about
-73,000 blocks (16 µs each), 0.9 s guest code, 0.2 s MMIO exits. 50 fork+exec: Luigi 1.0 s, TCG 0.2 s.
+**Measured (2026-12-23, Ryzen 7 8845HS, QEMU 10.2.0, 1 vCPU, same machine config, mean of two runs with
+`cargo xtask alpine`):**
+
+| Workload in the Alpine guest | Luigi | TCG | Luigi is |
+|---|---|---|---|
+| Full boot to login | 6.8 s | 14.1 s | 2.1× faster |
+| 400 × fork + exec | 0.53 s | 1.55 s | 2.9× faster |
+| Shell loop, 100,000 rounds | 1.11 s | 2.09 s | 1.9× faster |
+| `sha256sum`, 100 MiB | 1.36 s | 1.59 s | 1.2× faster |
+| `md5sum`, 200 MiB | 0.66 s | 1.20 s | 1.8× faster |
+| `dd bs=1`, 300,000 bytes | 0.89 s | 2.50 s | 2.8× faster |
+| 10 × `find /` | 0.13 s | 0.43 s | 3.4× faster |
+| 5 × `gzip` and `gunzip` of busybox | 0.81 s | 1.07 s | 1.3× faster |
+| `awk` floating-point loop | 1.54 s | 2.94 s | 1.9× faster |
+| 200 × pipeline of three processes | 0.74 s | 2.15 s | 2.9× faster |
+
+The "≥ 2× faster" boot target is met for the full system, but **not** for `cargo xtask linux-boot`, which stops at the
+initramfs shell: 1.8 s with Luigi against 1.3 s with TCG. Most of that code runs only once or twice, so translating it
+dominates: about 0.75 s is host time, mostly the translator, and 0.8 s is time in the VM. Translating on a second host
+thread is the next step there.

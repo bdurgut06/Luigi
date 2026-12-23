@@ -8,7 +8,7 @@ mod codegen;
 
 pub use codegen::{
     ALLOCATABLE, CodegenError, Compiled, Config, FaultSite, HELPER_INT, HostFeatures, MemMode, SCRATCH_SLOT_VA,
-    SOFT_TLB_INT, compile,
+    SOFT_TLB_INT, compile, compile_owned,
 };
 
 #[cfg(test)]

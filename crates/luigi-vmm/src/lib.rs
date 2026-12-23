@@ -650,7 +650,7 @@ impl Machine {
                             let ps = unsafe { &mut *(ctrl.as_mut_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
                             let is_all = ps.exit_arg[0] != 0;
                             let val = ps.exit_arg[1];
-                            self.jit.invalidate(is_all, val, ctrl, ps);
+                            ps.exit_res[0] = self.jit.invalidate(is_all, val, ctrl, ps) as u64;
                         }
                         ExitCmd::Mmio => {
                             let (pa, size, is_write, val, timer_mask) = {

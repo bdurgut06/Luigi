@@ -439,12 +439,13 @@ impl Inst {
     }
 
     /// Successor blocks of a terminator.
-    pub fn successors(&self) -> Vec<Block> {
-        match self {
-            Inst::Br { target } => vec![*target],
-            Inst::CondBr { then, els, .. } => vec![*then, *els],
-            _ => Vec::new(),
-        }
+    pub fn successors(&self) -> impl Iterator<Item = Block> + use<> {
+        let (first, second) = match self {
+            Inst::Br { target } => (Some(*target), None),
+            Inst::CondBr { then, els, .. } => (Some(*then), Some(*els)),
+            _ => (None, None),
+        };
+        first.into_iter().chain(second)
     }
 
     /// The instruction's mnemonic in the text format.

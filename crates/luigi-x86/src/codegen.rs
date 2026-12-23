@@ -173,7 +173,11 @@ const CTX: Reg = Reg::R15;
 
 /// Compiles `region`, which must pass [`luigi_ir::verify`].
 pub fn compile(region: &Region, cfg: &Config) -> Result<Compiled, CodegenError> {
-    let mut region = region.clone();
+    compile_owned(region.clone(), cfg)
+}
+
+/// Like [`compile`], for a caller that does not need the region afterwards.
+pub fn compile_owned(mut region: Region, cfg: &Config) -> Result<Compiled, CodegenError> {
     schedule_flags(&mut region);
     let sel = Selection::new(&region, cfg)?;
     let alloc = allocate(&region, &sel, cfg)?;
@@ -197,11 +201,11 @@ const fn is_flags_producer(inst: &Inst) -> bool {
 /// x86 flags `P` leaves behind. `set_flags` does not move across `get_flags`, `set_flags`, a possible fault or
 /// the terminator.
 fn schedule_flags(region: &mut Region) {
-    for b in region.blocks().collect::<Vec<_>>() {
-        let insts = region.block_insts(b).to_vec();
-        let pos_of = |v: Value| insts.iter().position(|&x| x == v);
-        let mut moved = vec![false; insts.len()];
-        let mut after: Vec<Vec<usize>> = vec![Vec::new(); insts.len()];
+    // `(i, is not set_flags, j)`: instruction `j` of the block moves to just behind `i`, and set_flags go first.
+    let mut moves: Vec<(usize, bool, usize)> = Vec::new();
+    for b in region.blocks() {
+        moves.clear();
+        let insts = region.block_insts(b);
         for (j, &v) in insts.iter().enumerate() {
             let (producer, is_set) = match region.inst(v) {
                 Inst::SetFlags { flags } => (*flags, true),
@@ -211,28 +215,32 @@ fn schedule_flags(region: &mut Region) {
             if !is_flags_producer(region.inst(producer)) {
                 continue;
             }
-            let Some(i) = pos_of(producer) else { continue };
+            let Some(i) = insts[..j].iter().rposition(|&x| x == producer) else {
+                continue;
+            };
             let blocked = is_set
                 && insts[i + 1..j].iter().any(|&x| {
                     let inst = region.inst(x);
                     matches!(inst, Inst::GetFlags | Inst::SetFlags { .. }) || inst.may_fault()
                 });
             if !blocked {
-                moved[j] = true;
-                after[i].push(j);
+                moves.push((i, !is_set, j));
             }
         }
+        if moves.is_empty() {
+            continue;
+        }
+        moves.sort_unstable();
         let mut order = Vec::with_capacity(insts.len());
+        let mut next = moves.iter().peekable();
         for (i, &v) in insts.iter().enumerate() {
-            if moved[i] {
+            if moves.iter().any(|&(_, _, j)| j == i) {
                 continue;
             }
             order.push(v);
-            // set_flags first, then conds, both in original order.
-            let (sets, conds): (Vec<usize>, Vec<usize>) = after[i]
-                .iter()
-                .partition(|&&j| matches!(region.inst(insts[j]), Inst::SetFlags { .. }));
-            order.extend(sets.into_iter().chain(conds).map(|j| insts[j]));
+            while let Some(&(_, _, j)) = next.next_if(|m| m.0 == i) {
+                order.push(insts[j]);
+            }
         }
         *region.block_insts_mut(b) = order;
     }
@@ -321,6 +329,47 @@ struct Addr {
     disp: i64,
 }
 
+/// The instructions that use each value, in order and once per operand.
+struct Users {
+    list: Vec<Value>,
+    /// The users of value `v` are `list[start[v]..start[v + 1]]`.
+    start: Vec<u32>,
+}
+
+impl Users {
+    fn new(r: &Region, linear: &[Value]) -> Users {
+        let mut start = vec![0u32; r.num_insts() + 1];
+        for &v in linear {
+            r.inst(v).for_each_arg(|a| start[a.index()] += 1);
+        }
+        // Turn the counts into the end of each range; filling the ranges from the back makes them the starts.
+        let mut total = 0;
+        for s in &mut start {
+            total += *s;
+            *s = total;
+        }
+        let mut list = vec![Value(0); total as usize];
+        for &v in linear.iter().rev() {
+            r.inst(v).for_each_arg(|a| {
+                start[a.index()] -= 1;
+                list[start[a.index()] as usize] = v;
+            });
+        }
+        Users { list, start }
+    }
+
+    fn of(&self, v: Value) -> &[Value] {
+        &self.list[self.start[v.index()] as usize..self.start[v.index() + 1] as usize]
+    }
+}
+
+/// True if an EL1 load or store goes through the software TLB: `LDTR`/`STTR`, which need EL0 permissions, and every
+/// access of code that runs from the low half. The kernel view cannot map low addresses, so each access to one takes a
+/// `#GP`, and code in the identity map (as Linux uses early on) mostly accesses its own surroundings.
+fn uses_soft_tlb(r: &Region, cfg: &Config, unpriv: bool) -> bool {
+    cfg.mem_mode == MemMode::KernelView && (unpriv || r.entry_pc >> 55 & 1 == 0)
+}
+
 struct Selection {
     order: Vec<Block>,
     /// Linear position of each placed instruction (`usize::MAX` if unreachable).
@@ -328,7 +377,7 @@ struct Selection {
     kind: Vec<Kind>,
     /// Where each instruction's code is emitted: its own position, or its user's for folded values.
     emit_pos: Vec<usize>,
-    users: Vec<Vec<Value>>,
+    users: Users,
     /// Folded addresses of loads and stores, by memory instruction.
     addrs: Vec<Option<Addr>>,
 }
@@ -342,17 +391,14 @@ impl Selection {
         let n = r.num_insts();
         let order = r.reverse_postorder();
         let mut pos = vec![usize::MAX; n];
-        let mut linear = Vec::new();
+        let mut linear = Vec::with_capacity(n);
         for &b in &order {
             for &v in r.block_insts(b) {
                 pos[v.index()] = linear.len();
                 linear.push(v);
             }
         }
-        let mut users = vec![Vec::new(); n];
-        for &v in &linear {
-            r.inst(v).for_each_arg(|a| users[a.index()].push(v));
-        }
+        let users = Users::new(r, &linear);
         let mut sel = Selection {
             order,
             pos,
@@ -381,7 +427,7 @@ impl Selection {
                 continue;
             }
             let p = polarity(inst);
-            let users = &sel.users[v.index()];
+            let users = sel.users.of(v);
             let group_end = linear[k + 1..]
                 .iter()
                 .position(|&x| match r.inst(x) {
@@ -409,7 +455,7 @@ impl Selection {
             if !matches!(inst, Inst::Cond { .. } | Inst::Icmp { .. }) {
                 continue;
             }
-            let [u] = sel.users[v.index()][..] else { continue };
+            let [u] = *sel.users.of(v) else { continue };
             let fusable_user = match r.inst(u) {
                 Inst::CondBr { .. } => true,
                 Inst::Select { cond, then, els } => *cond == v && *then != v && *els != v,
@@ -438,14 +484,14 @@ impl Selection {
             if !matches!(r.inst(v), Inst::GetFlags) {
                 continue;
             }
-            let users = sel.users[v.index()].clone();
+            let users = sel.users.of(v);
             let ok = !users.is_empty()
                 && users.iter().all(|&u| {
                     if !matches!(r.inst(u), Inst::Cond { .. }) || sel.block_of(r, u) != sel.block_of(r, v) {
                         return false;
                     }
                     let at = if sel.kind[u.index()] == Kind::Folded {
-                        sel.pos[sel.users[u.index()][0].index()]
+                        sel.pos[sel.users.of(u)[0].index()]
                     } else {
                         sel.pos[u.index()]
                     };
@@ -471,7 +517,7 @@ impl Selection {
         // Emission positions: folded values are emitted where their user is.
         for &v in linear.iter().rev() {
             sel.emit_pos[v.index()] = if sel.kind[v.index()] == Kind::Folded {
-                sel.emit_pos[sel.users[v.index()][0].index()]
+                sel.emit_pos[sel.users.of(v)[0].index()]
             } else {
                 sel.pos[v.index()]
             };
@@ -500,7 +546,7 @@ impl Selection {
         match r.inst(x) {
             Inst::Const { .. } | Inst::GetReg { .. } | Inst::SetReg { .. } => true,
             Inst::Load { unpriv, .. } | Inst::Store { unpriv, .. } => {
-                !*unpriv && !matches!(cfg.mem_mode, MemMode::UserView { .. })
+                !uses_soft_tlb(r, cfg, *unpriv) && !matches!(cfg.mem_mode, MemMode::UserView { .. })
             }
             Inst::Fence { .. } => true,
             Inst::SetFlags { flags } | Inst::Cond { flags, .. } => *flags == producer,
@@ -512,7 +558,7 @@ impl Selection {
     }
 
     fn single_user_is(&self, v: Value, user: Value) -> bool {
-        self.users[v.index()] == [user] && self.kind[v.index()] == Kind::Reg
+        *self.users.of(v) == [user] && self.kind[v.index()] == Kind::Reg
     }
 
     fn fold_addr(&mut self, r: &Region, mem: Value, addr: Value, cfg: &Config) -> Addr {
@@ -598,16 +644,45 @@ struct Alloc {
     loc: Vec<Loc>,
 }
 
+/// Operands of `v` whose register can also take its result, because the code for `v` reads them no later than it writes
+/// the result, or because it starts by moving that operand there.
+fn reusable_operands(r: &Region, v: Value) -> [Option<Value>; 2] {
+    match *r.inst(v) {
+        Inst::Binary { op, lhs, rhs } => match op {
+            op if is_commutative(op) => [Some(lhs), Some(rhs)],
+            BinaryOp::Sub => [(lhs != rhs).then_some(lhs), None],
+            BinaryOp::Shl | BinaryOp::Lshr | BinaryOp::Ashr | BinaryOp::Ror if r.as_const(rhs).is_some() => {
+                [Some(lhs), None]
+            }
+            _ => [None, None],
+        },
+        Inst::Unary { arg, .. } | Inst::Ext { arg, .. } | Inst::Extract { arg, .. } => [Some(arg), None],
+        Inst::FlagsPack { flags } => [Some(flags), None],
+        Inst::FlagsUnpack { arg } => [Some(arg), None],
+        _ => [None, None],
+    }
+}
+
+/// Operations that `binary` emits as `op d, src` and that give the same result with swapped operands.
+fn is_commutative(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Add | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Mul
+    )
+}
+
 fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenError> {
     let n = r.num_insts();
     // Intervals [start, end] for register values, in start order.
-    let mut intervals: Vec<(usize, usize, Value)> = Vec::new();
+    let mut intervals: Vec<(usize, usize, Value)> = Vec::with_capacity(n);
     for v in (0..n as u32).map(Value) {
         if sel.kind[v.index()] != Kind::Reg {
             continue;
         }
         let start = sel.pos[v.index()];
-        let end = sel.users[v.index()]
+        let end = sel
+            .users
+            .of(v)
             .iter()
             .map(|u| sel.emit_pos[u.index()])
             .max()
@@ -641,7 +716,7 @@ fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenE
         Ok(Loc::Spill(slot as u32))
     };
     // Active register intervals: (start, end, value).
-    let mut active: Vec<(usize, usize, Value)> = Vec::new();
+    let mut active: Vec<(usize, usize, Value)> = Vec::with_capacity(regs.len());
 
     for &(start, end, v) in &intervals {
         // Expire intervals that ended before this one starts.
@@ -655,6 +730,19 @@ fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenE
                 true
             }
         });
+        // Take over the register of an operand that this instruction uses last, which saves a move.
+        let reused = reusable_operands(r, v).into_iter().flatten().find_map(|a| {
+            let i = active.iter().position(|&(_, e, x)| x == a && e == start)?;
+            match loc[a.index()] {
+                Loc::Reg(reg) => Some((i, reg)),
+                _ => None,
+            }
+        });
+        if let Some((i, reg)) = reused {
+            loc[v.index()] = Loc::Reg(reg);
+            active[i] = (start, end, v);
+            continue;
+        }
         if let Some(reg) = free.pop() {
             loc[v.index()] = Loc::Reg(reg);
             active.push((start, end, v));
@@ -721,6 +809,7 @@ enum Stub {
         imm_val: i32,
         size: u8,
         is_write: bool,
+        unpriv: bool,
         is_imm: bool,
     },
 }
@@ -969,8 +1058,8 @@ impl<'a> Emitter<'a> {
         let d = self.dst(v);
         let guest_pc = self.r.inst_pc(v);
 
-        if unpriv && self.cfg.mem_mode == MemMode::KernelView {
-            self.emit_soft_tlb(addr, size, false, d.0, 0, false, guest_pc);
+        if uses_soft_tlb(self.r, self.cfg, unpriv) {
+            self.emit_soft_tlb(addr, size, false, unpriv, d.0, 0, false, guest_pc);
             self.finish(v, d);
             return;
         }
@@ -1072,7 +1161,7 @@ impl<'a> Emitter<'a> {
         let size = self.size(value);
         let guest_pc = self.r.inst_pc(v);
 
-        if unpriv && self.cfg.mem_mode == MemMode::KernelView {
+        if uses_soft_tlb(self.r, self.cfg, unpriv) {
             let val = match self.opnd(value, Reg::R11) {
                 Opnd::Mem(_) => Opnd::Reg(self.reg(value, Reg::R11)),
                 o => o,
@@ -1082,7 +1171,7 @@ impl<'a> Emitter<'a> {
                 Opnd::Imm(i) => (0xFF, i, true),
                 Opnd::Mem(_) => unreachable!(),
             };
-            self.emit_soft_tlb(addr, size, true, val_reg, imm_val, is_imm, guest_pc);
+            self.emit_soft_tlb(addr, size, true, unpriv, val_reg, imm_val, is_imm, guest_pc);
             return;
         }
 
@@ -1627,7 +1716,7 @@ impl<'a> Emitter<'a> {
         self.finish(v, d);
     }
 
-    /// Inline software-TLB fast path for `LDTR`/`STTR` at EL1.
+    /// Inline software-TLB fast path for accesses that [`uses_soft_tlb`] selects.
     ///
     /// On miss (or page crossing), jumps to a cold `int 0x80; ud2` stub that enters the ring-0 handler
     /// with the exact `FaultSite` metadata and returns straight to `done`.
@@ -1637,6 +1726,7 @@ impl<'a> Emitter<'a> {
         addr: Addr,
         size: Size,
         is_write: bool,
+        unpriv: bool,
         val_reg: u8,
         imm_val: i32,
         is_imm: bool,
@@ -1661,10 +1751,10 @@ impl<'a> Emitter<'a> {
         self.a.shift_ri(ShiftOp::Shl, Size::D, Reg::RCX, 4);
         self.a.alu_rm(Alu::Add, Size::Q, Reg::RCX, ctx_mem(ctx::SOFT_TLB));
 
-        // Compare tag == (va & !0xFFF) | ((is_write << 1) | 1).
+        // Compare with the tag, `luigi_mmu::proto::soft_tlb_tag(va, is_write, unpriv)`.
         self.a.mov_rr(Size::Q, Reg::RAX, Reg::RDX);
         self.a.alu_ri(Alu::And, Size::Q, Reg::RAX, -4096);
-        let tag_flags = ((is_write as i32) << 1) | 1;
+        let tag_flags = (!unpriv as i32) << 2 | (is_write as i32) << 1 | 1;
         self.a.alu_ri(Alu::Or, Size::Q, Reg::RAX, tag_flags);
         self.a.alu_rm(Alu::Cmp, Size::Q, Reg::RAX, Mem::base(Reg::RCX, 0));
         self.a.jcc(Cc::Ne, miss);
@@ -1695,6 +1785,7 @@ impl<'a> Emitter<'a> {
                 imm_val,
                 size: bytes as u8,
                 is_write,
+                unpriv,
                 is_imm,
             },
         ));
@@ -1750,6 +1841,7 @@ impl<'a> Emitter<'a> {
                     imm_val,
                     size,
                     is_write,
+                    unpriv,
                     is_imm,
                 } => {
                     self.a.int(SOFT_TLB_INT);
@@ -1771,7 +1863,7 @@ impl<'a> Emitter<'a> {
                         sign_extend: false,
                         va_in_rdx: true,
                         pair_va_in_slot: false,
-                        unpriv: true,
+                        unpriv,
                         is_imm,
                         atomic_op: 0,
                         aux_reg: 0xFF,
@@ -1806,11 +1898,11 @@ impl<'a> Emitter<'a> {
             Inst::Const { .. } => {}
             Inst::GetReg { reg } => {
                 let d = self.dst(v);
-                self.a.load(Size::Q, d, ctx_mem(ctx::reg(reg.index())));
+                self.a.load(Size::Q, d, ctx_mem(ctx::reg(reg)));
                 self.finish(v, d);
             }
             Inst::SetReg { reg, value } => {
-                let m = ctx_mem(ctx::reg(reg.index()));
+                let m = ctx_mem(ctx::reg(reg));
                 match self.opnd(value, Reg::RAX) {
                     Opnd::Imm(i) => self.a.store_imm(Size::Q, m, i),
                     Opnd::Reg(r) => self.a.store(Size::Q, m, r),
@@ -2247,6 +2339,12 @@ impl<'a> Emitter<'a> {
         let size = self.op_size(v);
         let bits = ty.bits();
         let d = self.dst(v);
+        // `d` may be the register of `rhs`, which moving `lhs` there would overwrite.
+        let (lhs, rhs) = if is_commutative(op) && self.loc[rhs.index()] == Loc::Reg(d) {
+            (rhs, lhs)
+        } else {
+            (lhs, rhs)
+        };
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor => {
                 let alu = match op {
@@ -2350,8 +2448,16 @@ impl<'a> Emitter<'a> {
         match op {
             ExtOp::Zext => self.move_into(d, arg),
             ExtOp::Trunc => {
-                self.move_into(d, arg);
-                self.mask_to(d, to);
+                let src = self.rm(arg, Reg::RCX);
+                match (to.bits(), src) {
+                    (32, Rm::Reg(r)) => self.a.mov_rr(Size::D, d, r),
+                    (32, Rm::Mem(m)) => self.a.load(Size::D, d, m),
+                    (8 | 16, _) => self.a.movzx(Size::D, size_of_bits(to.bits()), d, src),
+                    _ => {
+                        self.move_into(d, arg);
+                        self.mask_to(d, to);
+                    }
+                }
             }
             ExtOp::Sext => {
                 let dsize = if to.bits() > 32 { Size::Q } else { Size::D };

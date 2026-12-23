@@ -409,7 +409,12 @@ const fn fits_i8(v: i64) -> bool {
 
 impl Asm {
     pub fn new() -> Asm {
-        Asm::default()
+        Asm {
+            // Enough for most blocks.
+            code: Vec::with_capacity(1024),
+            labels: Vec::with_capacity(16),
+            fixups: Vec::with_capacity(16),
+        }
     }
 
     /// Current offset.

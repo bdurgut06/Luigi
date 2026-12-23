@@ -223,6 +223,14 @@ impl SysReg {
     pub const NZCV: SysReg = SysReg::new(3, 3, 4, 2, 0);
     pub const FPCR: SysReg = SysReg::new(3, 3, 4, 4, 0);
     pub const FPSR: SysReg = SysReg::new(3, 3, 4, 4, 1);
+    pub const SPSR_EL1: SysReg = SysReg::new(3, 0, 4, 0, 0);
+    pub const ELR_EL1: SysReg = SysReg::new(3, 0, 4, 0, 1);
+    pub const SP_EL0: SysReg = SysReg::new(3, 0, 4, 1, 0);
+    pub const ESR_EL1: SysReg = SysReg::new(3, 0, 5, 2, 0);
+    pub const FAR_EL1: SysReg = SysReg::new(3, 0, 6, 0, 0);
+    pub const TPIDR_EL1: SysReg = SysReg::new(3, 0, 13, 0, 4);
+    pub const TPIDR_EL0: SysReg = SysReg::new(3, 3, 13, 0, 2);
+    pub const TPIDRRO_EL0: SysReg = SysReg::new(3, 3, 13, 0, 3);
 
     pub const fn new(op0: u16, op1: u16, crn: u16, crm: u16, op2: u16) -> SysReg {
         SysReg(op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2)

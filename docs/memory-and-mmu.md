@@ -178,6 +178,7 @@ Luigi never executes guest code pages directly. It executes translations from th
 | PAN on EL1 → TTBR1 EL0-accessible page | Such pages (Linux has none) are installed only while `PAN = 0`. The stub counts them, so PAN toggles are free when the count is zero, which is the normal case | Free normally |
 | EL1 plain access to TTBR0 (PAN-off paths: futex, older kernels' uaccess) | Non-canonical in kernel view → `#GP` → slow path: walk TTBR0, apply PAN, access through physmap (atomics with `lock`-prefixed ops on the physmap address) | Hundreds of cycles, no host exit |
 | `LDTR`/`STTR` (modern Linux uaccess) | Lowered to an inline **software TLB** (per vCPU, in the window): hit → physmap access in ~6–8 instructions. Miss → stub walks TTBR0 **with EL0 permissions** and fills | Near native for copies |
+| EL1 code that itself runs from the low half (Linux's identity map in early boot) | All its plain loads and stores use the software TLB, with entries of their own for privileged accesses. Pages that EL0 can access are not cached, because PAN decides about them | As above |
 | EL0 access to TTBR1 / tagged-invalid / user hole | Non-canonical in user view → `#GP` → slow path (usually raises a Data Abort, as hardware would) | Rare |
 | Access flag | `AF = 0` pages are never installed, so the first access faults → Access Flag fault injected | Native afterwards |
 | Hierarchical permissions | Folded into the effective leaf permissions during the walk; x86 table entries above the leaf are permissive | — |
@@ -208,7 +209,8 @@ probes the lookup table instead of being chained, since the next page can differ
 absolute addresses. **Lookup entries** (VA →
 translation) are per `(view, ASID, EL)` and are dropped by `TLBI`, so the next execution re-walks and re-checks
 permissions. Blocks never cross a guest page, so one check covers a block. Same-page direct chains are never
-unlinked; cross-page chains are recorded and unlinked on `TLBI`, `TTBR` and other translation-state changes. On a
+unlinked; cross-page chains are recorded with the page they lead to. A `TLBI` by address unlinks only the chains into
+that page, and only if code ran from it; changes of the translation state unlink all of them (§6). On a
 lookup miss the stub walks the guest page tables and probes the shared direct-mapped block map (`BlockMapEntry` in
 `crates/luigi-mmu/src/proto.rs`) before taking a `TRANSLATE` exit.
 
@@ -253,6 +255,15 @@ address must be the arm64 VA.
   address-space switches.
 - `TLBI VAE1/VALE1/ASIDE1/VMALLE1` remove shadow PTEs (+ `invlpg`/`invpcid`), soft-TLB entries and lookup
   entries. The `…IS` variants are also broadcast to the other vCPUs (§6.1).
+- **A `TLBI` by address removes only what belongs to that address**, because Linux issues tens of thousands of them
+  while booting. Two cases need more than one shadow page:
+  - A guest block mapping can be shadowed by many 4 KiB pages, and one `TLBI` for any address in it must drop them all.
+    Shadow page tables that hold such fragments carry a software bit (`PTE_SPLIT`), and the `TLBI` clears the whole
+    table.
+  - Lookup entries and chains only exist for pages that code ran from. The stub keeps a bitmap of those pages, so a
+    `TLBI` for a data page does not touch them.
+- Switching `TTBR0` or the ASID drops the EL0 state, but keeps EL1 lookup entries and chains, unless the kernel mapped
+  non-global pages or ran code from the low half.
 - Writes to arm64 page tables are not tracked, because arm64 requires a TLBI after changing a valid entry, as on
   real hardware. Invalid → valid changes need no TLBI, and they are found by fill-on-fault anyway.
 
@@ -309,4 +320,6 @@ yielding. `DMB` does not wait, because the architecture does not require it to.
 - x86 tolerates unaligned plain accesses, which matches arm64 Normal memory with `SCTLR_EL1.A = 0` (the Linux
   default). If `A = 1`, alignment checks are emitted.
 - Device-type mappings that point at RAM are treated as Normal memory. Real device memory is MMIO and always traps.
-- `DC ZVA` → 64-byte zeroing sequence. Other cache maintenance is a no-op apart from code-cache coherency.
+- `DC ZVA` → eight 8-byte stores in the translated code. Other data cache maintenance is a no-op.
+- `CTR_EL0.IDC = 1`: the guest need not clean the data cache for instruction fetches. `DIC` stays 0, so it still issues
+  the `IC` operations that Luigi needs to find changed code.

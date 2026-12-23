@@ -143,6 +143,18 @@ fn m4_soft_tlb() {
 
 #[test]
 #[ignore = "requires /dev/kvm and clang+lld"]
+fn m4_tlbi_va() {
+    run_kernel("tlbi_va", "TLBI_VA_PASS");
+}
+
+#[test]
+#[ignore = "requires /dev/kvm and clang+lld"]
+fn m4_inline_sysregs() {
+    run_kernel("inline_sysregs", "INLINE_SYSREGS_PASS");
+}
+
+#[test]
+#[ignore = "requires /dev/kvm and clang+lld"]
 fn m4_timer_uart_gic() {
     run_kernel("timer_uart_gic", "TIMER_UART_GIC_PASS");
 }

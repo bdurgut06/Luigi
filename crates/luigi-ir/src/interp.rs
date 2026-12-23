@@ -205,9 +205,9 @@ fn step(region: &Region, v: Value, vals: &mut [u128], state: &mut GuestState, me
         return Step::Next;
     }
     let r: u128 = match *region.inst(v) {
-        Inst::GetReg { reg } => state.regs[reg.index()] as u128,
+        Inst::GetReg { reg } => state.reg(reg) as u128,
         Inst::SetReg { reg, value } => {
-            state.regs[reg.index()] = get(vals, value) as u64;
+            state.set_reg(reg, get(vals, value) as u64);
             return Step::Next;
         }
         Inst::GetFlags => state.flags() as u128,

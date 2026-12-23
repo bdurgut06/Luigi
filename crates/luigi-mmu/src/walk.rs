@@ -168,6 +168,8 @@ pub struct WalkResult {
     pub perms: Permissions,
     pub level: u8,
     pub is_ttbr1: bool,
+    /// The leaf is global (`nG == 0`): it does not belong to an ASID.
+    pub global: bool,
 }
 
 /// Descriptor output-address mask (48-bit PA, bits 47:12).
@@ -197,6 +199,7 @@ pub fn walk<R: PhysReader + ?Sized>(
             },
             level: 0,
             is_ttbr1: false,
+            global: true,
         });
     }
 
@@ -411,6 +414,7 @@ pub fn walk<R: PhysReader + ?Sized>(
             perms,
             level,
             is_ttbr1,
+            global: (desc & (1 << 11)) == 0,
         });
     }
 }

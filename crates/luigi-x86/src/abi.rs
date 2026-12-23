@@ -13,6 +13,8 @@
 
 /// Offsets into the context block.
 pub mod ctx {
+    use luigi_ir::GuestReg;
+
     /// `X0`–`X30` and `SP` (index 31), 8 bytes each.
     pub const REGS: i32 = 0;
     pub const PC: i32 = 256;
@@ -53,10 +55,16 @@ pub mod ctx {
     /// Guest address of the page that a relocatable region runs from. The dispatcher sets it before entering
     /// translated code, and relocatable regions update it when they leave their page.
     pub const PC_PAGE: i32 = 888;
-    pub const SIZE: usize = 896;
+    /// System registers without side effects, indexed by [`luigi_ir::PlainSysReg`], 8 bytes each.
+    pub const SYS: i32 = 896;
+    pub const SIZE: usize = 960;
 
-    pub const fn reg(index: usize) -> i32 {
-        REGS + 8 * index as i32
+    pub const fn reg(reg: GuestReg) -> i32 {
+        match reg {
+            GuestReg::X(n) => REGS + 8 * n as i32,
+            GuestReg::Sp => REGS + 8 * 31,
+            GuestReg::Sys(r) => SYS + 8 * r as i32,
+        }
     }
 
     pub const fn vreg_half(index: u8, hi: bool) -> i32 {

@@ -224,7 +224,7 @@ impl Jit {
         }
         let fetch = &mut |a| mem.fetch(a);
         let mut region = if self.options.relocatable {
-            luigi_a64::lift_block_relocatable(pc, self.options.max_insns, true, fetch)
+            luigi_a64::lift_block_relocatable(pc, self.options.max_insns, Default::default(), fetch)
         } else {
             luigi_a64::lift_block(pc, self.options.max_insns, fetch)
         };

@@ -160,9 +160,18 @@ fn build(profile: Profile) -> Result {
         profile.cargo_args(),
     )?;
 
+    // Without link-time optimization, as in `crates/luigi-vmm/build.rs`.
     cargo(
         &root,
-        ["build", "--package", STUB_CRATE, "--target", STUB_TARGET],
+        [
+            "build",
+            "--package",
+            STUB_CRATE,
+            "--target",
+            STUB_TARGET,
+            "--config",
+            "profile.release.lto=\"off\"",
+        ],
         profile.cargo_args(),
     )?;
     let stub_src = target_dir(&root).join(STUB_TARGET).join(profile.dir()).join(STUB_CRATE);

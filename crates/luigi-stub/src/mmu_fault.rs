@@ -6,7 +6,7 @@ use luigi_mmu::proto::{
     ExitCmd, FAULT_ATOMIC_CMPXCHG, FAULT_ATOMIC_CMPXCHG_SET_ZF, FAULT_ATOMIC_CMPXCHG8B, FAULT_ATOMIC_CMPXCHG16B,
     FAULT_ATOMIC_NONE, FAULT_ATOMIC_XADD, FAULT_ATOMIC_XCHG, FAULT_IMM, FAULT_NO_REG, FAULT_PAIR_VA_IN_SLOT,
     FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, PSTATE_PAN, SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent,
-    VcpuPrivState,
+    VcpuPrivState, soft_tlb_tag,
 };
 use luigi_mmu::views::{
     CODE_EL0_VA_BASE, CTRL_FAULT_HALF_SIZE, in_window, kernel_va_to_x86, pa_to_physmap, user_va_to_x86,
@@ -160,7 +160,7 @@ fn inject_data_abort(
     let from_el = priv_state.active_el;
     let ec: u64 = if from_el == 0 { 0x24 } else { 0x25 };
     let esr = (ec << 26) | (1 << 25) | ((is_write as u64) << 6) | (fsc as u64);
-    priv_state.far_el1 = va;
+    sysreg::plain(priv_state).far_el1 = va;
     priv_state.trace.push(TraceEvent {
         tsc: rdtsc(),
         kind: TRACE_MMU_FAULT,
@@ -212,9 +212,10 @@ fn emulate_slow_access(
     entry: &luigi_mmu::proto::FaultEntry,
     va: u64,
     el: u8,
-    unpriv: bool,
+    fill_soft_tlb: bool,
 ) {
     let is_write = (entry.flags & FAULT_WRITE) != 0;
+    let unpriv = (entry.flags & FAULT_UNPRIV) != 0;
     let size = entry.size;
     // Alignment faults take priority over translation faults.
     if abort_unaligned_atomic(priv_state, frame, entry, va, is_write) {
@@ -254,11 +255,13 @@ fn emulate_slow_access(
 
         let is_any_ram = priv_state.is_ram(walk_res.pa, size as u64);
 
-        // Cache single-page RAM translations for `LDTR`/`STTR` in the software TLB.
-        if unpriv && (if is_write { is_writable_ram } else { is_any_ram }) {
+        // Cache single-page RAM translations in the software TLB. Whether a privileged access to a page that EL0 can
+        // access is allowed depends on PAN, which may change at any time, so those are not cached.
+        let cacheable = unpriv || !walk_res.perms.el0_accessible;
+        if fill_soft_tlb && cacheable && (if is_write { is_writable_ram } else { is_any_ram }) {
             let idx = ((va >> 12) & 0xFF) as usize;
             let table = priv_state.soft_tlb_va as *mut SoftTlbEntry;
-            let tag = (va & !0xFFF) | ((is_write as u64) << 1) | 1;
+            let tag = soft_tlb_tag(va, is_write, unpriv);
             let host_page = pa_to_physmap(walk_res.pa & !0xFFF);
             // SAFETY: `idx < 256` inside the dedicated 4 KiB `CTRL_OFF_SOFT_TLB` page.
             unsafe { table.add(idx).write(SoftTlbEntry { tag, host_page }) };
@@ -369,7 +372,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
             // SAFETY: single-vCPU stub with IF=0.
             let shadow = unsafe { shadow::get() };
             let (root, pcid) = shadow.active_root(false, 1, 0, 0, 0);
-            shadow.map_leaf(root, va, gpa, !ro, false, false, false);
+            shadow.map_leaf(root, va, gpa, !ro, false, false, false, 4096);
             shadow.load_cr3(root, pcid);
             return; // Retry the faulting instruction natively!
         }
@@ -438,10 +441,18 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
     // SAFETY: single-vCPU stub with IF=0.
     let shadow = unsafe { shadow::get() };
     let (root, pcid) = shadow.active_root(true, el, priv_state.tcr_el1, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
-    shadow.map_leaf(root, x86_va, gpa, writable, el == 0, use_2m, el0_acc_in_kernel);
-    if el == 1 && (va & (1u64 << 55)) == 0 {
-        // EL1 mapped a TTBR0 low-half address through the kernel root; TTBR0/ASID changes must flush it.
-        shadow.kernel_low_used = true;
+    shadow.map_leaf(
+        root,
+        x86_va,
+        gpa,
+        writable,
+        el == 0,
+        use_2m,
+        el0_acc_in_kernel,
+        walk_res.page_size,
+    );
+    if el == 1 {
+        shadow.note_kernel_leaf(va, &walk_res);
     }
     // A flush earlier in this block invalidates user root slots, so `active_root` may pick a different slot than the
     // one that is loaded. Load it, or the retried access would keep faulting on the old root.
@@ -458,8 +469,7 @@ fn handle_gp(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
     };
     let va = reconstruct_va(frame, &entry);
     let el = priv_state.active_el;
-    let unpriv = (entry.flags & FAULT_UNPRIV) != 0;
-    emulate_slow_access(priv_state, frame, &entry, va, el, unpriv);
+    emulate_slow_access(priv_state, frame, &entry, va, el, false);
 }
 
 fn handle_soft_tlb_miss(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {

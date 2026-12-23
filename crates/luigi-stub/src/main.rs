@@ -184,7 +184,12 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
                 kind: AccessKind::Fetch,
             };
             let reader = shadow::PhysmapReader { priv_state: ps };
-            walk(&cfg, pc, ctx, &reader).ok().map(|w| w.pa)
+            let page = walk(&cfg, pc, ctx, &reader).ok();
+            if let Some(page) = &page {
+                // SAFETY: single-vCPU stub with IF=0.
+                unsafe { shadow::get() }.note_code(el, pc, page);
+            }
+            page.map(|w| w.pa)
         } else {
             Some(pc & 0x0000_FFFF_FFFF_FFFF)
         };
@@ -319,11 +324,11 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
 
         if mmu_on && el == 0 {
             // `USER_GS_BASE` is `WINDOW_SIZE`; the JIT emits the user-view offset as `gs:`.
-            arch::wrgsbase(USER_GS_BASE);
+            shadow.load_gs(USER_GS_BASE);
         } else {
             // `KERNEL_GS_BASE` (0x0000_8020_0000_0000) is non-canonical on 4-level x86-64, so `WRGSBASE`
             // rejects it with `#GP(0)`. Keep GS.base = 0 and pass `KERNEL_GS_BASE` in `r14` instead.
-            arch::wrgsbase(0);
+            shadow.load_gs(0);
         }
 
         let run_status = if el == 0 {
@@ -370,7 +375,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                     if shadow::jit_epoch() == epoch {
                         // SAFETY: single-vCPU stub with IF=0.
                         let shadow = unsafe { shadow::get() };
-                        shadow.patch_chain(site, target_va, imm != 0);
+                        shadow.patch_chain(site, target_va, exit_pc, imm != 0);
                     }
                     next_code_va = Some(target_va);
                 }

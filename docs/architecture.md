@@ -94,7 +94,8 @@ device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
 ```
 
 - The **first translation** of a block happens on the requesting vCPU's host thread, which has the lowest
-  latency. To amortize exits, the JIT also translates the block's static successors in the same request.
+  latency. In the same request the JIT also translates up to four blocks that follow through direct branches in the
+  same page. Without this each of them would cost its own exit and start with cold host caches.
 - A **background JIT worker pool** (later, M8) retranslates hot blocks into optimized superblocks and publishes
   them atomically. vCPUs keep running the old version meanwhile.
 - **Blocks** end at branches, exception-generating instructions, system register writes that change translation
@@ -103,7 +104,8 @@ device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
   direct-mapped block map (`BlockMapEntry` in `luigi-mmu`) before taking a `TRANSLATE` exit.
 - **Chaining:** direct branches to translated blocks are patched to jump directly. The stub patches chain slots
   through a supervisor-only RW alias, so no exit is needed; same-page chains are never unlinked, while cross-page
-  chains are recorded and unlinked on `TLBI`, `TTBR` and other translation-state changes. EL0 code chains only
+  chains are recorded and unlinked when a `TLBI` covers the page they lead to or the translation state changes
+  ([memory §6](memory-and-mmu.md#6-tlb-maintenance--asids)). EL0 code chains only
   inside a page, because its translations are shared between virtual addresses
   ([memory §4.5](memory-and-mmu.md)). Indirect branches (`BR`,
   `RET`) use an inline hash lookup plus a return-address prediction stack.

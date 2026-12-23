@@ -45,6 +45,10 @@ pub struct JitService {
     pub translations: u64,
     pub host_bytes: u64,
     pub invalidations: u64,
+    /// How many blocks to translate beyond a requested one.
+    lookahead: usize,
+    /// Addresses that recently translated blocks lead to (kept to reuse the allocation).
+    ahead: Vec<u64>,
 }
 
 /// Trait for reading guest physical memory during page-table walks and instruction fetches.
@@ -73,6 +77,41 @@ impl PhysMem for SlicePhysMem<'_> {
     }
 }
 
+/// How many blocks [`JitService::translate`] may translate beyond the requested one.
+const LOOKAHEAD: usize = 4;
+
+/// The CPU state that a translation depends on.
+#[derive(Clone, Copy)]
+struct BlockMode {
+    el: u8,
+    mmu_on: bool,
+    tbi: bool,
+    fp_en: bool,
+}
+
+impl BlockMode {
+    /// The keys of the block at `pc` in the code cache and in the block map.
+    fn keys(self, pc: u64, pa: u64) -> (CacheKey, u64) {
+        let BlockMode { el, mmu_on, tbi, fp_en } = self;
+        let key = CacheKey {
+            pc: block_key_pc(pc, el),
+            pa,
+            el,
+            mmu_on,
+            tbi,
+            fp_en,
+        };
+        (key, block_pa_key(pa, el, mmu_on, tbi, fp_en))
+    }
+}
+
+enum BlockError {
+    /// The backend cannot compile the block.
+    Codegen,
+    /// The code cache or the fault table is full.
+    Full,
+}
+
 impl JitService {
     pub fn new(max_insns: usize, optimize: bool, max_regs: usize) -> JitService {
         JitService {
@@ -87,6 +126,8 @@ impl JitService {
             translations: 0,
             host_bytes: 0,
             invalidations: 0,
+            lookahead: LOOKAHEAD,
+            ahead: Vec::new(),
         }
     }
 
@@ -116,15 +157,16 @@ impl JitService {
         clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL0_LOOKUP);
     }
 
-    pub fn invalidate(&mut self, is_all: bool, va_or_pa: u64, ctrl: &mut [u8], priv_state: &mut VcpuPrivState) {
+    /// Drops the translations of one guest page or, if `is_all`, of everything. Returns whether there were any.
+    pub fn invalidate(&mut self, is_all: bool, va_or_pa: u64, ctrl: &mut [u8], priv_state: &mut VcpuPrivState) -> bool {
         self.invalidations += 1;
         if is_all {
             self.flush_all(ctrl, priv_state);
-            return;
+            return true;
         }
         let target_page = va_or_pa & !0xFFF;
         let Some(keys) = self.page_index.remove(&target_page) else {
-            return;
+            return false;
         };
         let mut removed = false;
         for key in keys {
@@ -139,6 +181,7 @@ impl JitService {
             clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL1_LOOKUP);
             clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL0_LOOKUP);
         }
+        removed
     }
 
     /// Handles `ExitCmd::Translate` for `(pc, el)`, returning `(status, value)`.
@@ -189,20 +232,72 @@ impl JitService {
             pc & 0x0000_FFFF_FFFF_FFFF
         };
 
-        let key = CacheKey {
-            pc: block_key_pc(pc, el),
-            pa,
-            el,
-            mmu_on,
-            tbi,
-            fp_en,
-        };
-        let pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en);
+        let mode = BlockMode { el, mmu_on, tbi, fp_en };
+        let (key, pa_key) = mode.keys(pc, pa);
         if let Some(hit) = self.cache.get(&key) {
             write_block_map_entry(ctrl, key.pc, pa_key, hit.entry_va);
             write_lookup_entry(ctrl, el, pc, hit.entry_va);
             return (TRANSLATE_OK, hit.entry_va);
         }
+
+        let mut ahead = std::mem::take(&mut self.ahead);
+        ahead.clear();
+        let mut result = self.translate_block(pc, pa, mode, code_rw, ctrl, mem, priv_state, &mut ahead);
+        if let Err(BlockError::Full) = result {
+            // Fault table or code cache full: flush and try once more.
+            self.flush_all(ctrl, priv_state);
+            ahead.clear();
+            result = self.translate_block(pc, pa, mode, code_rw, ctrl, mem, priv_state, &mut ahead);
+        }
+        let Ok(entry_va) = result else {
+            self.ahead = ahead;
+            return (TRANSLATE_ERROR, 0);
+        };
+        write_lookup_entry(ctrl, el, pc, entry_va);
+
+        // Translate the blocks that this one leads to as well, while the translator is in the host's caches: each of
+        // them would otherwise cost another VM exit. Only within the page, where the walk above holds. If there is no
+        // room, the request that needs them flushes; doing it here would drop `entry_va`.
+        let mut next = 0;
+        let mut budget = self.lookahead;
+        while budget > 0 && next < ahead.len() {
+            let target = ahead[next];
+            next += 1;
+            if (target ^ pc) & !0xFFF != 0 || !target.is_multiple_of(4) {
+                continue;
+            }
+            let target_pa = (pa & !0xFFF) | (target & 0xFFF);
+            if mem.read_u32(target_pa).is_none() || self.cache.contains_key(&mode.keys(target, target_pa).0) {
+                continue;
+            }
+            budget -= 1;
+            if self
+                .translate_block(target, target_pa, mode, code_rw, ctrl, mem, priv_state, &mut ahead)
+                .is_err()
+            {
+                break;
+            }
+        }
+        self.ahead = ahead;
+        (TRANSLATE_OK, entry_va)
+    }
+
+    /// Translates the block at `pc` (physical address `pa`), publishes it in the cache and the block map, and adds
+    /// the addresses of its direct exits to `exits`. Changes nothing if it fails.
+    #[allow(clippy::too_many_arguments)]
+    fn translate_block(
+        &mut self,
+        pc: u64,
+        pa: u64,
+        mode: BlockMode,
+        code_rw: &mut [u8],
+        ctrl: &mut [u8],
+        mem: &dyn PhysMem,
+        priv_state: &mut VcpuPrivState,
+        exits: &mut Vec<u64>,
+    ) -> Result<u64, BlockError> {
+        let BlockMode { el, mmu_on, tbi, fp_en } = mode;
+        let (key, pa_key) = mode.keys(pc, pa);
 
         // Fetch A64 instructions from guest RAM starting at `pa` (stopping at the 4 KiB page boundary).
         let page_off = pa & 0xFFF;
@@ -219,10 +314,15 @@ impl JitService {
 
         // User code is mapped at a different address in every process (ASLR), so its translations are relocatable
         // and shared. The kernel stays where it is, and keeps absolute addresses and chaining across pages.
-        let mut region = if el == 0 {
-            luigi_a64::lift_block_relocatable(pc, max_insns, fp_en, fetch)
+        let config = luigi_a64::LiftConfig {
+            fp_enabled: fp_en,
+            el: Some(el),
+        };
+        let relocatable = el == 0;
+        let mut region = if relocatable {
+            luigi_a64::lift_block_relocatable(pc, max_insns, config, fetch)
         } else {
-            luigi_a64::lift_block_with_fp(pc, max_insns, fp_en, fetch)
+            luigi_a64::lift_block_with(pc, max_insns, config, fetch)
         };
         if self.optimize {
             luigi_opt::optimize(&mut region);
@@ -236,8 +336,8 @@ impl JitService {
             MemMode::KernelView
         };
 
-        let compiled = match luigi_x86::compile(
-            &region,
+        let compiled = match luigi_x86::compile_owned(
+            region,
             &Config {
                 mem_mode,
                 max_regs: self.max_regs,
@@ -245,29 +345,16 @@ impl JitService {
             },
         ) {
             Ok(c) => c,
-            Err(_) => return (TRANSLATE_ERROR, 0),
+            Err(_) => return Err(BlockError::Codegen),
         };
 
-        // Make room in the fault table and code cache before allocating, so a flush never invalidates the
-        // `entry_va` the new fault sites are converted against.
+        // Check the fault table before allocating, so that a failure changes nothing.
         let half = usize::from(el != 0);
-        if !compiled.fault_sites.is_empty() {
-            let used = priv_state.fault_count[half].load(Ordering::Relaxed) as usize;
-            if used + compiled.fault_sites.len() > MAX_FAULT_ENTRIES {
-                self.flush_all(ctrl, priv_state);
-            }
+        let used = priv_state.fault_count[half].load(Ordering::Relaxed) as usize;
+        if used + compiled.fault_sites.len() > MAX_FAULT_ENTRIES {
+            return Err(BlockError::Full);
         }
-        let (entry_va, rw_start) = match self.alloc_code(el, &compiled.code) {
-            Some(v) => v,
-            None => {
-                // Code cache full: flush and re-allocate once.
-                self.flush_all(ctrl, priv_state);
-                let Some(v) = self.alloc_code(el, &compiled.code) else {
-                    return (TRANSLATE_ERROR, 0);
-                };
-                v
-            }
-        };
+        let (entry_va, rw_start) = self.alloc_code(el, &compiled.code).ok_or(BlockError::Full)?;
 
         code_rw[rw_start..rw_start + compiled.code.len()].copy_from_slice(&compiled.code);
         insert_fault_entries(el, entry_va, &compiled.fault_sites, ctrl, priv_state);
@@ -279,10 +366,16 @@ impl JitService {
         self.page_index.entry(block.pa_page).or_default().push(key);
         self.cache.insert(key, block);
         write_block_map_entry(ctrl, key.pc, pa_key, entry_va);
-        write_lookup_entry(ctrl, el, pc, entry_va);
         self.translations += 1;
         self.host_bytes += compiled.code.len() as u64;
-        (TRANSLATE_OK, entry_va)
+        exits.extend(compiled.chain_sites.iter().map(|&(_, target)| {
+            if relocatable {
+                (pc & !0xFFF).wrapping_add(target)
+            } else {
+                target
+            }
+        }));
+        Ok(entry_va)
     }
 
     fn alloc_code(&mut self, el: u8, code: &[u8]) -> Option<(u64, usize)> {
@@ -521,6 +614,81 @@ mod tests {
         assert!(host_rip_at(&ctrl, el1_base) >= entry_va);
         assert_eq!(jit.cache.len(), 1);
         assert_eq!(jit.page_index.get(&0).map(Vec::len), Some(1));
+    }
+
+    /// `ldr x0, [x1]` in every word.
+    fn loads(ram_size: usize) -> Vec<u8> {
+        let mut ram = vec![0u8; ram_size];
+        ram.as_chunks_mut::<4>().0.fill(0xf9400020u32.to_le_bytes());
+        ram
+    }
+
+    #[test]
+    fn blocks_that_follow_are_translated_ahead_within_the_page() {
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0; // MMU off
+        let mut ctrl = test_ctrl();
+        let ram = loads(0x2000);
+        let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
+        let mut code_rw = vec![0u8; 0x4000];
+        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len());
+
+        assert_eq!(
+            jit.translate(0, 1, &mut code_rw, &mut ctrl, &mem, &mut ps).0,
+            TRANSLATE_OK
+        );
+        assert_eq!(jit.translations, 1 + LOOKAHEAD as u64);
+        let map_entry = |ctrl: &[u8], pc: u64| {
+            let pa_key = block_pa_key(pc, 1, false, false, false);
+            read_block_map_entry(ctrl, block_map_index(pc, pa_key))
+        };
+        for i in 0..=LOOKAHEAD as u64 {
+            assert_ne!(
+                map_entry(&ctrl, i * 4).host,
+                0,
+                "block {i} can be found without an exit"
+            );
+        }
+        let (_, second) = jit.translate(4, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
+        assert_eq!(second, map_entry(&ctrl, 4).host);
+        assert_eq!(
+            jit.translations,
+            1 + LOOKAHEAD as u64,
+            "the second block is a cache hit"
+        );
+
+        // The last block of a page leads to the next page, whose mapping nobody has checked.
+        let before = jit.translations;
+        jit.translate(0xFFC, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
+        assert_eq!(jit.translations, before + 1);
+
+        jit.invalidate(false, 0, &mut ctrl, &mut ps);
+        assert!(
+            jit.cache.is_empty(),
+            "blocks translated ahead are invalidated with their page"
+        );
+    }
+
+    #[test]
+    fn translating_ahead_never_flushes() {
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0;
+        let mut ctrl = test_ctrl();
+        let ram = loads(0x1000);
+        let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
+        let mut code_rw = vec![0u8; 0x4000];
+        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len());
+        // Room for the fault entry of the requested block only.
+        ps.fault_count[1].store(MAX_FAULT_ENTRIES as u32 - 1, Ordering::Release);
+        let (status, entry_va) = jit.translate(0, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
+        assert_eq!(status, TRANSLATE_OK);
+        assert_eq!(
+            ps.jit_epoch.load(Ordering::Acquire),
+            0,
+            "a flush would drop the requested block"
+        );
+        assert_eq!(jit.cache.len(), 1);
+        assert_eq!(jit.cache.values().next().map(|b| b.entry_va), Some(entry_va));
     }
 
     #[test]

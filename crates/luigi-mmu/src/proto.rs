@@ -114,17 +114,23 @@ pub const PHYSMAP_FLUSH: u32 = 1 << 1;
 /// `ESR_EL1` for an Undefined Instruction exception: EC = 0x00 (Unknown reason), IL = 1.
 pub const ESR_UNDEF: u64 = 1 << 25;
 
-/// Software TLB entry for `LDTR`/`STTR` at EL1 (256 entries = 4 KiB).
+/// Software TLB entry for EL1 accesses that the kernel view cannot serve (256 entries = 4 KiB).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SoftTlbEntry {
-    /// `(va & !0xFFF) | ((is_write as u64) << 1) | 1`. Zero means invalid.
+    /// See [`soft_tlb_tag`]. Zero means invalid.
     pub tag: u64,
     /// `PHYSMAP_VA_BASE + (pa & !0xFFF)`.
     pub host_page: u64,
 }
 
 pub const SOFT_TLB_ENTRIES: usize = 256;
+
+/// The tag of an entry for the page of `va`. `unpriv` accesses (`LDTR`/`STTR`) have the permissions of EL0, so they do
+/// not share entries with others. Translated code computes the same value inline.
+pub const fn soft_tlb_tag(va: u64, is_write: bool, unpriv: bool) -> u64 {
+    (va & !0xFFF) | (!unpriv as u64) << 2 | (is_write as u64) << 1 | 1
+}
 
 /// Fault recovery metadata record emitted by the host JIT for every guest memory instruction.
 ///
@@ -287,6 +293,24 @@ pub const RAM_FLAG_READONLY: u32 = 1 << 0;
 pub const MAX_RAM_REGIONS: usize = 32;
 pub const PANIC_BUF_SIZE: usize = 2048;
 
+/// System registers that translated code reads and writes itself. They are in the context block at
+/// [`CTX_OFF_SYS`], not in [`VcpuPrivState`], because EL0 code must reach `TPIDR_EL0`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlainSysRegs {
+    pub sp_el0: u64,
+    pub tpidr_el0: u64,
+    pub tpidrro_el0: u64,
+    pub tpidr_el1: u64,
+    pub elr_el1: u64,
+    pub spsr_el1: u64,
+    pub esr_el1: u64,
+    pub far_el1: u64,
+}
+
+/// Offset of [`PlainSysRegs`] in the context block.
+pub const CTX_OFF_SYS: usize = 896;
+
 /// Supervisor-only (`U=0`) per-vCPU private state living at [`crate::views::PRIV_VA`].
 ///
 /// Ring-3 EL0 translated code cannot read or write this struct.
@@ -340,14 +364,9 @@ pub struct VcpuPrivState {
     /// Set by host to break out of WFI or interrupt guest execution.
     pub host_stop: AtomicU32,
 
-    // ---- Architectural arm64 system registers ----
+    // ---- Architectural arm64 system registers (see also `PlainSysRegs`) ----
     pub pstate: u64,
-    pub sp_el0: u64,
     pub sp_el1: u64,
-    pub elr_el1: u64,
-    pub spsr_el1: u64,
-    pub esr_el1: u64,
-    pub far_el1: u64,
     pub vbar_el1: u64,
     pub sctlr_el1: u64,
     pub tcr_el1: u64,
@@ -356,9 +375,6 @@ pub struct VcpuPrivState {
     pub mair_el1: u64,
     pub cpacr_el1: u64,
     pub contextidr_el1: u64,
-    pub tpidr_el0: u64,
-    pub tpidrro_el0: u64,
-    pub tpidr_el1: u64,
     pub par_el1: u64,
     pub mpidr_el1: u64,
     pub midr_el1: u64,
@@ -566,8 +582,9 @@ pub mod sysreg {
     pub const VAL_MVFR1: u64 = 0x1211_1111;
     pub const VAL_MVFR2: u64 = 0x0000_0043;
     /// `CTR_EL0`: IminLine=10 (4 KiB pages, since `IC IVAU` invalidates a whole page), L1Ip=3 (PIPT; the JIT
-    /// cache is keyed by physical address), DminLine=4 (64B), DIC=0, IDC=0.
-    pub const VAL_CTR_EL0: u64 = 0x0000_0000_8444_C00A;
+    /// cache is keyed by physical address), DminLine=4 (64B), DIC=0,
+    /// IDC=1 (instruction fetches see all data writes, so guests need not clean the data cache first).
+    pub const VAL_CTR_EL0: u64 = 0x0000_0000_9444_C00A;
     /// `DCZID_EL0`: BS=4 (64B), DZP=0 (DC ZVA enabled).
     pub const VAL_DCZID_EL0: u64 = 4;
     /// `MIDR_EL1`: ARM Cortex-A53 style dummy implementer/part.

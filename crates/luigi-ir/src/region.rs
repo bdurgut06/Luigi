@@ -28,9 +28,10 @@ impl Region {
         Region {
             entry_pc,
             relocatable: false,
-            insts: Vec::new(),
-            inst_pcs: Vec::new(),
-            blocks: vec![Vec::new()],
+            // Enough for most blocks: growing step by step costs more than lifting them.
+            insts: Vec::with_capacity(64),
+            inst_pcs: Vec::with_capacity(64),
+            blocks: vec![Vec::with_capacity(64)],
         }
     }
 
@@ -158,20 +159,22 @@ impl Region {
     }
 
     /// Successors of `block` (empty if it has no terminator yet).
-    pub fn successors(&self, block: Block) -> Vec<Block> {
-        self.terminator(block).map(Inst::successors).unwrap_or_default()
+    pub fn successors(&self, block: Block) -> impl Iterator<Item = Block> + use<> {
+        self.terminator(block).map(Inst::successors).into_iter().flatten()
     }
 
     /// Blocks reachable from the entry, in reverse postorder: the entry first, and every block after all of its
     /// predecessors (regions are acyclic).
     pub fn reverse_postorder(&self) -> Vec<Block> {
+        if self.num_blocks() == 1 {
+            return vec![Block::ENTRY];
+        }
         let mut seen = vec![false; self.num_blocks()];
         let mut post = Vec::with_capacity(self.num_blocks());
         let mut stack = vec![(Block::ENTRY, 0usize)];
         seen[0] = true;
         while let Some(&mut (b, ref mut i)) = stack.last_mut() {
-            let succs = self.successors(b);
-            if let Some(&s) = succs.get(*i) {
+            if let Some(s) = self.successors(b).nth(*i) {
                 *i += 1;
                 if !seen[s.index()] {
                     seen[s.index()] = true;

@@ -2,15 +2,22 @@
 //! and generic timer calculations.
 
 use luigi_mmu::proto::{
-    ESR_UNDEF, ExitCmd, PSTATE_D, PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H, PSTATE_EL1T, PSTATE_F, PSTATE_I,
-    PSTATE_M_MASK, PSTATE_NZCV_MASK, PSTATE_PAN, TRACE_EXCEPTION, TRACE_SYSREG, TRACE_TLBI, TraceEvent, VcpuPrivState,
-    sysreg,
+    CTX_OFF_SYS, ESR_UNDEF, ExitCmd, PSTATE_D, PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H, PSTATE_EL1T, PSTATE_F,
+    PSTATE_I, PSTATE_M_MASK, PSTATE_NZCV_MASK, PSTATE_PAN, PlainSysRegs, TRACE_EXCEPTION, TRACE_SYSREG, TRACE_TLBI,
+    TraceEvent, VcpuPrivState, sysreg,
 };
 use luigi_mmu::views::pa_to_physmap;
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, SCTLR_M, SCTLR_SPAN, TCR_A1, par_el1, walk};
 
 use crate::arch::{host_exit, rdtsc};
 use crate::shadow::{self, PhysmapReader};
+
+/// The system registers that translated code accesses itself.
+#[inline]
+pub fn plain(priv_state: &VcpuPrivState) -> &'static mut PlainSysRegs {
+    // SAFETY: `ctx_va` points to the mapped `VcpuContext`, and no translated code runs at the same time.
+    unsafe { &mut *((priv_state.ctx_va + CTX_OFF_SYS as u64) as *mut PlainSysRegs) }
+}
 
 /// Reads the current physical counter value derived from the host TSC.
 #[inline]
@@ -30,19 +37,32 @@ pub fn read_cntvct(priv_state: &VcpuPrivState) -> u64 {
 }
 
 /// Bitmask of currently asserted timer PPIs: bit 0 = virtual (PPI 27), bit 1 = physical (PPI 30).
+///
+/// The dispatcher calls this before every block it enters, so it avoids the division of [`read_cntpct`]:
+/// `floor(tsc * cntfrq / tsc_freq) >= cval` is the same as `tsc * cntfrq >= cval * tsc_freq`.
 pub fn timer_ppi_mask(priv_state: &VcpuPrivState) -> u64 {
-    let mut mask = 0u64;
-    if (priv_state.cntv_ctl_el0 & 1) != 0
-        && (priv_state.cntv_ctl_el0 & 2) == 0
-        && read_cntvct(priv_state) >= priv_state.cntv_cval_el0
-    {
-        mask |= 1;
+    let virt_on = (priv_state.cntv_ctl_el0 & 3) == 1;
+    let phys_on = (priv_state.cntp_ctl_el0 & 3) == 1;
+    if !virt_on && !phys_on {
+        return 0;
     }
-    if (priv_state.cntp_ctl_el0 & 1) != 0
-        && (priv_state.cntp_ctl_el0 & 2) == 0
-        && read_cntpct(priv_state) >= priv_state.cntp_cval_el0
-    {
-        mask |= 2;
+    let (count, scale) = match priv_state.tsc_freq_hz {
+        0 => (1, 1),
+        freq => (priv_state.cntfrq_el0 as u128, freq as u128),
+    };
+    let now = rdtsc().wrapping_sub(priv_state.tsc_boot) as u128 * count;
+    let reached = |cval: u64| now >= cval as u128 * scale;
+    let mut mask = 0u64;
+    if virt_on {
+        let due = if priv_state.cntvoff_el2 == 0 {
+            reached(priv_state.cntv_cval_el0)
+        } else {
+            read_cntvct(priv_state) >= priv_state.cntv_cval_el0
+        };
+        mask |= due as u64;
+    }
+    if phys_on {
+        mask |= (reached(priv_state.cntp_cval_el0) as u64) << 1;
     }
     mask
 }
@@ -105,7 +125,7 @@ pub fn save_active_sp(priv_state: &mut VcpuPrivState) {
     // SAFETY: `ctx_va` points to `VcpuContext`.
     let sp = unsafe { sp_ptr.read() };
     if (priv_state.pstate & PSTATE_M_MASK) == PSTATE_EL0T || (priv_state.pstate & 1) == 0 {
-        priv_state.sp_el0 = sp;
+        plain(priv_state).sp_el0 = sp;
     } else {
         priv_state.sp_el1 = sp;
     }
@@ -114,7 +134,7 @@ pub fn save_active_sp(priv_state: &mut VcpuPrivState) {
 /// Loads the active `sp_el0` or `sp_el1` into `ctx.regs[31]`.
 pub fn load_active_sp(priv_state: &VcpuPrivState) {
     let sp = if (priv_state.pstate & PSTATE_M_MASK) == PSTATE_EL0T || (priv_state.pstate & 1) == 0 {
-        priv_state.sp_el0
+        plain(priv_state).sp_el0
     } else {
         priv_state.sp_el1
     };
@@ -170,9 +190,9 @@ pub fn take_exception(priv_state: &mut VcpuPrivState, vec_offset: u64, esr: u64,
     save_active_sp(priv_state);
     clear_excl(priv_state);
 
-    priv_state.spsr_el1 = priv_state.pstate;
-    priv_state.elr_el1 = ret_pc;
-    priv_state.esr_el1 = esr;
+    plain(priv_state).spsr_el1 = priv_state.pstate;
+    plain(priv_state).elr_el1 = ret_pc;
+    plain(priv_state).esr_el1 = esr;
 
     let mut new_pstate = PSTATE_EL1H | PSTATE_DAIF_MASK;
     // ARMv8.1-PAN: set PAN on exception entry to EL1 when SCTLR_EL1.SPAN == 0.
@@ -205,8 +225,8 @@ pub fn take_insn_abort(priv_state: &mut VcpuPrivState, pc: u64, el: u8, fsc: u64
     if off == 0x200 && priv_state.vbar_el1.wrapping_add(off) == pc {
         // The original exception's vector fetch aborts to the same vector: report it before overwriting
         // `esr_el1`/`elr_el1` with this abort.
-        let orig_esr = priv_state.esr_el1;
-        let orig_elr = priv_state.elr_el1;
+        let orig_esr = plain(priv_state).esr_el1;
+        let orig_elr = plain(priv_state).elr_el1;
         let orig_pc = match (orig_esr >> 26) & 0x3F {
             0x15..=0x17 => orig_elr.wrapping_sub(4),
             _ => orig_elr,
@@ -217,7 +237,7 @@ pub fn take_insn_abort(priv_state: &mut VcpuPrivState, pc: u64, el: u8, fsc: u64
         host_exit(priv_state, ExitCmd::Undeliverable);
         return;
     }
-    priv_state.far_el1 = pc;
+    plain(priv_state).far_el1 = pc;
     take_exception(priv_state, off, esr, pc);
 }
 
@@ -250,7 +270,7 @@ pub fn handle_eret(priv_state: &mut VcpuPrivState, pc: u64) {
     save_active_sp(priv_state);
     clear_excl(priv_state);
     let old_pan = (priv_state.pstate & PSTATE_PAN) != 0;
-    let spsr = priv_state.spsr_el1;
+    let spsr = plain(priv_state).spsr_el1;
     let target_mode = spsr & PSTATE_M_MASK;
     priv_state.pstate = match target_mode {
         PSTATE_EL0T | PSTATE_EL1T | PSTATE_EL1H => spsr,
@@ -267,7 +287,7 @@ pub fn handle_eret(priv_state: &mut VcpuPrivState, pc: u64) {
     }
     load_active_sp(priv_state);
     sync_nzcv_to_ctx(priv_state);
-    set_pc(priv_state, priv_state.elr_el1);
+    set_pc(priv_state, plain(priv_state).elr_el1);
 }
 
 fn check_el0_sysreg_access(reg: u16) -> bool {
@@ -365,24 +385,24 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             sysreg::AMAIR_EL1 => priv_state.amair_el1,
             sysreg::AFSR0_EL1 => priv_state.afsr0_el1,
             sysreg::AFSR1_EL1 => priv_state.afsr1_el1,
-            sysreg::ESR_EL1 => priv_state.esr_el1,
-            sysreg::FAR_EL1 => priv_state.far_el1,
+            sysreg::ESR_EL1 => plain(priv_state).esr_el1,
+            sysreg::FAR_EL1 => plain(priv_state).far_el1,
             sysreg::PAR_EL1 => priv_state.par_el1,
             sysreg::VBAR_EL1 => priv_state.vbar_el1,
             sysreg::CONTEXTIDR_EL1 => priv_state.contextidr_el1,
-            sysreg::TPIDR_EL0 => priv_state.tpidr_el0,
-            sysreg::TPIDRRO_EL0 => priv_state.tpidrro_el0,
-            sysreg::TPIDR_EL1 => priv_state.tpidr_el1,
+            sysreg::TPIDR_EL0 => plain(priv_state).tpidr_el0,
+            sysreg::TPIDRRO_EL0 => plain(priv_state).tpidrro_el0,
+            sysreg::TPIDR_EL1 => plain(priv_state).tpidr_el1,
 
             sysreg::SP_EL0 => {
                 save_active_sp(priv_state);
-                priv_state.sp_el0
+                plain(priv_state).sp_el0
             }
             sysreg::SPSEL => priv_state.pstate & 1,
             sysreg::CURRENT_EL => (el as u64) << 2,
             sysreg::PAN => priv_state.pstate & PSTATE_PAN,
-            sysreg::SPSR_EL1 => priv_state.spsr_el1,
-            sysreg::ELR_EL1 => priv_state.elr_el1,
+            sysreg::SPSR_EL1 => plain(priv_state).spsr_el1,
+            sysreg::ELR_EL1 => plain(priv_state).elr_el1,
             sysreg::DAIF => priv_state.pstate & PSTATE_DAIF_MASK,
 
             sysreg::CNTFRQ_EL0 => priv_state.cntfrq_el0,
@@ -468,11 +488,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             if old_m != new_m || old_wxn != new_wxn {
                 // SAFETY: single-vCPU stub with IF=0.
                 let shadow = unsafe { shadow::get() };
-                shadow.unpatch_all_chains();
-                shadow.flush_all();
-                shadow::clear_soft_tlb(priv_state.soft_tlb_va);
-                shadow::clear_lookup(priv_state.el1_lookup_va);
-                shadow::clear_lookup(priv_state.el0_lookup_va);
+                shadow.flush_everything(priv_state);
             }
         }
         sysreg::CPACR_EL1 => {
@@ -482,9 +498,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             if old_fpen != new_fpen {
                 // SAFETY: single-vCPU stub with IF=0.
                 let shadow = unsafe { shadow::get() };
-                shadow.unpatch_all_chains();
-                shadow::clear_lookup(priv_state.el1_lookup_va);
-                shadow::clear_lookup(priv_state.el0_lookup_va);
+                shadow.flush_code(priv_state);
             }
         }
         sysreg::FPCR => {
@@ -501,15 +515,8 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             let old = priv_state.ttbr0_el1;
             priv_state.ttbr0_el1 = val;
             if old != val {
-                shadow::clear_soft_tlb(priv_state.soft_tlb_va);
-                // Different TTBR0 base or ASID: unlink chains and clear EL0 lookup so execute checks rerun.
                 // SAFETY: single-vCPU stub with IF=0.
-                let shadow = unsafe { shadow::get() };
-                shadow.unpatch_all_chains();
-                shadow::clear_lookup(priv_state.el0_lookup_va);
-                if shadow.kernel_low_used {
-                    shadow.flush_kernel();
-                }
+                unsafe { shadow::get() }.leave_user_space(priv_state);
             }
         }
         sysreg::TTBR1_EL1 => {
@@ -523,19 +530,13 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 let shadow = unsafe { shadow::get() };
                 if old_base != new_base {
                     shadow::clear_soft_tlb(priv_state.soft_tlb_va);
-                    shadow.unpatch_all_chains();
                     shadow.flush_kernel();
-                    shadow::clear_lookup(priv_state.el1_lookup_va);
+                    shadow.flush_code(priv_state);
                 }
                 if (priv_state.tcr_el1 & TCR_A1) != 0 && ((old ^ val) >> 48) != 0 {
                     // Linux writes TTBR1 on every context switch just to change the ASID when TCR_EL1.A1=1;
                     // treat an ASID-only change like a TTBR0 change.
-                    shadow::clear_soft_tlb(priv_state.soft_tlb_va);
-                    shadow.unpatch_all_chains();
-                    shadow::clear_lookup(priv_state.el0_lookup_va);
-                    if shadow.kernel_low_used {
-                        shadow.flush_kernel();
-                    }
+                    shadow.leave_user_space(priv_state);
                 }
             }
         }
@@ -543,34 +544,30 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             priv_state.tcr_el1 = val;
             // SAFETY: single-vCPU stub with IF=0.
             let shadow = unsafe { shadow::get() };
-            shadow.unpatch_all_chains();
-            shadow.flush_all();
-            shadow::clear_soft_tlb(priv_state.soft_tlb_va);
-            shadow::clear_lookup(priv_state.el1_lookup_va);
-            shadow::clear_lookup(priv_state.el0_lookup_va);
+            shadow.flush_everything(priv_state);
         }
         sysreg::MAIR_EL1 => priv_state.mair_el1 = val,
         sysreg::AMAIR_EL1 => priv_state.amair_el1 = val,
         sysreg::AFSR0_EL1 => priv_state.afsr0_el1 = val,
         sysreg::AFSR1_EL1 => priv_state.afsr1_el1 = val,
-        sysreg::ESR_EL1 => priv_state.esr_el1 = val,
-        sysreg::FAR_EL1 => priv_state.far_el1 = val,
+        sysreg::ESR_EL1 => plain(priv_state).esr_el1 = val,
+        sysreg::FAR_EL1 => plain(priv_state).far_el1 = val,
         sysreg::PAR_EL1 => priv_state.par_el1 = val,
         sysreg::VBAR_EL1 => priv_state.vbar_el1 = val & !0x7FF,
         sysreg::CONTEXTIDR_EL1 => priv_state.contextidr_el1 = val,
         sysreg::CSSELR_EL1 => priv_state.csselr_el1 = val,
-        sysreg::TPIDR_EL0 => priv_state.tpidr_el0 = val,
+        sysreg::TPIDR_EL0 => plain(priv_state).tpidr_el0 = val,
         sysreg::TPIDRRO_EL0 => {
             if el == 0 {
                 trap_sysreg_undef(priv_state, pc);
                 return;
             }
-            priv_state.tpidrro_el0 = val;
+            plain(priv_state).tpidrro_el0 = val;
         }
-        sysreg::TPIDR_EL1 => priv_state.tpidr_el1 = val,
+        sysreg::TPIDR_EL1 => plain(priv_state).tpidr_el1 = val,
         sysreg::SP_EL0 => {
             save_active_sp(priv_state);
-            priv_state.sp_el0 = val;
+            plain(priv_state).sp_el0 = val;
             load_active_sp(priv_state);
         }
         sysreg::SPSEL => {
@@ -590,8 +587,8 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 }
             }
         }
-        sysreg::SPSR_EL1 => priv_state.spsr_el1 = val,
-        sysreg::ELR_EL1 => priv_state.elr_el1 = val,
+        sysreg::SPSR_EL1 => plain(priv_state).spsr_el1 = val,
+        sysreg::ELR_EL1 => plain(priv_state).elr_el1 = val,
         sysreg::DAIF => priv_state.pstate = (priv_state.pstate & !PSTATE_DAIF_MASK) | (val & PSTATE_DAIF_MASK),
         sysreg::CNTKCTL_EL1 => priv_state.cntkctl_el1 = val,
         sysreg::CNTV_CTL_EL0 => {
@@ -740,20 +737,16 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             }
             // SAFETY: single-vCPU stub with IF=0.
             let shadow = unsafe { shadow::get() };
-            shadow.unpatch_all_chains();
-            shadow::clear_soft_tlb(priv_state.soft_tlb_va);
-            shadow::clear_lookup(priv_state.el1_lookup_va);
-            shadow::clear_lookup(priv_state.el0_lookup_va);
-            match op2 {
-                // VMALLE1 / VMALLE1IS
-                0 => shadow.flush_all(),
-                // ASIDE1 / ASIDE1IS
-                2 => {
-                    let asid = ((val >> 48) & 0xFF) as u8;
-                    shadow.flush_asid(asid);
+            match (crm, op2) {
+                // ASIDE1 / ASIDE1IS / ASIDE1OS
+                (1 | 3 | 7, 2) => {
+                    shadow.leave_user_space(priv_state);
+                    shadow.flush_asid(((val >> 48) & 0xFF) as u8);
                 }
-                // VAE1 / VAAE1 / VALE1 / VAALE1 (over-invalidating view is always architecturally valid)
-                _ => shadow.flush_all(),
+                // VAE1 / VAAE1 / VALE1 / VAALE1 and their IS and OS forms: bits 43:0 hold VA[55:12].
+                (1 | 3 | 7, 1 | 3 | 5 | 7) => shadow.flush_va(priv_state, ((val << 20) as i64 >> 8) as u64),
+                // VMALLE1 / VMALLE1IS / VMALLE1OS, and range operations: over-invalidating is always valid.
+                _ => shadow.flush_everything(priv_state),
             }
             priv_state.trace.push(TraceEvent {
                 tsc: rdtsc(),
@@ -801,11 +794,6 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
         }
         // ---- IC (CRn = 7, CRm = 1 or 5) ----
         (7, 1 | 5) => {
-            // SAFETY: single-vCPU stub with IF=0.
-            let shadow = unsafe { shadow::get() };
-            shadow.unpatch_all_chains();
-            shadow::clear_lookup(priv_state.el1_lookup_va);
-            shadow::clear_lookup(priv_state.el0_lookup_va);
             let mut is_all = !(crm == 5 && op2 == 1);
             let mut target_pa = val;
             if !is_all {
@@ -833,6 +821,11 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             priv_state.exit_arg[0] = is_all as u64;
             priv_state.exit_arg[1] = target_pa;
             host_exit(priv_state, ExitCmd::Invalidate);
+            if priv_state.exit_res[0] != 0 {
+                // The host dropped translations: chains may still lead to them.
+                // SAFETY: single-vCPU stub with IF=0.
+                unsafe { shadow::get() }.flush_code(priv_state);
+            }
         }
         // ---- DC ZVA (CRn = 7, CRm = 4, op1 = 3, op2 = 1) ----
         (7, 4) if op1 == 3 && op2 == 1 => {
@@ -862,7 +855,7 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 Err(f) => {
                     let ec: u64 = if el == 0 { 0x24 } else { 0x25 };
                     let esr = (ec << 26) | (1 << 25) | (1 << 6) | (f.fsc() as u64);
-                    priv_state.far_el1 = line_va;
+                    plain(priv_state).far_el1 = line_va;
                     take_exception(priv_state, sync_vec_offset(priv_state), esr, pc);
                     return;
                 }

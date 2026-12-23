@@ -149,7 +149,7 @@ impl Emitter<'_> {
             _ => false,
         };
         // These helpers return 0, which the lifter does not use.
-        if done && !self.sel.users[v.index()].is_empty() {
+        if done && !self.sel.users.of(v).is_empty() {
             let d = self.dst(v);
             self.a.mov_imm(d, 0, false);
             self.finish(v, d);
@@ -242,7 +242,7 @@ impl Emitter<'_> {
         let want = reg as u32 | (reg as u32) << 5 | op << 10;
         let fuse = matches!(*self.r.inst(next), Inst::CallHelper { id, imm, .. }
             if id == HelperId::Aes as u16 && imm == want)
-            && self.sel.users[next.index()].is_empty();
+            && self.sel.users.of(next).is_empty();
         if fuse {
             self.fused = Some(next);
         }

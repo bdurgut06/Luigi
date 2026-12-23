@@ -112,10 +112,7 @@ impl Verifier<'_> {
     fn cfg_and_dominance(&self) -> Result<(), VerifyError> {
         let r = self.region;
         let n = r.num_blocks();
-        let succs: Vec<Vec<Block>> = r
-            .blocks()
-            .map(|b| r.terminator(b).map(Inst::successors).unwrap_or_default())
-            .collect();
+        let succs: Vec<Vec<Block>> = r.blocks().map(|b| r.successors(b).collect()).collect();
 
         // Topological order of reachable blocks (DFS post-order, reversed); a back edge means a cycle.
         #[derive(Clone, Copy, PartialEq)]

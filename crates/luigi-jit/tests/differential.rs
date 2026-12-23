@@ -288,7 +288,7 @@ fn random_sequences_relocatable() {
 #[test]
 fn relocatable_code_does_not_depend_on_the_page() {
     let compile = |pc: u64| {
-        let mut region = luigi_a64::lift_block_relocatable(pc, 64, true, &mut |a| {
+        let mut region = luigi_a64::lift_block_relocatable(pc, 64, Default::default(), &mut |a| {
             LOOP.get((a.checked_sub(pc)? / 4) as usize).copied()
         });
         luigi_opt::optimize(&mut region);
