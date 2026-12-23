@@ -755,7 +755,7 @@ impl Machine {
                             let msg = String::from_utf8_lossy(&ps.panic_buf[..len]).into_owned();
                             return Err(VmmError::StubPanic(msg));
                         }
-                        ExitCmd::Stop => return Ok(StopReason::Stop),
+                        ExitCmd::Stop | ExitCmd::Kick => return Ok(StopReason::Stop),
                         ExitCmd::Undeliverable => {
                             let ps = self.priv_state();
                             return Ok(StopReason::Undeliverable {

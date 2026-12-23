@@ -275,7 +275,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
 
         if ps.host_stop.swap(0, Ordering::AcqRel) != 0 {
             next_code_va = None;
-            arch::host_exit(ps, ExitCmd::Stop);
+            arch::host_exit(ps, ExitCmd::Kick);
             continue;
         }
 

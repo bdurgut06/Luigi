@@ -980,7 +980,7 @@ impl ExternalMachine {
         result
     }
 
-    /// Makes the stub exit with `Stop` at the next block boundary, reported as [`VmmExit::Kick`].
+    /// Makes the stub exit with `ExitCmd::Kick` at the next block boundary, reported as [`VmmExit::Kick`].
     fn request_kick_exit(&self) {
         let mut guard = self.kick_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = guard.as_mut() {
@@ -1005,7 +1005,7 @@ impl ExternalMachine {
             match self.vcpu.run()? {
                 KvmExit::Intr => {
                     // The signal can land in the middle of a block, where guest registers still live in host
-                    // registers. Keep going to the next block boundary (`Stop` below), so that the VMM always sees a
+                    // registers. Keep going to the next block boundary (`ExitCmd::Kick` below), so that the VMM always sees a
                     // consistent state.
                     self.request_kick_exit();
                 }
@@ -1114,11 +1114,14 @@ impl ExternalMachine {
                             let msg = String::from_utf8_lossy(&ps.panic_buf[..len]).into_owned();
                             return Err(VmmError::StubPanic(msg));
                         }
-                        ExitCmd::Stop => {
+                        ExitCmd::Stop => return Ok(VmmExit::Shutdown),
+                        ExitCmd::Kick => {
+                            // One kick can raise `host_stop` twice: `KickHandle::kick` does, and so does its signal
+                            // (`KvmExit::Intr`) if it arrives after the stub took the flag. The first `Kick` answers
+                            // the request; ignore the second.
                             if self.take_kicked() {
                                 return Ok(VmmExit::Kick);
                             }
-                            return Ok(VmmExit::Shutdown);
                         }
                         ExitCmd::Undeliverable => {
                             if !self.undeliverable_reported {

@@ -3,12 +3,14 @@
 
 use std::ffi::CStr;
 use std::ptr;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
 use luigi::*;
 use luigi_mmu::proto::{PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H};
 use luigi_testvec::watchdog::Watchdog;
+use luigi_vmm::{ExternalConfig, ExternalMachine, VmmExit};
 
 /// Main RAM: code at the start, exception vectors at `VBAR`, data from `DATA` on.
 const RAM: u64 = 0x4000_0000;
@@ -623,8 +625,10 @@ fn kick_stops_at_a_consistent_state() {
             // SAFETY: the vCPU outlives this thread, which is joined below; kicking is allowed from any thread.
             unsafe { luigi_vcpu_kick(vcpu as *mut LuigiVcpu) };
         });
-        assert_eq!(t.run().kind, LuigiExitKind::Kick);
+        let exit = t.run();
+        // Join before any assertion: a failure drops the vCPU, which the kicker still uses.
         kicker.join().expect("kicker panicked");
+        assert_eq!(exit.kind, LuigiExitKind::Kick);
         let x = t.state().x;
         assert!(
             x[0] == x[1] && x[1] == x[2] && x[2] == x[3],
@@ -635,6 +639,31 @@ fn kick_stops_at_a_consistent_state() {
         last = x[0];
     }
     assert!(last > 0);
+}
+
+/// A kick raises the stop flag and then sends a signal. If the stub takes the flag just before the signal arrives, the
+/// host raises it again, and it is still set after the kick was reported.
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn leftover_stop_flag_is_not_a_shutdown() {
+    let _watchdog = Watchdog::new("leftover_stop_flag_is_not_a_shutdown");
+    let mut m = ExternalMachine::new(ExternalConfig::default()).expect("cannot create KVM machine");
+    let ram = alloc_region();
+    // SAFETY: `ram` points to `REGION_SIZE` bytes that are never unmapped, and no vCPU is running.
+    unsafe {
+        m.map_memory(RAM, ram, REGION_SIZE as u64, false).expect("map");
+        ram.cast::<u32>().write_volatile(HVC0);
+    }
+    m.context_mut().pc = RAM;
+    let kick = m.kick_handle();
+    kick.kick();
+    assert_eq!(m.run_until_exit().expect("run"), VmmExit::Kick);
+    m.priv_state().host_stop.store(1, Ordering::Release);
+    let exit = m.run_until_exit().expect("run");
+    assert!(matches!(exit, VmmExit::Psci { imm: 0, .. }), "{exit:?}");
+    // A later kick is still reported.
+    kick.kick();
+    assert_eq!(m.run_until_exit().expect("run"), VmmExit::Kick);
 }
 
 #[test]

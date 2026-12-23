@@ -37,13 +37,16 @@ pub enum ExitCmd {
     TraceFlush = 10,
     /// Stub panic: `panic_buf[..panic_len]` contains the UTF-8 message.
     Panic = 11,
-    /// Clean stop request.
+    /// The host answered an `HVC` or `SMC` with [`CALL_STOP`].
     Stop = 12,
     /// Timer register write: `arg[0]` = earliest wait in ns (`u64::MAX` if disarmed), `arg[2]` = timer PPI mask.
     TimerSync = 13,
     /// Undeliverable exception: an instruction abort on an exception vector whose target is itself.
     /// `arg[0]` = original pc, `arg[1]` = original `ESR_EL1`, `arg[2]` = original `ELR_EL1`.
     Undeliverable = 14,
+    /// The stub took `host_stop`. The host may have raised it more often than it was asked to, so it decides whether
+    /// this answers a kick.
+    Kick = 15,
 }
 
 impl ExitCmd {
@@ -63,6 +66,7 @@ impl ExitCmd {
             12 => Some(ExitCmd::Stop),
             13 => Some(ExitCmd::TimerSync),
             14 => Some(ExitCmd::Undeliverable),
+            15 => Some(ExitCmd::Kick),
             _ => None,
         }
     }
