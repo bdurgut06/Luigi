@@ -349,6 +349,17 @@ fn simplify(region: &Region, inst: &Inst, v: Value) -> Option<Simplified> {
             } if region.ty(inner) == ty => Some(Simplified::Value(inner)),
             _ => None,
         },
+        // The low bits of a value that is already zero-extended from at most that width.
+        Inst::Extract {
+            arg,
+            lsb: 0,
+            width,
+            signed: false,
+        } if region.ty(arg) == ty
+            && matches!(*region.inst(arg), Inst::Ext { op: ExtOp::Zext, arg: inner } if region.ty(inner).bits() <= width as u32) =>
+        {
+            Some(Simplified::Value(arg))
+        }
         Inst::Select { cond, then, els } => match c(cond) {
             Some(x) => Some(Simplified::Value(if x != 0 { then } else { els })),
             None if then == els => Some(Simplified::Value(then)),

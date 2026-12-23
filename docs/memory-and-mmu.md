@@ -78,15 +78,39 @@ x86 = va + Bk      Bk = 2^47 + W = 0x0000_8020_0000_0000   (in r14, GS.base = 0)
 
 > **Note:** On 4-level x86-64, `0x0000_8020_0000_0000` is non-canonical (bits 63:47 differ), so `WRGSBASE` and
 > `WRMSR(IA32_GS_BASE)` reject it with `#GP(0)`. The kernel view therefore keeps `GS.base = 0`, reserves `r14`
-> for `Bk`, and emits `lea t, [ea + r14]` (which does not modify `EFLAGS`).
+> for `Bk`, and adds it inside the memory operand: `[base + r14 + disp]`. Only an address that also has an index register
+> needs a separate `lea` (which does not modify `EFLAGS`).
 
 | arm64 VA | x86 result |
 |---|---|
-| TTBR1 `[0xFFFF_0000_0000_0000, 0xFFFF_FFE0_0000_0000)` | canonical, above the window: mapped 1:1 with `lea t, [ea + r14]` + `mov` |
+| TTBR1 `[0xFFFF_0000_0000_0000, 0xFFFF_FFE0_0000_0000)` | canonical, above the window: mapped 1:1 with `[base + r14 + disp]` |
 | TTBR1 top 128 GiB `[0xFFFF_FFE0_0000_0000, 2^64)` (Linux guard region) | non-canonical → `#GP` → slow path |
 | TTBR0 (user addresses) | non-canonical → `#GP` → slow path |
 
 ### 3.3 User view (EL0, TTBR0)
+
+The user view has two code forms that reach the same x86 addresses. Every block is compiled for one of them, and
+chains only connect blocks of the same form.
+
+#### Direct form (default)
+
+```
+x86 = gs:[base + r14 + disp]      r14 = -2^48, GS.base = USER_GS_BASE
+```
+
+The whole guest address calculation fits into one x86 memory operand, so an access costs no extra instruction. It
+is exact for untagged addresses in `[2^47, 2^48)`, which is where Linux puts PIE binaries, heap, `mmap` and stack.
+Every other address gives a non-canonical `gs:` offset. The form is therefore only correct on a CPU that raises a
+fault for such an offset even when the sum with `GS.base` is canonical. The stub tests this at boot
+(`luigi_probe_gs`) and uses only the masked form if the CPU does not fault.
+
+A process that uses low or tagged addresses would fault on each of those accesses. After the slow path completes
+such an access, it marks the process (its ASID and TTBR0) as `masked`, and the process continues in the masked
+form. The mark survives TLB flushes.
+
+A non-canonical address with `rbp` as its base raises `#SS` instead of `#GP`, so vector 12 uses the `#GP` handler.
+
+#### Masked form
 
 ```
 offset = ((va AND 0x00FF_FFFF_FFFF_FFFF) XOR 2^47) - 2^47   ; strip TBI tag, swap the two TTBR0 halves
@@ -211,7 +235,7 @@ translation) are per `(view, ASID, EL)` and are dropped by `TLBI`, so the next e
 permissions. Blocks never cross a guest page, so one check covers a block. Same-page direct chains are never
 unlinked; cross-page chains are recorded with the page they lead to. A `TLBI` by address unlinks only the chains into
 that page, and only if code ran from it; changes of the translation state unlink all of them (§6). On a
-lookup miss the stub walks the guest page tables and probes the shared direct-mapped block map (`BlockMapEntry` in
+lookup miss the stub walks the guest page tables and probes the shared block map (`BlockMapEntry` in
 `crates/luigi-mmu/src/proto.rs`) before taking a `TRANSLATE` exit.
 
 ### 4.6 Rings and hardware protection
@@ -303,7 +327,8 @@ yielding. `DMB` does not wait, because the architecture does not require it to.
   stub decodes the access from fault metadata and **exits to the host** with an MMIO request.
 - `luigi-vmm` forwards it to QEMU (`address_space_rw`). QEMU device models (virtio, PCIe, PL011, GICv3
   distributor/redistributors, fw_cfg) respond, and the stub writes the result back and continues.
-- Later: ioeventfd for virtio doorbells, coalesced MMIO.
+- Virtio doorbells: the QEMU shim matches writes against its ioeventfd table and only signals the notifier.
+- Later: coalesced MMIO.
 
 ## 8. Self-modifying code and DMA
 

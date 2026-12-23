@@ -4,7 +4,7 @@ use std::mem::{offset_of, size_of};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use luigi_ir::{GuestState, PlainSysReg};
-use luigi_x86::abi::ctx;
+use luigi_x86::abi::{self, ctx};
 
 /// 16-byte aligned, because translated code accesses `vregs` with aligned SSE loads and stores.
 #[repr(C, align(16))]
@@ -13,11 +13,14 @@ pub struct Context {
     /// `X0`–`X30`, then `SP`.
     pub regs: [u64; 32],
     pub pc: u64,
-    /// N, Z, C, V: one byte each, 0 or 1.
-    pub flags: [u8; 4],
+    /// N, Z, C, V as [`abi::pack_nzcv`] packs them. Zero is *not* the reset value: the carry is stored inverted.
+    pub flags: u16,
+    pub _flags_pad: [u8; 2],
     /// Set (from any thread) to make translated code return to the dispatcher at the next block entry.
     pub pending: AtomicU8,
-    _pad: [u8; 3],
+    /// See [`ctx::DSB_WAIT`].
+    pub dsb_wait: u8,
+    _pad: [u8; 2],
     pub exit_reason: u32,
     pub exit_imm: u32,
     pub chain_site: u64,
@@ -49,9 +52,11 @@ impl Default for Context {
         Context {
             regs: [0; 32],
             pc: 0,
-            flags: [0; 4],
+            flags: abi::pack_nzcv(0),
+            _flags_pad: [0; 2],
             pending: AtomicU8::new(0),
-            _pad: [0; 3],
+            dsb_wait: 0,
+            _pad: [0; 2],
             exit_reason: 0,
             exit_imm: 0,
             chain_site: 0,
@@ -78,9 +83,9 @@ impl Default for Context {
 const _: () = {
     assert!(offset_of!(Context, regs) == ctx::REGS as usize);
     assert!(offset_of!(Context, pc) == ctx::PC as usize);
-    assert!(offset_of!(Context, flags) == ctx::FLAG_N as usize);
-    assert!(ctx::FLAG_V == ctx::FLAG_N + 3);
+    assert!(offset_of!(Context, flags) == ctx::FLAGS as usize);
     assert!(offset_of!(Context, pending) == ctx::PENDING as usize);
+    assert!(offset_of!(Context, dsb_wait) == ctx::DSB_WAIT as usize);
     assert!(offset_of!(Context, exit_reason) == ctx::EXIT_REASON as usize);
     assert!(offset_of!(Context, exit_imm) == ctx::EXIT_IMM as usize);
     assert!(offset_of!(Context, chain_site) == ctx::CHAIN_SITE as usize);
@@ -153,13 +158,11 @@ impl Context {
 
     /// NZCV as a nibble (N = bit 3).
     pub fn nzcv(&self) -> u8 {
-        self.flags.iter().fold(0, |acc, &f| acc << 1 | (f & 1))
+        abi::unpack_nzcv(self.flags)
     }
 
     pub fn set_nzcv(&mut self, nzcv: u8) {
-        for (i, f) in self.flags.iter_mut().enumerate() {
-            *f = (nzcv >> (3 - i)) & 1;
-        }
+        self.flags = abi::pack_nzcv(nzcv);
     }
 
     pub fn request_stop(&self) {

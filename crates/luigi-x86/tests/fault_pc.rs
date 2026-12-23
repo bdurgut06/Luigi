@@ -1,0 +1,62 @@
+//! Fault sites in a superblock keep the guest PC of the instruction and the state before it.
+
+use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
+use luigi_ir::{Builder, GuestReg, Ordering, Type};
+
+#[test]
+fn load_in_the_middle_reports_its_guest_pc_after_writes() {
+    let mut b = Builder::new(0x1000);
+    b.set_current_pc(0x1000);
+    let one = b.i64(0x11);
+    b.set_reg(GuestReg::X(0), one);
+    let two = b.i64(0x22);
+    let flags = b.sub_flags(two, one);
+    b.set_flags(flags);
+    b.set_current_pc(0x1004);
+    let addr = b.get_reg(GuestReg::X(1));
+    let v = b.load(Type::I64, addr, Ordering::Plain);
+    b.set_reg(GuestReg::X(2), v);
+    b.set_current_pc(0x1008);
+    b.set_reg(GuestReg::X(0), v);
+    b.exit_direct(0x100c);
+    let region = b.finish();
+    luigi_ir::verify(&region).unwrap();
+    let c = luigi_x86::compile(
+        &region,
+        &luigi_x86::Config {
+            mem_mode: luigi_x86::MemMode::Flat64,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(c.fault_sites.len(), 1);
+    let site = c.fault_sites[0];
+    assert_eq!(site.guest_pc, 0x1004);
+
+    let mut dec = Decoder::with_ip(64, &c.code, 0, DecoderOptions::NONE);
+    let mut fmt = IntelFormatter::new();
+    let mut before = Vec::new();
+    let mut at_fault = String::new();
+    while dec.can_decode() {
+        let i = dec.decode();
+        let mut s = String::new();
+        fmt.format(&i, &mut s);
+        let ip = i.ip() as usize;
+        if ip < site.rip_offset {
+            before.push(s.clone());
+        }
+        if ip == site.rip_offset {
+            at_fault = s;
+        }
+    }
+    // The guest register write at 0x1000 and the flags write must be in the context block before the load.
+    assert!(
+        before.iter().any(|s| s.contains("[r15]")),
+        "x0 store before fault: {before:#?}"
+    );
+    assert!(
+        before.iter().any(|s| s.contains("[r15+108h]")),
+        "flag store before fault: {before:#?}"
+    );
+    assert!(at_fault.contains("mov"), "faulting instruction: {at_fault}");
+}

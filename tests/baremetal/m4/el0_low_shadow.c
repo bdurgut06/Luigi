@@ -171,6 +171,8 @@ static void run_high_kernel(void)
 
     /* Low VA: initial A. */
     CHECK_EQ("low initial", el0_read(EL0_CODE_LOW_VA), val_a, 1);
+    /* The first low access of a process may be emulated; the second one uses the shadow mapping. */
+    CHECK_EQ("low again", el0_read(EL0_CODE_LOW_VA), val_a, 17);
 
     /* Rewrite the leaf PTE to B without a TLBI. The stale A read checks Luigi's shadow implementation:
      * the architecture only permits stale translations, it does not require them. A slow path walking the

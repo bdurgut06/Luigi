@@ -124,3 +124,89 @@ fn vectors_pass_after_optimization() {
         failures[..failures.len().min(20)].join("\n")
     );
 }
+
+/// Memory operations keep their order and are never forwarded, merged or removed across acquires, fences or
+/// atomics: the optimizer only forwards guest registers/flags and folds pure integer values.
+#[test]
+fn memory_operations_are_never_reordered_or_merged() {
+    let src = "region 0x0
+b0:
+  v0:i64 = const 0x1000
+  v1:i64 = get_reg x0
+  v2:i32 = trunc v1
+  store v0, v2
+  v3:i32 = load v0
+  v4:i32 = load.acquire v0
+  fence full
+  v5:i32 = atomic_rmw.acquire add, v0, v2
+  v6:i32 = load v0
+  v7:i32 = load.acquire v0
+  v8:i32 = add v3, v4
+  v9:i32 = add v5, v6
+  v10:i32 = add v8, v9
+  v11:i32 = add v10, v7
+  v12:i64 = zext v11
+  set_reg x1, v12
+  exit_direct 0x4
+";
+    let mut r = text::parse(src).unwrap();
+    verify(&r).unwrap();
+    optimize(&mut r);
+    verify(&r).unwrap();
+    let out = text::print(&r);
+    let ops: Vec<String> = out
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let m = l
+                .split_whitespace()
+                .find(|w| matches!(*w, "store" | "load" | "load.acquire" | "fence" | "atomic_rmw.acquire"))?;
+            Some(m.to_string())
+        })
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            "store",
+            "load",
+            "load.acquire",
+            "fence",
+            "atomic_rmw.acquire",
+            "load",
+            "load.acquire"
+        ],
+        "{out}"
+    );
+}
+
+#[test]
+fn side_exit_keeps_each_paths_guest_state() {
+    let out = run_pass(
+        "region 0x0\nb0:\n  v0:i64 = const 0x1\n  set_reg x0, v0\n  v1:flags = sub_flags v0, v0\n  set_flags v1\n\
+         v2:i1 = icmp eq, v0, v0\n  cond_br v2, b1, b2\nb1:\n  exit_direct 0x4\nb2:\n  v3:i64 = const 0x2\n\
+         set_reg x0, v3\n  v4:flags = add_flags v0, v0\n  set_flags v4\n  exit_direct 0x8\n",
+        forward_guest_state,
+    );
+    assert_eq!(out.matches("set_reg x0").count(), 2, "{out}");
+    assert_eq!(out.matches("set_flags").count(), 2, "{out}");
+}
+
+#[test]
+fn flags_overwritten_before_use_are_dropped() {
+    let out = run_pass(
+        "region 0x0\nb0:\n  v0:i64 = const 0x0\n  v1:i64 = const 0x1\n  v2:flags = sub_flags v0, v1\n\
+         set_flags v2\n  v3:flags = add_flags v0, v1\n  set_flags v3\n  exit_direct 0x4\n",
+        forward_guest_state,
+    );
+    assert_eq!(out.matches("set_flags").count(), 1, "{out}");
+}
+
+#[test]
+fn flags_and_registers_before_a_load_in_the_middle_are_kept() {
+    let src = "region 0x0\nb0:\n  v0:i64 = const 0x1\n  set_reg x0, v0\n  v1:flags = sub_flags v0, v0\n\
+               set_flags v1\n  v2:i64 = const 0x8\n  v3:i64 = load v2\n  set_reg x0, v3\n\
+               v4:flags = add_flags v0, v0\n  set_flags v4\n  exit_direct 0x4\n";
+    let out = run_pass(src, forward_guest_state);
+    assert_eq!(out.matches("set_reg x0").count(), 2, "{out}");
+    assert_eq!(out.matches("set_flags").count(), 2, "{out}");
+}

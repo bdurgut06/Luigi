@@ -4,24 +4,25 @@ use core::sync::atomic::Ordering;
 
 use luigi_mmu::proto::{
     ExitCmd, FAULT_ATOMIC_CMPXCHG, FAULT_ATOMIC_CMPXCHG_SET_ZF, FAULT_ATOMIC_CMPXCHG8B, FAULT_ATOMIC_CMPXCHG16B,
-    FAULT_ATOMIC_NONE, FAULT_ATOMIC_XADD, FAULT_ATOMIC_XCHG, FAULT_IMM, FAULT_NO_REG, FAULT_PAIR_VA_IN_SLOT,
-    FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, PSTATE_PAN, SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent,
-    VcpuPrivState, soft_tlb_tag,
+    FAULT_ATOMIC_LOAD, FAULT_ATOMIC_NONE, FAULT_ATOMIC_XADD, FAULT_ATOMIC_XCHG, FAULT_IMM, FAULT_NO_REG,
+    FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_SEXT32, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, PSTATE_PAN,
+    SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent, VcpuPrivState, soft_tlb_tag,
 };
 use luigi_mmu::views::{
-    CODE_EL0_VA_BASE, CTRL_FAULT_HALF_SIZE, in_window, kernel_va_to_x86, pa_to_physmap, user_va_to_x86,
+    CODE_EL0_VA_BASE, CTRL_FAULT_HALF_SIZE, in_window, kernel_va_to_x86, pa_to_physmap, user_va_is_direct,
+    user_va_to_x86,
 };
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, WalkFault, WalkFaultKind, walk};
 
 use crate::arch::{SEL_KERNEL_CS, SEL_KERNEL_DS, host_exit, rdtsc, read_cr2};
 use crate::shadow::{self, PhysmapReader};
 use crate::sysreg;
-use crate::trap::TrapFrame;
+use crate::trap::{self, TrapFrame};
 
 fn find_fault_entry(priv_state: &VcpuPrivState, rip: u64) -> Option<luigi_mmu::proto::FaultEntry> {
     // EL0 code lives at and above `CODE_EL0_VA_BASE`; each EL has its own sorted half.
     let el = if rip >= CODE_EL0_VA_BASE { 0usize } else { 1usize };
-    let count = priv_state.fault_count[el].load(Ordering::Acquire) as usize;
+    let count = crate::shared().fault_count[el].load(Ordering::Acquire) as usize;
     let base = (priv_state.fault_table_va + (el * CTRL_FAULT_HALF_SIZE) as u64) as *const luigi_mmu::proto::FaultEntry;
     let mut lo = 0usize;
     let mut hi = count;
@@ -92,9 +93,10 @@ fn do_mmio(priv_state: &mut VcpuPrivState, pa: u64, size: u8, is_write: bool, va
     priv_state.exit_res[1] = 0;
     host_exit(priv_state, ExitCmd::Mmio);
     // The access may have changed the memory map (e.g. flash switching modes), and the rest of this block must not
-    // use the old one.
-    // SAFETY: single-vCPU stub with IF=0.
+    // use the old one. Other vCPUs may also have posted invalidations while this one was in the host.
+    // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
     unsafe { shadow::get() }.apply_physmap_changes(priv_state);
+    crate::shootdown::service(priv_state);
     if priv_state.exit_res[1] != 0 {
         return Err(FSC_EXTERNAL_ABORT);
     }
@@ -117,6 +119,9 @@ fn finish_load(frame: &mut TrapFrame, entry: &luigi_mmu::proto::FaultEntry, mut 
         if (entry.flags & FAULT_SEXT) != 0 && (val >> (bits - 1)) != 0 {
             val |= !mask;
         }
+        if (entry.flags & FAULT_SEXT32) != 0 {
+            val &= 0xFFFF_FFFF;
+        }
     }
     if entry.val_reg != FAULT_NO_REG {
         frame.set_reg(entry.val_reg, val);
@@ -125,12 +130,16 @@ fn finish_load(frame: &mut TrapFrame, entry: &luigi_mmu::proto::FaultEntry, mut 
 
 fn read_physmap(pa: u64, size: u8) -> u64 {
     let va = pa_to_physmap(pa);
-    // SAFETY: caller verified `[pa, pa + size)` is mapped guest RAM in the physmap.
+    // SAFETY: caller verified `[pa, pa + size)` is mapped guest RAM in the physmap. An aligned access must stay a
+    // single load/store, so other vCPUs never see a torn value.
     unsafe {
         match size {
-            1 => (va as *const u8).read() as u64,
+            1 => (va as *const u8).read_volatile() as u64,
+            2 if va & 1 == 0 => (va as *const u16).read_volatile() as u64,
             2 => (va as *const u16).read_unaligned() as u64,
+            4 if va & 3 == 0 => (va as *const u32).read_volatile() as u64,
             4 => (va as *const u32).read_unaligned() as u64,
+            _ if va & 7 == 0 => (va as *const u64).read_volatile(),
             _ => (va as *const u64).read_unaligned(),
         }
     }
@@ -141,9 +150,12 @@ fn write_physmap(pa: u64, size: u8, val: u64) {
     // SAFETY: caller verified `[pa, pa + size)` is mapped guest RAM in the physmap.
     unsafe {
         match size {
-            1 => (va as *mut u8).write(val as u8),
+            1 => (va as *mut u8).write_volatile(val as u8),
+            2 if va & 1 == 0 => (va as *mut u16).write_volatile(val as u16),
             2 => (va as *mut u16).write_unaligned(val as u16),
+            4 if va & 3 == 0 => (va as *mut u32).write_volatile(val as u32),
             4 => (va as *mut u32).write_unaligned(val as u32),
+            _ if va & 7 == 0 => (va as *mut u64).write_volatile(val),
             _ => (va as *mut u64).write_unaligned(val),
         }
     }
@@ -248,7 +260,12 @@ fn emulate_slow_access(
                 inject_data_abort(priv_state, frame, va, entry.guest_pc, is_write, FSC_UNSUPPORTED_ATOMIC);
                 return;
             }
-            complete_atomic_physmap(frame, entry, walk_res.pa);
+            if entry.atomic_op == FAULT_ATOMIC_LOAD {
+                let val = read_physmap(walk_res.pa, size);
+                finish_load(frame, entry, val);
+            } else {
+                complete_atomic_physmap(frame, entry, walk_res.pa);
+            }
             frame.rip = entry.next_rip;
             return;
         }
@@ -369,7 +386,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
             let Some(gpa) = priv_state.ram_gpa(pa) else {
                 panic!("RAM GPA missing for {pa:#x}");
             };
-            // SAFETY: single-vCPU stub with IF=0.
+            // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
             let shadow = unsafe { shadow::get() };
             let (root, pcid) = shadow.active_root(false, 1, 0, 0, 0);
             shadow.map_leaf(root, va, gpa, !ro, false, false, false, 4096);
@@ -438,7 +455,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
         && priv_state.is_ram(walk_res.pa & !0x1F_FFFF, 2 << 20)
         && (gpa & 0x1F_FFFF) == 0;
 
-    // SAFETY: single-vCPU stub with IF=0.
+    // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
     let shadow = unsafe { shadow::get() };
     let (root, pcid) = shadow.active_root(true, el, priv_state.tcr_el1, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
     shadow.map_leaf(
@@ -460,16 +477,35 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
     // Return to retry the guest load/store natively!
 }
 
+/// `#GP` and `#SS`: a guest address whose x86 address is not canonical.
 fn handle_gp(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
+    if frame.rip == trap::luigi_probe_gs as *const () as u64 {
+        frame.rip = trap::luigi_probe_gs_fault as *const () as u64;
+        return;
+    }
     let Some(entry) = find_fault_entry(priv_state, frame.rip) else {
         panic!(
-            "unregistered #GP: rip={:#x} cs={:#x} err={:#x} rdx={:#x} rcx={:#x}",
+            "unregistered #GP/#SS: rip={:#x} cs={:#x} err={:#x} rdx={:#x} rcx={:#x}",
             frame.rip, frame.cs, frame.error_code, frame.rdx, frame.rcx
         );
     };
     let va = reconstruct_va(frame, &entry);
     let el = priv_state.active_el;
     emulate_slow_access(priv_state, frame, &entry, va, el, false);
+    // The access was valid, but the direct form of the user view cannot make it: this process uses low or tagged
+    // addresses. Give it code that handles both. (Neither form reaches the user hole.)
+    if el == 0
+        && priv_state.active_mmu != 0
+        && priv_state.user_direct != 0
+        && frame.rip == entry.next_rip
+        && !user_va_is_direct(va)
+        && user_va_to_x86(va, true).is_some()
+    {
+        // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+        unsafe { shadow::get() }.leave_direct_form(priv_state);
+        // Leave the block at its next boundary: a loop in it would stay on the slow path.
+        crate::ctx_write_u8(priv_state.ctx_va, crate::CTX_PENDING, 1);
+    }
 }
 
 fn handle_soft_tlb_miss(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {

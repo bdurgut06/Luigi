@@ -173,6 +173,7 @@ dependencies = [
 name = "luigi-jit"
 version = "0.0.0"
 dependencies = [
+ "iced-x86",
  "libc",
  "luigi-a64",
  "luigi-helpers",

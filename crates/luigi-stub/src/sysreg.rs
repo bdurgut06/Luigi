@@ -1,10 +1,11 @@
 //! arm64 exception entry/return, system registers (`MRS`/`MSR`/`MSR imm`), `SYS` (`TLBI`/`AT`/`DC`/`IC`),
 //! and generic timer calculations.
 
+use luigi_helpers::flags::{pack_nzcv, unpack_nzcv};
 use luigi_mmu::proto::{
     CTX_OFF_SYS, ESR_UNDEF, ExitCmd, PSTATE_D, PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H, PSTATE_EL1T, PSTATE_F,
-    PSTATE_I, PSTATE_M_MASK, PSTATE_NZCV_MASK, PSTATE_PAN, PlainSysRegs, TRACE_EXCEPTION, TRACE_SYSREG, TRACE_TLBI,
-    TraceEvent, VcpuPrivState, sysreg,
+    PSTATE_I, PSTATE_M_MASK, PSTATE_NZCV_MASK, PSTATE_PAN, PlainSysRegs, SHOOTDOWN_ALL, SHOOTDOWN_ASID, SHOOTDOWN_CODE,
+    SHOOTDOWN_VA, TRACE_EXCEPTION, TRACE_SYSREG, TRACE_TLBI, TraceEvent, VcpuPrivState, sysreg,
 };
 use luigi_mmu::views::pa_to_physmap;
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, SCTLR_M, SCTLR_SPAN, TCR_A1, par_el1, walk};
@@ -92,26 +93,18 @@ pub fn next_timer_wait_ns(priv_state: &VcpuPrivState) -> u64 {
     best
 }
 
-/// Reads `ctx.flags` (4 bytes at `ctx_va + 264`) into `PSTATE_NZCV_MASK`.
+/// Reads `ctx.flags` into `PSTATE_NZCV_MASK`.
 pub fn sync_nzcv_from_ctx(priv_state: &mut VcpuPrivState) {
-    let ptr = (priv_state.ctx_va + 264) as *const u8;
     // SAFETY: `ctx_va` points to the mapped `VcpuContext`.
-    let (n, z, c, v) = unsafe { (ptr.read(), ptr.add(1).read(), ptr.add(2).read(), ptr.add(3).read()) };
-    let nzcv = ((n as u64 & 1) << 31) | ((z as u64 & 1) << 30) | ((c as u64 & 1) << 29) | ((v as u64 & 1) << 28);
-    priv_state.pstate = (priv_state.pstate & !PSTATE_NZCV_MASK) | nzcv;
+    let packed = unsafe { ((priv_state.ctx_va + crate::CTX_FLAGS) as *const u16).read() };
+    priv_state.pstate = (priv_state.pstate & !PSTATE_NZCV_MASK) | (u64::from(unpack_nzcv(packed)) << 28);
 }
 
 /// Writes `PSTATE_NZCV_MASK` to `ctx.flags`.
 pub fn sync_nzcv_to_ctx(priv_state: &VcpuPrivState) {
-    let ptr = (priv_state.ctx_va + 264) as *mut u8;
-    let p = priv_state.pstate;
+    let nzcv = ((priv_state.pstate & PSTATE_NZCV_MASK) >> 28) as u8;
     // SAFETY: `ctx_va` points to the mapped `VcpuContext`.
-    unsafe {
-        ptr.write(((p >> 31) & 1) as u8);
-        ptr.add(1).write(((p >> 30) & 1) as u8);
-        ptr.add(2).write(((p >> 29) & 1) as u8);
-        ptr.add(3).write(((p >> 28) & 1) as u8);
-    }
+    unsafe { ((priv_state.ctx_va + crate::CTX_FLAGS) as *mut u16).write(pack_nzcv(nzcv)) };
 }
 
 #[inline]
@@ -279,7 +272,7 @@ pub fn handle_eret(priv_state: &mut VcpuPrivState, pc: u64) {
     priv_state.active_el = current_el(priv_state);
     let new_pan = (priv_state.pstate & PSTATE_PAN) != 0;
     if old_pan != new_pan {
-        // SAFETY: single-vCPU stub with IF=0.
+        // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
         let shadow = unsafe { shadow::get() };
         if shadow.ttbr1_el0_count > 0 {
             shadow.flush_kernel();
@@ -486,7 +479,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             let new_wxn = (val & (1 << 19)) != 0;
             priv_state.active_mmu = new_m as u8;
             if old_m != new_m || old_wxn != new_wxn {
-                // SAFETY: single-vCPU stub with IF=0.
+                // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
                 let shadow = unsafe { shadow::get() };
                 shadow.flush_everything(priv_state);
             }
@@ -496,9 +489,9 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             priv_state.cpacr_el1 = val;
             let new_fpen = (val >> 20) & 3;
             if old_fpen != new_fpen {
-                // SAFETY: single-vCPU stub with IF=0.
+                // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
                 let shadow = unsafe { shadow::get() };
-                shadow.flush_code(priv_state);
+                shadow.flush_code();
             }
         }
         sysreg::FPCR => {
@@ -515,7 +508,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             let old = priv_state.ttbr0_el1;
             priv_state.ttbr0_el1 = val;
             if old != val {
-                // SAFETY: single-vCPU stub with IF=0.
+                // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
                 unsafe { shadow::get() }.leave_user_space(priv_state);
             }
         }
@@ -526,12 +519,12 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 // Compare the base (bits 47:1), ignoring the ASID field (bits 63:48) and the CnP bit (bit 0).
                 let old_base = old & 0x0000_FFFF_FFFF_FFFE;
                 let new_base = val & 0x0000_FFFF_FFFF_FFFE;
-                // SAFETY: single-vCPU stub with IF=0.
+                // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
                 let shadow = unsafe { shadow::get() };
                 if old_base != new_base {
                     shadow::clear_soft_tlb(priv_state.soft_tlb_va);
                     shadow.flush_kernel();
-                    shadow.flush_code(priv_state);
+                    shadow.flush_code();
                 }
                 if (priv_state.tcr_el1 & TCR_A1) != 0 && ((old ^ val) >> 48) != 0 {
                     // Linux writes TTBR1 on every context switch just to change the ASID when TCR_EL1.A1=1;
@@ -542,7 +535,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
         }
         sysreg::TCR_EL1 => {
             priv_state.tcr_el1 = val;
-            // SAFETY: single-vCPU stub with IF=0.
+            // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
             let shadow = unsafe { shadow::get() };
             shadow.flush_everything(priv_state);
         }
@@ -580,7 +573,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             let new_pan = (val & PSTATE_PAN) != 0;
             priv_state.pstate = (priv_state.pstate & !PSTATE_PAN) | (val & PSTATE_PAN);
             if old_pan != new_pan {
-                // SAFETY: single-vCPU stub with IF=0.
+                // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
                 let shadow = unsafe { shadow::get() };
                 if shadow.ttbr1_el0_count > 0 {
                     shadow.flush_kernel();
@@ -662,7 +655,7 @@ pub fn handle_msr_imm(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 priv_state.pstate &= !PSTATE_PAN;
             }
             if old_pan != new_pan {
-                // SAFETY: single-vCPU stub with IF=0.
+                // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
                 let shadow = unsafe { shadow::get() };
                 if shadow.ttbr1_el0_count > 0 {
                     shadow.flush_kernel();
@@ -735,18 +728,33 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 trap_sysreg_undef(priv_state, pc);
                 return;
             }
-            // SAFETY: single-vCPU stub with IF=0.
+            // CRm 3 (IS), 1 (OS) and the range forms 2/5 (IS/OS) are broadcast; CRm 7 is local and CRm 6 is a
+            // local range.
+            let broadcast = matches!(crm, 1 | 2 | 3 | 5);
+            // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
             let shadow = unsafe { shadow::get() };
-            match (crm, op2) {
+            let (kind, arg) = match (crm, op2) {
                 // ASIDE1 / ASIDE1IS / ASIDE1OS
                 (1 | 3 | 7, 2) => {
+                    let asid = ((val >> 48) & 0xFF) as u8;
                     shadow.leave_user_space(priv_state);
-                    shadow.flush_asid(((val >> 48) & 0xFF) as u8);
+                    shadow.flush_asid(asid);
+                    (SHOOTDOWN_ASID, asid as u64)
                 }
                 // VAE1 / VAAE1 / VALE1 / VAALE1 and their IS and OS forms: bits 43:0 hold VA[55:12].
-                (1 | 3 | 7, 1 | 3 | 5 | 7) => shadow.flush_va(priv_state, ((val << 20) as i64 >> 8) as u64),
+                (1 | 3 | 7, 1 | 3 | 5 | 7) => {
+                    let va = ((val << 20) as i64 >> 8) as u64;
+                    shadow.flush_va(priv_state, va);
+                    (SHOOTDOWN_VA, va)
+                }
                 // VMALLE1 / VMALLE1IS / VMALLE1OS, and range operations: over-invalidating is always valid.
-                _ => shadow.flush_everything(priv_state),
+                _ => {
+                    shadow.flush_everything(priv_state);
+                    (SHOOTDOWN_ALL, 0)
+                }
+            };
+            if broadcast {
+                crate::shootdown::post(priv_state, kind, arg);
             }
             priv_state.trace.push(TraceEvent {
                 tsc: rdtsc(),
@@ -821,11 +829,15 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             priv_state.exit_arg[0] = is_all as u64;
             priv_state.exit_arg[1] = target_pa;
             host_exit(priv_state, ExitCmd::Invalidate);
-            if priv_state.exit_res[0] != 0 {
-                // The host dropped translations: chains may still lead to them.
-                // SAFETY: single-vCPU stub with IF=0.
-                unsafe { shadow::get() }.flush_code(priv_state);
+            // Another vCPU may have dropped this code a moment ago and not have told the others yet. Then this `IC` found
+            // nothing to drop, but its `DSB` must cover the drop all the same.
+            if crate::shootdown::code_dropped() || priv_state.exit_res[0] != 0 {
+                // Chains and lookups may still lead to the dropped translations.
+                // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+                unsafe { shadow::get() }.flush_code();
+                crate::shootdown::post(priv_state, SHOOTDOWN_CODE, 0);
             }
+            crate::shootdown::require_dsb_wait(priv_state);
         }
         // ---- DC ZVA (CRn = 7, CRm = 4, op1 = 3, op2 = 1) ----
         (7, 4) if op1 == 3 && op2 == 1 => {

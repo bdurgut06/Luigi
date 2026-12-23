@@ -3,8 +3,23 @@
 use std::io;
 
 use luigi_mmu::proto::FEAT_PCID;
+use luigi_x86::HostFeatures;
 
 use crate::kvm::{KvmSregs, Vcpu};
+
+/// XCR0 bits for the AVX-512 state: opmask, ZMM_Hi256 and Hi16_ZMM.
+const XCR0_AVX512: u64 = (1 << 5) | (1 << 6) | (1 << 7);
+
+/// The XCR0 value for the guest: x87/SSE/AVX as the host supports them, plus the AVX-512 state components when
+/// the v4 tier is selected. Without those bits any EVEX instruction faults inside the VM.
+pub fn xcr0_value(mask: u64, features: &HostFeatures) -> u64 {
+    let base = mask & 0x7;
+    if features.avx512 && base == 0x7 {
+        base | (mask & XCR0_AVX512)
+    } else {
+        base
+    }
+}
 
 /// Returns `true` when `LUIGI_NO_PCID` is set to a non-empty value other than `"0"`.
 pub fn pcid_disabled_by_env() -> bool {
@@ -52,5 +67,18 @@ mod tests {
         assert!(pcid_supported_inner(true, false));
         assert!(!pcid_supported_inner(false, true));
         assert!(!pcid_supported_inner(true, true));
+    }
+
+    #[test]
+    fn xcr0_enables_avx512_only_for_v4() {
+        let full = 0x7 | XCR0_AVX512;
+        let v3 = HostFeatures::V3;
+        assert_eq!(xcr0_value(full, &v3), 0x7);
+        let v4 = HostFeatures { avx512: true, ..v3 };
+        assert_eq!(xcr0_value(full, &v4), full);
+        // The host CPUID must advertise the state components; missing bits stay clear.
+        assert_eq!(xcr0_value(0x7 | (1 << 5), &v4), 0x7 | (1 << 5));
+        // Without AVX (SSE only) we never enable the upper state.
+        assert_eq!(xcr0_value(0x7, &v4), 0x7);
     }
 }

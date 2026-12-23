@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod crypto;
+pub mod flags;
 pub mod fp;
 pub mod simd;
 

@@ -1,16 +1,18 @@
 //! Host-side JIT translation service feeding the shared code-cache memslot (host RW, VM RX).
 
-use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use luigi_mmu::proto::{
-    BLOCK_MAP_SIZE, BlockMapEntry, FAULT_IMM, FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_UNPRIV, FAULT_VA_IN_RDX,
-    FAULT_WRITE, FaultEntry, MAX_FAULT_ENTRIES, TRANSLATE_ERROR, TRANSLATE_INSN_ABORT, TRANSLATE_OK, VcpuPrivState,
-    block_key_pc, block_map_index, block_pa_key, fp_enabled,
+    BLOCK_MAP_ENTRIES, BlockMapEntry, FAULT_IMM, FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_SEXT32, FAULT_UNPRIV,
+    FAULT_VA_IN_RDX, FAULT_WRITE, FaultEntry, MAX_FAULT_ENTRIES, SharedState, VcpuPrivState, block_key_pc,
+    block_map_index, block_pa_key, fp_enabled, pack_block_host,
 };
 use luigi_mmu::views::{
     CODE_EL0_ALLOC_START, CODE_EL0_SIZE, CODE_EL0_VA_BASE, CODE_EL1_SIZE, CODE_EL1_VA_BASE, CTRL_FAULT_HALF_SIZE,
-    CTRL_OFF_BLOCK_MAP, CTRL_OFF_EL0_LOOKUP, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE,
+    CTRL_OFF_BLOCK_MAP, CTRL_OFF_EL0_LOOKUP, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE, CTRL_OFF_SHARED,
+    LOOKUP_ENTRIES,
 };
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, PhysReader, walk};
 use luigi_x86::{Config, HostFeatures, MemMode};
@@ -24,36 +26,322 @@ struct CacheKey {
     mmu_on: bool,
     tbi: bool,
     fp_en: bool,
+    /// EL0: the direct form of the user view.
+    direct: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct CachedBlock {
     entry_va: u64,
-    pa_page: u64,
 }
 
-pub struct JitService {
-    max_insns: usize,
-    optimize: bool,
-    max_regs: usize,
-    el1_used: usize,
-    el0_used: usize,
-    cache: HashMap<CacheKey, CachedBlock>,
-    /// Reverse index from a guest page to the cache keys of blocks in it, for cheap page invalidation.
-    page_index: HashMap<u64, Vec<CacheKey>>,
-    flush_requested: bool,
-    pub translations: u64,
-    pub host_bytes: u64,
-    pub invalidations: u64,
-    /// How many blocks to translate beyond a requested one.
-    lookahead: usize,
-    /// Addresses that recently translated blocks lead to (kept to reuse the allocation).
-    ahead: Vec<u64>,
+/// Raw view of the memory shared between the host and all vCPUs: the control memory of vCPU 0 and the code cache.
+///
+/// vCPUs read this memory while the host writes it, so it is never exposed as a slice. The host writes bytes and
+/// publishes them with the atomics in [`SharedState`] and the block map.
+#[derive(Clone, Copy)]
+pub struct SharedMem {
+    ctrl: *mut u8,
+    code: *mut u8,
+}
+
+// SAFETY: the pointers refer to the VM's shared memory, which lives as long as the VM and is accessed with atomics or
+// append-only byte copies.
+unsafe impl Send for SharedMem {}
+// SAFETY: same as `Send`; `&SharedMem` only gives shared access to the memory.
+unsafe impl Sync for SharedMem {}
+
+impl SharedMem {
+    /// # Safety
+    /// `ctrl` must point to the control memory of vCPU 0 and `code` to the code cache, both valid and writable for
+    /// the lifetime of the initialised VM.
+    pub unsafe fn new(ctrl: *mut u8, code: *mut u8) -> SharedMem {
+        SharedMem { ctrl, code }
+    }
+
+    /// The [`SharedState`] in the control memory of vCPU 0.
+    pub fn state(&self) -> &SharedState {
+        let ptr = self.ctrl.wrapping_add(CTRL_OFF_SHARED).cast::<SharedState>();
+        assert!(ptr.is_aligned());
+        // SAFETY: `CTRL_OFF_SHARED` is inside the control memory and aligned, and every field is atomic.
+        unsafe { &*ptr }
+    }
+
+    fn write_code(&self, rw_start: usize, code: &[u8]) {
+        // SAFETY: `rw_start..rw_start + code.len()` was allocated inside the code cache. The bytes are published by
+        // the Release stores of the fault count and the block map entry that follow.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), self.code.add(rw_start), code.len()) };
+    }
+
+    fn insert_fault_entries(&self, el: u8, entry_va: u64, sites: &[luigi_x86::FaultSite]) {
+        if sites.is_empty() {
+            return;
+        }
+        let mut entries: Vec<FaultEntry> = sites.iter().map(|s| convert_fault_site(entry_va, s)).collect();
+        entries.sort_unstable_by_key(|e| e.host_rip);
+        // Half 0 = EL0 at offset 0, half 1 = EL1 at offset `CTRL_FAULT_HALF_SIZE`.
+        let half = usize::from(el != 0);
+        let start = self.state().fault_count[half].load(Ordering::Relaxed) as usize;
+        let end = start + entries.len();
+        assert!(end <= MAX_FAULT_ENTRIES, "fault table half overflow");
+        let entry_size = std::mem::size_of::<FaultEntry>();
+        let dst_off = CTRL_OFF_FAULT_TABLE + half * CTRL_FAULT_HALF_SIZE + start * entry_size;
+        let byte_len = entries.len() * entry_size;
+        // SAFETY: `dst_off..dst_off + byte_len` lies in the EL half of the shared fault table, which vCPUs read only
+        // after the Release store to `fault_count` below.
+        unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr().cast::<u8>(), self.ctrl.add(dst_off), byte_len) };
+        self.state().fault_count[half].store(end as u32, Ordering::Release);
+    }
+
+    fn block_map_ptr(&self, idx: usize) -> *mut BlockMapEntry {
+        debug_assert!(idx < BLOCK_MAP_ENTRIES);
+        let off = CTRL_OFF_BLOCK_MAP + idx * std::mem::size_of::<BlockMapEntry>();
+        self.ctrl.wrapping_add(off).cast::<BlockMapEntry>()
+    }
+
+    fn write_block_map_entry(&self, pc: u64, pa_key: u64, host_va: u64) {
+        // Prefer the slot that already holds the block, then a free one, then replace the entry in the first one.
+        let first = block_map_index(pc, pa_key);
+        let state = |idx: usize| {
+            // SAFETY: the pointer is a valid aligned entry in the shared block map.
+            let entry = unsafe { &*self.block_map_ptr(idx) };
+            let same = entry.pc.load(Ordering::Acquire) == pc && entry.pa_key.load(Ordering::Acquire) == pa_key;
+            (entry.host.load(Ordering::Acquire) == 0, same)
+        };
+        let ((free, same), (free2, same2)) = (state(first), state(first ^ 1));
+        let idx = if !same && (same2 || (!free && free2)) {
+            first ^ 1
+        } else {
+            first
+        };
+        let entry = self.block_map_ptr(idx);
+        let word = pack_block_host(host_va, pc, pa_key);
+        // SAFETY: `entry` is a valid aligned `BlockMapEntry` in the shared block map. Per docs/smp.md 2.1, clear
+        // `host`, publish `pc` and `pa_key`, then publish the new tagged host word, all with Release.
+        unsafe {
+            let entry = &*entry;
+            entry.host.store(0, Ordering::Release);
+            entry.pc.store(pc, Ordering::Release);
+            entry.pa_key.store(pa_key, Ordering::Release);
+            entry.host.store(word, Ordering::Release);
+        }
+    }
+
+    fn clear_block_map_entry(&self, idx: usize) {
+        let entry = self.block_map_ptr(idx);
+        // SAFETY: `entry` is a valid aligned entry in the shared block map; clearing starts with `host`.
+        unsafe {
+            let entry = &*entry;
+            entry.host.store(0, Ordering::Release);
+            entry.pc.store(0, Ordering::Release);
+            entry.pa_key.store(0, Ordering::Release);
+        }
+    }
+
+    fn clear_block_map_key(&self, pc: u64, pa_key: u64) {
+        let first = block_map_index(pc, pa_key);
+        for idx in [first, first ^ 1] {
+            let entry = self.block_map_ptr(idx);
+            // SAFETY: `entry` is a valid aligned entry in the shared block map; only the host writes it, under the mutex.
+            let matches = unsafe {
+                let entry = &*entry;
+                entry.pc.load(Ordering::Acquire) == pc && entry.pa_key.load(Ordering::Acquire) == pa_key
+            };
+            if matches {
+                self.clear_block_map_entry(idx);
+            }
+        }
+    }
+
+    fn clear_block_map(&self) {
+        for idx in 0..BLOCK_MAP_ENTRIES {
+            self.clear_block_map_entry(idx);
+        }
+    }
+
+    #[cfg(test)]
+    fn read_block_map_word(&self, idx: usize) -> (u64, u64, u64) {
+        let entry = self.block_map_ptr(idx);
+        // SAFETY: `entry` is a valid aligned entry in the shared block map.
+        unsafe {
+            let entry = &*entry;
+            (
+                entry.pc.load(Ordering::Acquire),
+                entry.pa_key.load(Ordering::Acquire),
+                entry.host.load(Ordering::Acquire),
+            )
+        }
+    }
+}
+
+/// The control memory of the vCPU that asked for a translation.
+///
+/// Only its two lookup tables are written, and only while that vCPU is in an exit.
+#[derive(Clone, Copy)]
+pub struct PrivateCtrl(*mut u8);
+
+impl PrivateCtrl {
+    /// # Safety
+    /// `ctrl` must point to the private control memory of the vCPU whose lookup tables this handle writes, and
+    /// writes happen only while that vCPU is in an exit.
+    pub unsafe fn new(ctrl: *mut u8) -> PrivateCtrl {
+        PrivateCtrl(ctrl)
+    }
+
+    pub(crate) fn write_lookup_entry(self, el: u8, pc: u64, entry_va: u64) {
+        let table_off = if el == 0 {
+            CTRL_OFF_EL0_LOOKUP
+        } else {
+            CTRL_OFF_EL1_LOOKUP
+        };
+        let idx = (pc >> 2) as usize & (LOOKUP_ENTRIES - 1);
+        let base = table_off + idx * 16;
+        // SAFETY: `base..base + 16` lies inside one of this vCPU's lookup tables, which are 4096 16-byte entries.
+        unsafe {
+            let dst = self.0.add(base);
+            std::ptr::write_unaligned(dst.cast::<u64>(), pc.to_le());
+            std::ptr::write_unaligned(dst.add(8).cast::<u64>(), entry_va.to_le());
+        }
+    }
+}
+
+/// Clears both lookup tables of a vCPU's private control memory.
+pub fn clear_lookups(ctrl: PrivateCtrl) {
+    const { assert!(LOOKUP_ENTRIES == luigi_x86::abi::LOOKUP_ENTRIES) };
+    for table_off in [CTRL_OFF_EL1_LOOKUP, CTRL_OFF_EL0_LOOKUP] {
+        for i in 0..LOOKUP_ENTRIES {
+            let base = table_off + i * 16;
+            // SAFETY: the entries lie inside this vCPU's lookup tables and are written only while it is in an exit.
+            unsafe {
+                let dst = ctrl.0.add(base);
+                std::ptr::write_unaligned(dst.cast::<u64>(), u64::MAX);
+                std::ptr::write_unaligned(dst.add(8).cast::<u64>(), 0);
+            }
+        }
+    }
+}
+
+/// The MMU state that a translation depends on.
+#[derive(Clone, Copy)]
+pub struct TransRegs {
+    pub sctlr: u64,
+    pub tcr: u64,
+    pub ttbr0: u64,
+    pub ttbr1: u64,
+    pub mair: u64,
+    pub cpacr: u64,
+    pub user_direct: bool,
+}
+
+impl TransRegs {
+    pub fn from_priv(ps: &VcpuPrivState) -> TransRegs {
+        TransRegs {
+            sctlr: ps.sctlr_el1,
+            tcr: ps.tcr_el1,
+            ttbr0: ps.ttbr0_el1,
+            ttbr1: ps.ttbr1_el1,
+            mair: ps.mair_el1,
+            cpacr: ps.cpacr_el1,
+            user_direct: ps.user_direct != 0,
+        }
+    }
+}
+
+/// Result of [`JitService::translate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Translated {
+    /// Executable entry address in the code cache.
+    Ok(u64),
+    /// Instruction abort with the ARMv8 IFSC fault status code.
+    InsnAbort(u64),
+    /// The backend cannot compile the block.
+    Error,
+    /// The code cache or the fault table has no room; the caller must flush and retry.
+    Full,
 }
 
 /// Trait for reading guest physical memory during page-table walks and instruction fetches.
 pub trait PhysMem: PhysReader {
     fn read_u32(&self, pa: u64) -> Option<u32>;
+
+    /// Copies the 4 KiB page at `page_pa` so that the block can be lifted without holding a guest-memory lock.
+    fn read_page(&self, page_pa: u64) -> GuestPage {
+        let mut page = GuestPage::new();
+        for i in 0..1024usize {
+            if let Some(w) = self.read_u32(page_pa.wrapping_add((i as u64) * 4)) {
+                page.set_word(i, w);
+            }
+        }
+        page
+    }
+}
+
+/// Guest memory as seen by the background translation workers.
+pub trait GuestMemory: Send + Sync {
+    fn read_page(&self, page_pa: u64) -> GuestPage;
+}
+
+/// A copy of one 4 KiB guest page. The bitmap records which words were readable when the page was copied.
+#[derive(Clone)]
+pub struct GuestPage {
+    data: [u8; 4096],
+    present: [u64; 16],
+}
+
+impl GuestPage {
+    pub(crate) fn new() -> GuestPage {
+        GuestPage {
+            data: [0; 4096],
+            present: [0; 16],
+        }
+    }
+
+    /// Copies a page that is mapped as a whole.
+    ///
+    /// # Safety
+    /// `src` must be readable for 4096 bytes and 8-byte aligned. The guest may write to it at the same time.
+    pub(crate) unsafe fn copy_from(src: *const u8) -> GuestPage {
+        let mut page = GuestPage {
+            data: [0; 4096],
+            present: [u64::MAX; 16],
+        };
+        for (i, d) in page.data.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            // SAFETY: in bounds and aligned by the caller. Volatile, because the guest may change the page meanwhile;
+            // each instruction is still read in one piece.
+            let two = unsafe { src.cast::<u64>().add(i).read_volatile() };
+            *d = two.to_le_bytes();
+        }
+        page
+    }
+
+    pub(crate) fn set_word(&mut self, index: usize, word: u32) {
+        debug_assert!(index < 1024);
+        self.data[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        self.present[index / 64] |= 1u64 << (index % 64);
+    }
+
+    fn word(&self, byte_off: usize) -> Option<u32> {
+        if byte_off & 3 != 0 || byte_off >= 4096 {
+            return None;
+        }
+        let i = byte_off / 4;
+        if (self.present[i / 64] >> (i % 64)) & 1 == 0 {
+            return None;
+        }
+        Some(u32::from_le_bytes(
+            self.data[byte_off..byte_off + 4].try_into().unwrap(),
+        ))
+    }
+
+    pub(crate) fn word_present(&self, byte_off: usize) -> bool {
+        self.word(byte_off).is_some()
+    }
+}
+
+impl Default for GuestPage {
+    fn default() -> GuestPage {
+        GuestPage::new()
+    }
 }
 
 pub struct SlicePhysMem<'a> {
@@ -75,24 +363,75 @@ impl PhysMem for SlicePhysMem<'_> {
         let slice = self.ram.get(off..off + 4)?;
         Some(u32::from_le_bytes(slice.try_into().unwrap()))
     }
+
+    fn read_page(&self, page_pa: u64) -> GuestPage {
+        let mut page = GuestPage::new();
+        for i in 0..1024usize {
+            if let Some(w) = self.read_u32(page_pa.wrapping_add((i as u64) * 4)) {
+                page.set_word(i, w);
+            }
+        }
+        page
+    }
 }
 
-/// How many blocks [`JitService::translate`] may translate beyond the requested one.
-const LOOKAHEAD: usize = 4;
+/// How many blocks [`JitService::translate`] may translate beyond the requested one when no worker runs.
+pub(crate) const LOOKAHEAD: usize = 4;
+
+/// How many blocks ahead the background worker follows direct exits.
+const WORKER_DEPTH: u32 = 16;
+
+/// Maximum number of queued background translation jobs. New targets beyond it are dropped.
+const WORKER_QUEUE_SIZE: usize = 64;
+
+/// Default and maximum number of background translation workers.
+const WORKER_THREADS_DEFAULT: usize = 1;
+const WORKER_THREADS_MAX: usize = 4;
+
+/// Number of background translation threads selected by `LUIGI_JIT_THREADS` (0 disables the worker, default 1, at
+/// most 4).
+pub(crate) fn worker_threads_from_env() -> usize {
+    match std::env::var("LUIGI_JIT_THREADS") {
+        Ok(v) => v
+            .trim()
+            .parse::<usize>()
+            .map(|n| n.min(WORKER_THREADS_MAX))
+            .unwrap_or(WORKER_THREADS_DEFAULT),
+        Err(_) => WORKER_THREADS_DEFAULT,
+    }
+}
+
+#[derive(Clone)]
+struct CompileConfig {
+    max_insns: usize,
+    optimize: bool,
+    max_regs: usize,
+    smp: bool,
+    stats_on: bool,
+    next_slot: Arc<AtomicUsize>,
+}
 
 /// The CPU state that a translation depends on.
-#[derive(Clone, Copy)]
-struct BlockMode {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlockMode {
     el: u8,
     mmu_on: bool,
     tbi: bool,
     fp_en: bool,
+    /// EL0: the direct form of the user view.
+    direct: bool,
 }
 
 impl BlockMode {
     /// The keys of the block at `pc` in the code cache and in the block map.
     fn keys(self, pc: u64, pa: u64) -> (CacheKey, u64) {
-        let BlockMode { el, mmu_on, tbi, fp_en } = self;
+        let BlockMode {
+            el,
+            mmu_on,
+            tbi,
+            fp_en,
+            direct,
+        } = self;
         let key = CacheKey {
             pc: block_key_pc(pc, el),
             pa,
@@ -100,121 +439,395 @@ impl BlockMode {
             mmu_on,
             tbi,
             fp_en,
+            direct,
         };
-        (key, block_pa_key(pa, el, mmu_on, tbi, fp_en))
+        (key, block_pa_key(pa, el, mmu_on, tbi, fp_en, direct))
     }
 }
 
+/// Everything needed to translate a block without the vCPU that asked for it.
+#[derive(Clone, Copy, Debug)]
+struct TransJob {
+    pc: u64,
+    pa: u64,
+    mode: BlockMode,
+    generation: u64,
+    depth: u32,
+}
+
+struct QueueState {
+    jobs: VecDeque<TransJob>,
+    active: usize,
+    stop: bool,
+}
+
+struct JobQueue {
+    state: Mutex<QueueState>,
+    cv: Condvar,
+    capacity: usize,
+}
+
+impl JobQueue {
+    fn new(capacity: usize) -> JobQueue {
+        JobQueue {
+            state: Mutex::new(QueueState {
+                jobs: VecDeque::new(),
+                active: 0,
+                stop: false,
+            }),
+            cv: Condvar::new(),
+            capacity,
+        }
+    }
+
+    fn push(&self, job: TransJob) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stop || state.jobs.len() >= self.capacity {
+            return false;
+        }
+        state.jobs.push_back(job);
+        self.cv.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<TransJob> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.stop {
+                return None;
+            }
+            if let Some(job) = state.jobs.pop_front() {
+                state.active += 1;
+                return Some(job);
+            }
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn done(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = state.active.saturating_sub(1);
+        self.cv.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stop = true;
+        self.cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.jobs.is_empty() && state.active == 0 {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
+    }
+}
+
+/// Owns the background translation threads. Dropping it stops and joins them.
+pub(crate) struct WorkerPool {
+    queue: Arc<JobQueue>,
+    jit: Weak<Mutex<JitService>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl WorkerPool {
+    pub(crate) fn spawn(
+        jit: &Arc<Mutex<JitService>>,
+        mem: Arc<dyn GuestMemory>,
+        smem: SharedMem,
+        workers: usize,
+    ) -> WorkerPool {
+        let workers = workers.clamp(1, WORKER_THREADS_MAX);
+        let queue = Arc::new(JobQueue::new(WORKER_QUEUE_SIZE));
+        let cfg = {
+            let mut guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+            guard.queue = Some(Arc::clone(&queue));
+            guard.worker_depth = WORKER_DEPTH;
+            guard.compile_cfg.clone()
+        };
+        let weak = Arc::downgrade(jit);
+        let mut threads = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let queue = Arc::clone(&queue);
+            let weak = weak.clone();
+            let mem = Arc::clone(&mem);
+            let cfg = cfg.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("luigi-jit-{i}"))
+                .spawn(move || worker_loop(queue, weak, mem, smem, cfg))
+                .expect("spawn JIT worker thread");
+            threads.push(handle);
+        }
+        WorkerPool {
+            queue,
+            jit: weak,
+            threads,
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        self.queue.stop();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        if let Some(jit) = self.jit.upgrade() {
+            let mut guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.queue.as_ref().is_some_and(|q| Arc::ptr_eq(q, &self.queue)) {
+                guard.queue = None;
+            }
+        }
+    }
+}
+
+fn worker_loop(
+    queue: Arc<JobQueue>,
+    jit: Weak<Mutex<JitService>>,
+    mem: Arc<dyn GuestMemory>,
+    smem: SharedMem,
+    cfg: CompileConfig,
+) {
+    while let Some(job) = queue.pop() {
+        let page = mem.read_page(job.pa & !0xFFF);
+        let target_off = (job.pa & 0xFFF) as usize;
+        if page.word_present(target_off)
+            && let Ok(compiled) = compile_page(&cfg, job.pc, job.pa, job.mode, &page)
+        {
+            let Some(service) = jit.upgrade() else {
+                queue.done();
+                return;
+            };
+            {
+                let mut guard = service.lock().unwrap_or_else(|e| e.into_inner());
+                guard.publish_worker(job, compiled, smem);
+            }
+        }
+        queue.done();
+    }
+}
+
+pub struct JitService {
+    compile_cfg: CompileConfig,
+    el1_used: usize,
+    el0_used: usize,
+    cache: HashMap<CacheKey, CachedBlock>,
+    /// Reverse index from a guest page to the cache keys of blocks in it, for cheap page invalidation.
+    page_index: HashMap<u64, Vec<CacheKey>>,
+    pub translations: u64,
+    pub host_bytes: u64,
+    pub invalidations: u64,
+    pub(crate) translation_ns: u64,
+    pub(crate) guest_insns: u64,
+    pub(crate) capacity_flushes: u64,
+    stats_on: bool,
+    /// How many blocks to translate beyond a requested one when the worker is off.
+    lookahead: usize,
+    /// Bumped by every invalidation so translations that raced one are discarded.
+    generation: u64,
+    /// Bounded queue of lookahead targets when a background worker is running.
+    queue: Option<Arc<JobQueue>>,
+    worker_depth: u32,
+}
+
+/// Result of [`JitService::prepare`].
+pub(crate) enum PreparedResult {
+    /// The translation is already resolved (cache hit or fault) and needs no compile step.
+    Ready(Translated),
+    /// The block must be compiled outside the service lock.
+    Pending(Box<Prepared>),
+}
+
+/// A block whose guest page has been copied and which can be lifted and compiled without the service lock.
+pub(crate) struct Prepared {
+    pc: u64,
+    pa: u64,
+    mode: BlockMode,
+    generation: u64,
+    page: GuestPage,
+    cfg: CompileConfig,
+}
+
+impl Prepared {
+    pub(crate) fn pa(&self) -> u64 {
+        self.pa
+    }
+
+    pub(crate) fn mode(&self) -> BlockMode {
+        self.mode
+    }
+
+    pub(crate) fn word_present(&self, byte_off: usize) -> bool {
+        self.page.word_present(byte_off)
+    }
+
+    /// Lifts, optimizes and compiles the copied page. Does not touch the service or guest memory.
+    pub(crate) fn compile(&self) -> Result<CompiledBlock, Translated> {
+        compile_page(&self.cfg, self.pc, self.pa, self.mode, &self.page)
+    }
+}
+
+/// Machine code for one block, produced outside the service lock and published later.
+pub(crate) struct CompiledBlock {
+    key: CacheKey,
+    pa_key: u64,
+    pc: u64,
+    el: u8,
+    pa_page: u64,
+    code: Vec<u8>,
+    fault_sites: Vec<luigi_x86::FaultSite>,
+    exits: Vec<u64>,
+    guest_insns: u32,
+    words: Vec<u32>,
+    slot: usize,
+    elapsed_ns: u64,
+}
+
+/// Result of [`JitService::publish_request`].
+pub(crate) enum PublishOutcome {
+    Done(Translated, Vec<u64>),
+    Retry,
+}
+
 enum BlockError {
-    /// The backend cannot compile the block.
-    Codegen,
     /// The code cache or the fault table is full.
     Full,
 }
 
 impl JitService {
-    pub fn new(max_insns: usize, optimize: bool, max_regs: usize) -> JitService {
+    pub fn new(max_insns: usize, optimize: bool, max_regs: usize, smp: bool) -> JitService {
+        let stats_on = crate::profile::stats_enabled();
         JitService {
-            max_insns: max_insns.max(1),
-            optimize,
-            max_regs,
+            compile_cfg: CompileConfig {
+                max_insns: max_insns.max(1),
+                optimize,
+                max_regs,
+                smp,
+                stats_on,
+                next_slot: Arc::new(AtomicUsize::new(0)),
+            },
             el1_used: 0,
             el0_used: CODE_EL0_ALLOC_START,
             cache: HashMap::new(),
             page_index: HashMap::new(),
-            flush_requested: false,
             translations: 0,
             host_bytes: 0,
             invalidations: 0,
+            translation_ns: 0,
+            guest_insns: 0,
+            capacity_flushes: 0,
+            stats_on,
             lookahead: LOOKAHEAD,
-            ahead: Vec::new(),
+            generation: 0,
+            queue: None,
+            worker_depth: WORKER_DEPTH,
         }
     }
 
-    pub fn flush_all(&mut self, ctrl: &mut [u8], priv_state: &mut VcpuPrivState) {
-        self.flush_requested = false;
-        priv_state.jit_epoch.fetch_add(1, Ordering::AcqRel);
+    /// Capacity flush: resets the code-cache allocators and fault counts, clears the block map and bumps the JIT
+    /// epoch. The caller must clear the lookup tables with [`clear_lookups`], and no vCPU may be in a translated
+    /// block because the memory is reused.
+    pub fn flush_all(&mut self, smem: SharedMem) {
+        self.generation = self.generation.wrapping_add(1);
+        smem.state().jit_epoch.fetch_add(1, Ordering::AcqRel);
         self.el1_used = 0;
         self.el0_used = CODE_EL0_ALLOC_START;
+        self.forget_blocks(smem);
+        smem.state().fault_count[0].store(0, Ordering::Release);
+        smem.state().fault_count[1].store(0, Ordering::Release);
+        crate::profile::reset_translations();
+        if self.stats_on {
+            self.capacity_flushes += 1;
+        }
+    }
+
+    /// Empties the cache index and the block map. Every entry of the block map belongs to a cached block, so with few
+    /// blocks only their entries are cleared instead of the whole map.
+    fn forget_blocks(&mut self, smem: SharedMem) {
+        if self.cache.len() < BLOCK_MAP_ENTRIES / 16 {
+            for key in self.cache.keys() {
+                let pa_key = block_pa_key(key.pa, key.el, key.mmu_on, key.tbi, key.fp_en, key.direct);
+                smem.clear_block_map_key(key.pc, pa_key);
+            }
+        } else {
+            smem.clear_block_map();
+        }
         self.cache.clear();
         self.page_index.clear();
-        priv_state.fault_count[0].store(0, Ordering::Release);
-        priv_state.fault_count[1].store(0, Ordering::Release);
-        clear_block_map(ctrl);
-        clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL1_LOOKUP);
-        clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL0_LOOKUP);
     }
 
-    /// Asks for [`Self::flush_all`] at the next translation request.
-    ///
-    /// Use this while the vCPU may be stopped in the middle of a translated block (for example in an MMIO exit): the
-    /// rest of the block still needs its code and fault entries. Lookups miss right away, so every block entered
-    /// after this one is translated again.
-    pub fn request_flush(&mut self, ctrl: &mut [u8]) {
-        self.flush_requested = true;
-        clear_block_map(ctrl);
-        clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL1_LOOKUP);
-        clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL0_LOOKUP);
-    }
-
-    /// Drops the translations of one guest page or, if `is_all`, of everything. Returns whether there were any.
-    pub fn invalidate(&mut self, is_all: bool, va_or_pa: u64, ctrl: &mut [u8], priv_state: &mut VcpuPrivState) -> bool {
+    /// Forgets all cached translations and clears the block map, leaving code memory, fault entries and the JIT
+    /// epoch alone. The caller clears the lookup tables with [`clear_lookups`].
+    pub fn drop_all(&mut self, smem: SharedMem) {
+        self.generation = self.generation.wrapping_add(1);
         self.invalidations += 1;
-        if is_all {
-            self.flush_all(ctrl, priv_state);
-            return true;
-        }
-        let target_page = va_or_pa & !0xFFF;
+        self.forget_blocks(smem);
+        smem.state().code_drops.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Drops the blocks of the guest page containing `pa` without touching lookup tables. Returns whether there were
+    /// any.
+    pub fn drop_page(&mut self, pa: u64, smem: SharedMem) -> bool {
+        // A translation must see the guest bytes as they are when it is published: bumping the generation makes a
+        // worker or vCPU that copied the old page discard its result.
+        self.generation = self.generation.wrapping_add(1);
+        self.invalidations += 1;
+        let target_page = pa & !0xFFF;
         let Some(keys) = self.page_index.remove(&target_page) else {
             return false;
         };
         let mut removed = false;
         for key in keys {
             if self.cache.remove(&key).is_some() {
-                let pa_key = block_pa_key(key.pa, key.el, key.mmu_on, key.tbi, key.fp_en);
-                clear_block_map_key(ctrl, key.pc, pa_key);
+                let pa_key = block_pa_key(key.pa, key.el, key.mmu_on, key.tbi, key.fp_en, key.direct);
+                smem.clear_block_map_key(key.pc, pa_key);
                 removed = true;
             }
         }
         if removed {
-            // Clear lookup tables so next fetch re-checks execute permissions and gets fresh code.
-            clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL1_LOOKUP);
-            clear_lookup_in_ctrl(ctrl, CTRL_OFF_EL0_LOOKUP);
+            smem.state().code_drops.fetch_add(1, Ordering::AcqRel);
         }
         removed
     }
 
-    /// Handles `ExitCmd::Translate` for `(pc, el)`, returning `(status, value)`.
-    ///
-    /// On `TRANSLATE_OK`, `value` is the executable VM VA in `CODE_EL1_VA_BASE` or `CODE_EL0_VA_BASE`.
-    /// On `TRANSLATE_INSN_ABORT`, `value` is the ARMv8 IFSC fault status code.
-    #[allow(clippy::too_many_arguments)]
-    pub fn translate(
+    /// Walks the guest page tables and prepares the translation of `(pc, el)`. Called with the service lock held;
+    /// a cache hit writes the block map and returns [`PreparedResult::Ready`], a miss copies the guest page so that
+    /// compilation can happen outside the lock.
+    pub(crate) fn prepare(
         &mut self,
         pc: u64,
         el: u8,
-        code_rw: &mut [u8],
-        ctrl: &mut [u8],
+        regs: &TransRegs,
+        smem: SharedMem,
         mem: &dyn PhysMem,
-        priv_state: &mut VcpuPrivState,
-    ) -> (u64, u64) {
-        if self.flush_requested {
-            self.flush_all(ctrl, priv_state);
-        }
+    ) -> PreparedResult {
         if !pc.is_multiple_of(4) {
-            return (TRANSLATE_INSN_ABORT, 0x21); // Alignment fault
+            return PreparedResult::Ready(Translated::InsnAbort(0x21)); // Alignment fault
         }
-
         let cfg = MmuConfig {
-            sctlr: priv_state.sctlr_el1,
-            tcr: priv_state.tcr_el1,
-            ttbr0: priv_state.ttbr0_el1,
-            ttbr1: priv_state.ttbr1_el1,
-            mair: priv_state.mair_el1,
+            sctlr: regs.sctlr,
+            tcr: regs.tcr,
+            ttbr0: regs.ttbr0,
+            ttbr1: regs.ttbr1,
+            mair: regs.mair,
         };
         let mmu_on = cfg.mmu_enabled();
         let tbi = cfg.tbi0();
-        let fp_en = fp_enabled(priv_state.cpacr_el1, el);
+        let fp_en = fp_enabled(regs.cpacr, el);
 
         // Walk guest page tables and check execute permissions (P-1).
         let pa = if mmu_on {
@@ -226,39 +839,222 @@ impl JitService {
             };
             match walk(&cfg, pc, ctx, mem) {
                 Ok(w) => w.pa,
-                Err(fault) => return (TRANSLATE_INSN_ABORT, fault.fsc() as u64),
+                Err(fault) => return PreparedResult::Ready(Translated::InsnAbort(fault.fsc() as u64)),
             }
         } else {
             pc & 0x0000_FFFF_FFFF_FFFF
         };
+        let direct = el == 0 && mmu_on && regs.user_direct;
+        let mode = BlockMode {
+            el,
+            mmu_on,
+            tbi,
+            fp_en,
+            direct,
+        };
+        self.prepare_resolved(pc, pa, mode, smem, mem)
+    }
 
-        let mode = BlockMode { el, mmu_on, tbi, fp_en };
+    /// Like [`Self::prepare`], for a target whose physical address and translation mode are already known (a
+    /// lookahead target inside the same guest page).
+    pub(crate) fn prepare_known(
+        &mut self,
+        pc: u64,
+        pa: u64,
+        mode: BlockMode,
+        smem: SharedMem,
+        mem: &dyn PhysMem,
+    ) -> PreparedResult {
+        self.prepare_resolved(pc, pa, mode, smem, mem)
+    }
+
+    fn prepare_resolved(
+        &mut self,
+        pc: u64,
+        pa: u64,
+        mode: BlockMode,
+        smem: SharedMem,
+        mem: &dyn PhysMem,
+    ) -> PreparedResult {
         let (key, pa_key) = mode.keys(pc, pa);
         if let Some(hit) = self.cache.get(&key) {
-            write_block_map_entry(ctrl, key.pc, pa_key, hit.entry_va);
-            write_lookup_entry(ctrl, el, pc, hit.entry_va);
-            return (TRANSLATE_OK, hit.entry_va);
+            smem.write_block_map_entry(key.pc, pa_key, hit.entry_va);
+            return PreparedResult::Ready(Translated::Ok(hit.entry_va));
         }
+        let generation = self.generation;
+        let page = mem.read_page(pa & !0xFFF);
+        PreparedResult::Pending(Box::new(Prepared {
+            pc,
+            pa,
+            mode,
+            generation,
+            page,
+            cfg: self.compile_cfg.clone(),
+        }))
+    }
 
-        let mut ahead = std::mem::take(&mut self.ahead);
-        ahead.clear();
-        let mut result = self.translate_block(pc, pa, mode, code_rw, ctrl, mem, priv_state, &mut ahead);
-        if let Err(BlockError::Full) = result {
-            // Fault table or code cache full: flush and try once more.
-            self.flush_all(ctrl, priv_state);
-            ahead.clear();
-            result = self.translate_block(pc, pa, mode, code_rw, ctrl, mem, priv_state, &mut ahead);
+    /// Publishes a compiled block requested by a vCPU. Retries if the generation changed while compiling.
+    pub(crate) fn publish_request(
+        &mut self,
+        prep: Prepared,
+        compiled: CompiledBlock,
+        smem: SharedMem,
+    ) -> PublishOutcome {
+        if prep.generation != self.generation {
+            return PublishOutcome::Retry;
         }
-        let Ok(entry_va) = result else {
-            self.ahead = ahead;
-            return (TRANSLATE_ERROR, 0);
+        if let Some(hit) = self.cache.get(&compiled.key) {
+            smem.write_block_map_entry(compiled.key.pc, compiled.pa_key, hit.entry_va);
+            return PublishOutcome::Done(Translated::Ok(hit.entry_va), Vec::new());
+        }
+        match self.insert_compiled(&compiled, smem) {
+            Ok((entry_va, exits)) => {
+                let returned = if self.queue.is_some() {
+                    self.enqueue_exits(&exits, prep.pc, prep.pa, prep.mode, prep.generation, self.worker_depth);
+                    Vec::new()
+                } else {
+                    exits
+                };
+                PublishOutcome::Done(Translated::Ok(entry_va), returned)
+            }
+            Err(BlockError::Full) => PublishOutcome::Done(Translated::Full, Vec::new()),
+        }
+    }
+
+    /// Publishes a block compiled by a background worker, or drops it if it is stale, duplicate or does not fit.
+    fn publish_worker(&mut self, job: TransJob, compiled: CompiledBlock, smem: SharedMem) {
+        if job.generation != self.generation {
+            return;
+        }
+        if self.cache.contains_key(&compiled.key) {
+            return;
+        }
+        if let Ok((_entry_va, exits)) = self.insert_compiled(&compiled, smem)
+            && job.depth > 1
+        {
+            self.enqueue_exits(&exits, job.pc, job.pa, job.mode, job.generation, job.depth - 1);
+        }
+    }
+
+    fn enqueue_exits(&mut self, exits: &[u64], pc: u64, pa: u64, mode: BlockMode, generation: u64, depth: u32) {
+        if depth == 0 {
+            return;
+        }
+        let Some(queue) = self.queue.as_ref() else {
+            return;
         };
-        write_lookup_entry(ctrl, el, pc, entry_va);
+        for &target in exits {
+            if (target ^ pc) & !0xFFF != 0 || !target.is_multiple_of(4) {
+                continue;
+            }
+            let target_pa = (pa & !0xFFF) | (target & 0xFFF);
+            let (key, _) = mode.keys(target, target_pa);
+            if self.cache.contains_key(&key) {
+                continue;
+            }
+            let job = TransJob {
+                pc: target,
+                pa: target_pa,
+                mode,
+                generation,
+                depth,
+            };
+            if !queue.push(job) {
+                break;
+            }
+        }
+    }
 
-        // Translate the blocks that this one leads to as well, while the translator is in the host's caches: each of
-        // them would otherwise cost another VM exit. Only within the page, where the walk above holds. If there is no
-        // room, the request that needs them flushes; doing it here would drop `entry_va`.
-        let mut next = 0;
+    fn insert_compiled(&mut self, compiled: &CompiledBlock, smem: SharedMem) -> Result<(u64, Vec<u64>), BlockError> {
+        // Check the fault table before allocating, so that a failure changes nothing.
+        let half = usize::from(compiled.el != 0);
+        let used = smem.state().fault_count[half].load(Ordering::Relaxed) as usize;
+        if used + compiled.fault_sites.len() > MAX_FAULT_ENTRIES {
+            return Err(BlockError::Full);
+        }
+        let (entry_va, rw_start) = self.alloc_code(compiled.el, &compiled.code).ok_or(BlockError::Full)?;
+
+        smem.write_code(rw_start, &compiled.code);
+        smem.insert_fault_entries(compiled.el, entry_va, &compiled.fault_sites);
+
+        let block = CachedBlock { entry_va };
+        self.page_index.entry(compiled.pa_page).or_default().push(compiled.key);
+        self.cache.insert(compiled.key, block);
+        smem.write_block_map_entry(compiled.key.pc, compiled.pa_key, entry_va);
+        crate::profile::record_translation(
+            compiled.el,
+            compiled.pc,
+            entry_va,
+            compiled.code.len() as u64,
+            compiled.guest_insns,
+            &compiled.words,
+            compiled.slot,
+        );
+        self.translations += 1;
+        self.host_bytes += compiled.code.len() as u64;
+        if self.stats_on {
+            self.translation_ns += compiled.elapsed_ns;
+            self.guest_insns += compiled.guest_insns as u64;
+        }
+        Ok((entry_va, compiled.exits.clone()))
+    }
+
+    /// Translates the block at `(pc, el)` for the requesting vCPU. Never flushes; returns [`Translated::Full`] if
+    /// the code cache or the fault table has no room, in which case nothing changed.
+    ///
+    /// On [`Translated::Ok`], the value is the executable VM VA in `CODE_EL1_VA_BASE` or `CODE_EL0_VA_BASE`.
+    /// On [`Translated::InsnAbort`], the value is the ARMv8 IFSC fault status code.
+    pub fn translate(
+        &mut self,
+        pc: u64,
+        el: u8,
+        regs: &TransRegs,
+        smem: SharedMem,
+        priv_ctrl: PrivateCtrl,
+        mem: &dyn PhysMem,
+    ) -> Translated {
+        loop {
+            let prep = match self.prepare(pc, el, regs, smem, mem) {
+                PreparedResult::Ready(t) => {
+                    if let Translated::Ok(entry_va) = t {
+                        priv_ctrl.write_lookup_entry(el, pc, entry_va);
+                    }
+                    return t;
+                }
+                PreparedResult::Pending(prep) => prep,
+            };
+            let (pa, mode) = (prep.pa(), prep.mode());
+            let compiled = match prep.compile() {
+                Ok(compiled) => compiled,
+                Err(t) => return t,
+            };
+            match self.publish_request(*prep, compiled, smem) {
+                PublishOutcome::Retry => continue,
+                PublishOutcome::Done(t, exits) => {
+                    if let Translated::Ok(entry_va) = t {
+                        priv_ctrl.write_lookup_entry(el, pc, entry_va);
+                        if !exits.is_empty() {
+                            self.lookahead_sync(pc, pa, mode, exits, smem, mem);
+                        }
+                    }
+                    return t;
+                }
+            }
+        }
+    }
+
+    /// Synchronous lookahead used when no background worker runs.
+    fn lookahead_sync(
+        &mut self,
+        pc: u64,
+        pa: u64,
+        mode: BlockMode,
+        initial: Vec<u64>,
+        smem: SharedMem,
+        mem: &dyn PhysMem,
+    ) {
+        let mut ahead = initial;
+        let mut next = 0usize;
         let mut budget = self.lookahead;
         while budget > 0 && next < ahead.len() {
             let target = ahead[next];
@@ -267,115 +1063,25 @@ impl JitService {
                 continue;
             }
             let target_pa = (pa & !0xFFF) | (target & 0xFFF);
-            if mem.read_u32(target_pa).is_none() || self.cache.contains_key(&mode.keys(target, target_pa).0) {
+            let (key, _) = mode.keys(target, target_pa);
+            if mem.read_u32(target_pa).is_none() || self.cache.contains_key(&key) {
                 continue;
             }
             budget -= 1;
-            if self
-                .translate_block(target, target_pa, mode, code_rw, ctrl, mem, priv_state, &mut ahead)
-                .is_err()
-            {
-                break;
+            let prep = match self.prepare_known(target, target_pa, mode, smem, mem) {
+                PreparedResult::Ready(_) => continue,
+                PreparedResult::Pending(prep) => prep,
+            };
+            let compiled = match prep.compile() {
+                Ok(compiled) => compiled,
+                Err(_) => break,
+            };
+            match self.publish_request(*prep, compiled, smem) {
+                PublishOutcome::Retry => continue,
+                PublishOutcome::Done(Translated::Ok(_), exits) => ahead.extend(exits),
+                PublishOutcome::Done(_, _) => break,
             }
         }
-        self.ahead = ahead;
-        (TRANSLATE_OK, entry_va)
-    }
-
-    /// Translates the block at `pc` (physical address `pa`), publishes it in the cache and the block map, and adds
-    /// the addresses of its direct exits to `exits`. Changes nothing if it fails.
-    #[allow(clippy::too_many_arguments)]
-    fn translate_block(
-        &mut self,
-        pc: u64,
-        pa: u64,
-        mode: BlockMode,
-        code_rw: &mut [u8],
-        ctrl: &mut [u8],
-        mem: &dyn PhysMem,
-        priv_state: &mut VcpuPrivState,
-        exits: &mut Vec<u64>,
-    ) -> Result<u64, BlockError> {
-        let BlockMode { el, mmu_on, tbi, fp_en } = mode;
-        let (key, pa_key) = mode.keys(pc, pa);
-
-        // Fetch A64 instructions from guest RAM starting at `pa` (stopping at the 4 KiB page boundary).
-        let page_off = pa & 0xFFF;
-        let max_on_page = ((4096 - page_off) / 4) as usize;
-        let max_insns = self.max_insns.min(max_on_page).max(1);
-        let fetch = &mut |virt_pc: u64| -> Option<u32> {
-            let delta = virt_pc.checked_sub(pc)?;
-            let word_pa = pa.checked_add(delta)?;
-            if (word_pa & !0xFFF) != (pa & !0xFFF) {
-                return None;
-            }
-            mem.read_u32(word_pa)
-        };
-
-        // User code is mapped at a different address in every process (ASLR), so its translations are relocatable
-        // and shared. The kernel stays where it is, and keeps absolute addresses and chaining across pages.
-        let config = luigi_a64::LiftConfig {
-            fp_enabled: fp_en,
-            el: Some(el),
-        };
-        let relocatable = el == 0;
-        let mut region = if relocatable {
-            luigi_a64::lift_block_relocatable(pc, max_insns, config, fetch)
-        } else {
-            luigi_a64::lift_block_with(pc, max_insns, config, fetch)
-        };
-        if self.optimize {
-            luigi_opt::optimize(&mut region);
-        }
-
-        let mem_mode = if !mmu_on {
-            MemMode::Flat64
-        } else if el == 0 {
-            MemMode::UserView { tbi }
-        } else {
-            MemMode::KernelView
-        };
-
-        let compiled = match luigi_x86::compile_owned(
-            region,
-            &Config {
-                mem_mode,
-                max_regs: self.max_regs,
-                host: HostFeatures::detect(),
-            },
-        ) {
-            Ok(c) => c,
-            Err(_) => return Err(BlockError::Codegen),
-        };
-
-        // Check the fault table before allocating, so that a failure changes nothing.
-        let half = usize::from(el != 0);
-        let used = priv_state.fault_count[half].load(Ordering::Relaxed) as usize;
-        if used + compiled.fault_sites.len() > MAX_FAULT_ENTRIES {
-            return Err(BlockError::Full);
-        }
-        let (entry_va, rw_start) = self.alloc_code(el, &compiled.code).ok_or(BlockError::Full)?;
-
-        code_rw[rw_start..rw_start + compiled.code.len()].copy_from_slice(&compiled.code);
-        insert_fault_entries(el, entry_va, &compiled.fault_sites, ctrl, priv_state);
-
-        let block = CachedBlock {
-            entry_va,
-            pa_page: pa & !0xFFF,
-        };
-        self.page_index.entry(block.pa_page).or_default().push(key);
-        self.cache.insert(key, block);
-        write_block_map_entry(ctrl, key.pc, pa_key, entry_va);
-        self.translations += 1;
-        self.host_bytes += compiled.code.len() as u64;
-        exits.extend(compiled.chain_sites.iter().map(|&(_, target)| {
-            if relocatable {
-                (pc & !0xFFF).wrapping_add(target)
-            } else {
-                target
-            }
-        }));
-        Ok(entry_va)
     }
 
     fn alloc_code(&mut self, el: u8, code: &[u8]) -> Option<(u64, usize)> {
@@ -399,31 +1105,111 @@ impl JitService {
     }
 }
 
-fn insert_fault_entries(
-    el: u8,
-    entry_va: u64,
-    sites: &[luigi_x86::FaultSite],
-    ctrl: &mut [u8],
-    priv_state: &mut VcpuPrivState,
-) {
-    if sites.is_empty() {
-        return;
+/// Lifts, optimizes and compiles a block from a previously copied guest page.
+fn compile_page(
+    cfg: &CompileConfig,
+    pc: u64,
+    pa: u64,
+    mode: BlockMode,
+    page: &GuestPage,
+) -> Result<CompiledBlock, Translated> {
+    let BlockMode {
+        el,
+        mmu_on,
+        tbi,
+        fp_en,
+        direct,
+    } = mode;
+    let (key, pa_key) = mode.keys(pc, pa);
+    let stats_t0 = cfg.stats_on.then(std::time::Instant::now);
+    let slot = cfg.next_slot.fetch_add(1, Ordering::Relaxed);
+    let counter = crate::profile::counter_slot(slot);
+    let collect_words = crate::profile::block_profile_enabled();
+    let mut guest_insns: u32 = 0;
+    let mut words: Vec<u32> = Vec::new();
+
+    let page_off = (pa & 0xFFF) as usize;
+    let max_on_page = ((4096 - page_off) / 4).max(1);
+    let max_insns = cfg.max_insns.min(max_on_page).max(1);
+    let page_base_pc = pc & !0xFFF;
+    let fetch = &mut |virt_pc: u64| -> Option<u32> {
+        // Superblocks may branch backwards within the page, so any instruction of the page can be fetched.
+        if (virt_pc & !0xFFF) != page_base_pc {
+            return None;
+        }
+        let word = page.word((virt_pc & 0xFFF) as usize)?;
+        guest_insns += 1;
+        if collect_words {
+            words.push(word);
+        }
+        Some(word)
+    };
+
+    // User code is mapped at a different address in every process (ASLR), so its translations are relocatable
+    // and shared. The kernel stays where it is, and keeps absolute addresses and chaining across pages.
+    let config = luigi_a64::LiftConfig {
+        fp_enabled: fp_en,
+        el: Some(el),
+        smp: cfg.smp,
+    };
+    let relocatable = el == 0;
+    let mut region = if relocatable {
+        luigi_a64::lift_block_relocatable(pc, max_insns, config, fetch)
+    } else {
+        luigi_a64::lift_block_with(pc, max_insns, config, fetch)
+    };
+    if cfg.optimize {
+        luigi_opt::optimize(&mut region);
     }
-    let mut entries: Vec<FaultEntry> = sites.iter().map(|s| convert_fault_site(entry_va, s)).collect();
-    entries.sort_unstable_by_key(|e| e.host_rip);
-    // Half 0 = EL0 at offset 0, half 1 = EL1 at offset `CTRL_FAULT_HALF_SIZE`.
-    let half = usize::from(el != 0);
-    let start = priv_state.fault_count[half].load(Ordering::Relaxed) as usize;
-    let end = start + entries.len();
-    assert!(end <= MAX_FAULT_ENTRIES, "fault table half overflow");
-    let entry_size = std::mem::size_of::<FaultEntry>();
-    let dst_off = CTRL_OFF_FAULT_TABLE + half * CTRL_FAULT_HALF_SIZE + start * entry_size;
-    let byte_len = entries.len() * entry_size;
-    let dst = &mut ctrl[dst_off..dst_off + byte_len];
-    // SAFETY: `FaultEntry` is `#[repr(C)]` plain-old-data with no padding invariants.
-    let src = unsafe { std::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), byte_len) };
-    dst.copy_from_slice(src);
-    priv_state.fault_count[half].store(end as u32, Ordering::Release);
+
+    let mem_mode = if !mmu_on {
+        MemMode::Flat64
+    } else if direct {
+        MemMode::UserDirect
+    } else if el == 0 {
+        MemMode::UserView { tbi }
+    } else {
+        MemMode::KernelView
+    };
+
+    let compiled = luigi_x86::compile_owned(
+        region,
+        &Config {
+            mem_mode,
+            max_regs: cfg.max_regs,
+            host: HostFeatures::detect(),
+            chain_cross_page: !cfg.smp,
+            counter,
+        },
+    )
+    .map_err(|_| Translated::Error)?;
+
+    let exits = compiled
+        .chain_sites
+        .iter()
+        .map(|&(_, target)| {
+            if relocatable {
+                (pc & !0xFFF).wrapping_add(target)
+            } else {
+                target
+            }
+        })
+        .collect();
+    let elapsed_ns = stats_t0.map(|t| t.elapsed().as_nanos() as u64).unwrap_or(0);
+    Ok(CompiledBlock {
+        key,
+        pa_key,
+        pc,
+        el,
+        pa_page: pa & !0xFFF,
+        code: compiled.code,
+        fault_sites: compiled.fault_sites,
+        exits,
+        guest_insns,
+        words,
+        slot,
+        elapsed_ns,
+    })
 }
 
 fn convert_fault_site(entry_va: u64, s: &luigi_x86::FaultSite) -> FaultEntry {
@@ -433,6 +1219,9 @@ fn convert_fault_site(entry_va: u64, s: &luigi_x86::FaultSite) -> FaultEntry {
     }
     if s.sign_extend {
         flags |= FAULT_SEXT;
+    }
+    if s.sign_extend_to_32 {
+        flags |= FAULT_SEXT32;
     }
     if s.va_in_rdx {
         flags |= FAULT_VA_IN_RDX;
@@ -463,69 +1252,17 @@ fn convert_fault_site(entry_va: u64, s: &luigi_x86::FaultSite) -> FaultEntry {
     }
 }
 
-fn clear_lookup_in_ctrl(ctrl: &mut [u8], off: usize) {
-    for i in 0..4096usize {
-        let base = off + i * 16;
-        ctrl[base..base + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-        ctrl[base + 8..base + 16].copy_from_slice(&0u64.to_le_bytes());
-    }
-}
-
-fn block_map_entry_off(idx: usize) -> usize {
-    CTRL_OFF_BLOCK_MAP + idx * std::mem::size_of::<BlockMapEntry>()
-}
-
-fn write_block_map_entry(ctrl: &mut [u8], pc: u64, pa_key: u64, host: u64) {
-    let idx = block_map_index(pc, pa_key);
-    let off = block_map_entry_off(idx);
-    ctrl[off..off + 8].copy_from_slice(&pc.to_le_bytes());
-    ctrl[off + 8..off + 16].copy_from_slice(&pa_key.to_le_bytes());
-    ctrl[off + 16..off + 24].copy_from_slice(&host.to_le_bytes());
-}
-
-fn read_block_map_entry(ctrl: &[u8], idx: usize) -> BlockMapEntry {
-    let off = block_map_entry_off(idx);
-    BlockMapEntry {
-        pc: u64::from_le_bytes(ctrl[off..off + 8].try_into().unwrap()),
-        pa_key: u64::from_le_bytes(ctrl[off + 8..off + 16].try_into().unwrap()),
-        host: u64::from_le_bytes(ctrl[off + 16..off + 24].try_into().unwrap()),
-    }
-}
-
-fn clear_block_map_entry(ctrl: &mut [u8], idx: usize) {
-    let off = block_map_entry_off(idx);
-    ctrl[off..off + std::mem::size_of::<BlockMapEntry>()].fill(0);
-}
-
-fn clear_block_map_key(ctrl: &mut [u8], pc: u64, pa_key: u64) {
-    let idx = block_map_index(pc, pa_key);
-    let entry = read_block_map_entry(ctrl, idx);
-    if entry.pc == pc && entry.pa_key == pa_key {
-        clear_block_map_entry(ctrl, idx);
-    }
-}
-
-fn clear_block_map(ctrl: &mut [u8]) {
-    ctrl[CTRL_OFF_BLOCK_MAP..CTRL_OFF_BLOCK_MAP + BLOCK_MAP_SIZE].fill(0);
-}
-
-fn write_lookup_entry(ctrl: &mut [u8], el: u8, pc: u64, entry_va: u64) {
-    let table_off = if el == 0 {
-        CTRL_OFF_EL0_LOOKUP
-    } else {
-        CTRL_OFF_EL1_LOOKUP
-    };
-    let idx = ((pc >> 2) & 4095) as usize;
-    let base = table_off + idx * 16;
-    ctrl[base..base + 8].copy_from_slice(&pc.to_le_bytes());
-    ctrl[base + 8..base + 16].copy_from_slice(&entry_va.to_le_bytes());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use luigi_mmu::views::{CTRL_FAULT_HALF_SIZE, CTRL_OFF_BLOCK_MAP, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use luigi_mmu::proto::unpack_block_host;
+    use luigi_mmu::views::{CTRL_FAULT_HALF_SIZE, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE, CTRL_SIZE};
     use luigi_x86::FaultSite;
 
     fn zeroed_priv() -> Box<VcpuPrivState> {
@@ -533,8 +1270,67 @@ mod tests {
         Box::new(unsafe { std::mem::zeroed() })
     }
 
-    fn test_ctrl() -> Vec<u8> {
-        vec![0u8; CTRL_OFF_BLOCK_MAP + BLOCK_MAP_SIZE]
+    fn test_mem() -> (SharedMem, PrivateCtrl) {
+        // Leaked: `SharedState` needs more alignment than a `Vec<u8>` has, and untouched pages cost nothing.
+        let ctrl = Box::leak(Box::new(crate::MmapBuf::anon(CTRL_SIZE).unwrap()));
+        let code = Box::leak(Box::new(crate::MmapBuf::anon(luigi_mmu::views::CODE_RW_SIZE).unwrap()));
+        // SAFETY: both mappings are leaked and live for the rest of the test process.
+        let smem = unsafe { SharedMem::new(ctrl.as_ptr(), code.as_ptr()) };
+        // SAFETY: the test is single-threaded apart from the block map test, which never touches lookup tables.
+        let pctrl = unsafe { PrivateCtrl::new(ctrl.as_ptr()) };
+        (smem, pctrl)
+    }
+
+    fn word_at(base: *mut u8, off: usize) -> u64 {
+        // SAFETY: callers pass an aligned offset inside a leaked mapped buffer.
+        unsafe { std::ptr::read_unaligned(base.add(off).cast::<u64>()) }
+    }
+
+    fn byte_at(base: *mut u8, off: usize) -> u8 {
+        // SAFETY: callers pass an offset inside a leaked mapped buffer.
+        unsafe { base.add(off).read() }
+    }
+
+    fn host_rip_at(smem: SharedMem, off: usize) -> u64 {
+        word_at(smem.ctrl, off)
+    }
+
+    fn block_map_lookup(smem: SharedMem, pc: u64, pa_key: u64) -> Option<u64> {
+        let first = block_map_index(pc, pa_key);
+        [first, first ^ 1].into_iter().find_map(|idx| {
+            let (entry_pc, entry_pa_key, word) = smem.read_block_map_word(idx);
+            if entry_pc == pc && entry_pa_key == pa_key {
+                unpack_block_host(word, entry_pc, entry_pa_key)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn store_block_words(smem: SharedMem, idx: usize, pc: u64, pa_key: u64, host: u64) {
+        let entry = smem.block_map_ptr(idx);
+        // SAFETY: `idx` is inside the shared block map.
+        unsafe {
+            let entry = &*entry;
+            entry.host.store(0, Ordering::Release);
+            entry.pc.store(pc, Ordering::Release);
+            entry.pa_key.store(pa_key, Ordering::Release);
+            entry.host.store(host, Ordering::Release);
+        }
+    }
+
+    fn colliding_keys() -> ((u64, u64), (u64, u64)) {
+        let key_a = 0x1234_0000u64;
+        let key_b = 0x5678_0000u64;
+        let pc_a = 0u64;
+        let idx_a = block_map_index(pc_a, key_a);
+        let mut pc_b = 4u64;
+        loop {
+            if block_map_index(pc_b, key_b) == idx_a {
+                return ((pc_a, key_a), (pc_b, key_b));
+            }
+            pc_b += 4;
+        }
     }
 
     fn fault_site(rip_offset: usize, guest_pc: u64) -> FaultSite {
@@ -551,6 +1347,7 @@ mod tests {
             size: 4,
             is_write: false,
             sign_extend: false,
+            sign_extend_to_32: false,
             va_in_rdx: false,
             pair_va_in_slot: false,
             unpriv: false,
@@ -560,58 +1357,60 @@ mod tests {
         }
     }
 
-    fn host_rip_at(ctrl: &[u8], off: usize) -> u64 {
-        u64::from_le_bytes(ctrl[off..off + 8].try_into().unwrap())
-    }
-
     #[test]
     fn fault_table_appends_sorted_per_el() {
-        let mut ps = zeroed_priv();
-        let mut ctrl = test_ctrl();
+        let (smem, _) = test_mem();
         let size = std::mem::size_of::<FaultEntry>();
 
-        insert_fault_entries(
-            1,
-            0x1000,
-            &[fault_site(0x20, 0x100), fault_site(0x10, 0x104)],
-            &mut ctrl,
-            &mut ps,
-        );
-        insert_fault_entries(1, 0x2000, &[fault_site(0x08, 0x108)], &mut ctrl, &mut ps);
-        insert_fault_entries(0, 0x1000, &[fault_site(0x04, 0x200)], &mut ctrl, &mut ps);
+        smem.insert_fault_entries(1, 0x1000, &[fault_site(0x20, 0x100), fault_site(0x10, 0x104)]);
+        smem.insert_fault_entries(1, 0x2000, &[fault_site(0x08, 0x108)]);
+        smem.insert_fault_entries(0, 0x1000, &[fault_site(0x04, 0x200)]);
 
-        assert_eq!(ps.fault_count[1].load(Ordering::Acquire), 3);
-        assert_eq!(ps.fault_count[0].load(Ordering::Acquire), 1);
+        assert_eq!(smem.state().fault_count[1].load(Ordering::Acquire), 3);
+        assert_eq!(smem.state().fault_count[0].load(Ordering::Acquire), 1);
         let el1_base = CTRL_OFF_FAULT_TABLE + CTRL_FAULT_HALF_SIZE;
-        let got: Vec<u64> = (0..3).map(|i| host_rip_at(&ctrl, el1_base + i * size)).collect();
+        let got: Vec<u64> = (0..3).map(|i| host_rip_at(smem, el1_base + i * size)).collect();
         assert_eq!(got, vec![0x1010, 0x1020, 0x2008]);
-        assert_eq!(host_rip_at(&ctrl, CTRL_OFF_FAULT_TABLE), 0x1004);
+        assert_eq!(host_rip_at(smem, CTRL_OFF_FAULT_TABLE), 0x1004);
     }
 
     #[test]
     fn translate_flushes_when_fault_half_full() {
         let mut ps = zeroed_priv();
         ps.sctlr_el1 = 0; // MMU off
-        let mut ctrl = test_ctrl();
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
         let code = 0xf9400020u32.to_le_bytes(); // ldr x0, [x1]
         let mem = SlicePhysMem {
             ram: &code,
             ram_base: 0,
         };
-        let mut code_rw = vec![0u8; 4096];
-        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len());
-        ps.fault_count[1].store(MAX_FAULT_ENTRIES as u32, Ordering::Release);
-        ps.fault_count[0].store(7, Ordering::Release);
+        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len(), false);
+        smem.state().fault_count[1].store(MAX_FAULT_ENTRIES as u32, Ordering::Release);
+        smem.state().fault_count[0].store(7, Ordering::Release);
 
-        let (status, entry_va) = jit.translate(0, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
-        assert_eq!(status, TRANSLATE_OK);
-        assert_eq!(ps.jit_epoch.load(Ordering::Acquire), 1, "capacity flush bumps epoch");
-        assert_eq!(ps.fault_count[0].load(Ordering::Acquire), 0);
-        let count = ps.fault_count[1].load(Ordering::Acquire) as usize;
+        assert_eq!(jit.translate(0, 1, &regs, smem, pctrl, &mem), Translated::Full);
+        assert!(jit.cache.is_empty(), "a full translation changes nothing");
+        assert_eq!(smem.state().fault_count[0].load(Ordering::Acquire), 7);
+        assert_eq!(smem.state().jit_epoch.load(Ordering::Acquire), 0);
+
+        // The single-vCPU caller flushes and retries.
+        jit.flush_all(smem);
+        clear_lookups(pctrl);
+        let Translated::Ok(entry_va) = jit.translate(0, 1, &regs, smem, pctrl, &mem) else {
+            panic!("translation failed after capacity flush");
+        };
+        assert_eq!(
+            smem.state().jit_epoch.load(Ordering::Acquire),
+            1,
+            "capacity flush bumps epoch"
+        );
+        assert_eq!(smem.state().fault_count[0].load(Ordering::Acquire), 0);
+        let count = smem.state().fault_count[1].load(Ordering::Acquire) as usize;
         assert!(count > 0 && count < MAX_FAULT_ENTRIES, "count={count}");
         assert!(entry_va >= CODE_EL1_VA_BASE);
         let el1_base = CTRL_OFF_FAULT_TABLE + CTRL_FAULT_HALF_SIZE;
-        assert!(host_rip_at(&ctrl, el1_base) >= entry_va);
+        assert!(host_rip_at(smem, el1_base) >= entry_va);
         assert_eq!(jit.cache.len(), 1);
         assert_eq!(jit.page_index.get(&0).map(Vec::len), Some(1));
     }
@@ -627,30 +1426,30 @@ mod tests {
     fn blocks_that_follow_are_translated_ahead_within_the_page() {
         let mut ps = zeroed_priv();
         ps.sctlr_el1 = 0; // MMU off
-        let mut ctrl = test_ctrl();
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
         let ram = loads(0x2000);
         let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
-        let mut code_rw = vec![0u8; 0x4000];
-        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len());
+        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len(), false);
 
-        assert_eq!(
-            jit.translate(0, 1, &mut code_rw, &mut ctrl, &mem, &mut ps).0,
-            TRANSLATE_OK
-        );
+        assert!(matches!(
+            jit.translate(0, 1, &regs, smem, pctrl, &mem),
+            Translated::Ok(_)
+        ));
         assert_eq!(jit.translations, 1 + LOOKAHEAD as u64);
-        let map_entry = |ctrl: &[u8], pc: u64| {
-            let pa_key = block_pa_key(pc, 1, false, false, false);
-            read_block_map_entry(ctrl, block_map_index(pc, pa_key))
+        let map_entry = |pc: u64| {
+            let pa_key = block_pa_key(pc, 1, false, false, false, false);
+            let (entry_pc, entry_pa_key, word) = smem.read_block_map_word(block_map_index(pc, pa_key));
+            assert_eq!((entry_pc, entry_pa_key), (pc, pa_key));
+            unpack_block_host(word, entry_pc, entry_pa_key)
         };
         for i in 0..=LOOKAHEAD as u64 {
-            assert_ne!(
-                map_entry(&ctrl, i * 4).host,
-                0,
-                "block {i} can be found without an exit"
-            );
+            assert_ne!(map_entry(i * 4), None, "block {i} can be found without an exit");
         }
-        let (_, second) = jit.translate(4, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
-        assert_eq!(second, map_entry(&ctrl, 4).host);
+        let Translated::Ok(second) = jit.translate(4, 1, &regs, smem, pctrl, &mem) else {
+            panic!("second block failed");
+        };
+        assert_eq!(Some(second), map_entry(4));
         assert_eq!(
             jit.translations,
             1 + LOOKAHEAD as u64,
@@ -659,10 +1458,13 @@ mod tests {
 
         // The last block of a page leads to the next page, whose mapping nobody has checked.
         let before = jit.translations;
-        jit.translate(0xFFC, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
+        assert!(matches!(
+            jit.translate(0xFFC, 1, &regs, smem, pctrl, &mem),
+            Translated::Ok(_)
+        ));
         assert_eq!(jit.translations, before + 1);
 
-        jit.invalidate(false, 0, &mut ctrl, &mut ps);
+        jit.drop_page(0, smem);
         assert!(
             jit.cache.is_empty(),
             "blocks translated ahead are invalidated with their page"
@@ -673,17 +1475,18 @@ mod tests {
     fn translating_ahead_never_flushes() {
         let mut ps = zeroed_priv();
         ps.sctlr_el1 = 0;
-        let mut ctrl = test_ctrl();
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
         let ram = loads(0x1000);
         let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
-        let mut code_rw = vec![0u8; 0x4000];
-        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len());
+        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len(), false);
         // Room for the fault entry of the requested block only.
-        ps.fault_count[1].store(MAX_FAULT_ENTRIES as u32 - 1, Ordering::Release);
-        let (status, entry_va) = jit.translate(0, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
-        assert_eq!(status, TRANSLATE_OK);
+        smem.state().fault_count[1].store(MAX_FAULT_ENTRIES as u32 - 1, Ordering::Release);
+        let Translated::Ok(entry_va) = jit.translate(0, 1, &regs, smem, pctrl, &mem) else {
+            panic!("requested block failed");
+        };
         assert_eq!(
-            ps.jit_epoch.load(Ordering::Acquire),
+            smem.state().jit_epoch.load(Ordering::Acquire),
             0,
             "a flush would drop the requested block"
         );
@@ -693,9 +1496,8 @@ mod tests {
 
     #[test]
     fn invalidate_page_uses_index_and_clears_lookup_on_removal() {
-        let mut ps = zeroed_priv();
-        let mut jit = JitService::new(64, false, 10);
-        let mut ctrl = test_ctrl();
+        let mut jit = JitService::new(64, false, 10, false);
+        let (smem, pctrl) = test_mem();
         let key = |pc, pa| CacheKey {
             pc,
             pa,
@@ -703,26 +1505,22 @@ mod tests {
             mmu_on: false,
             tbi: false,
             fp_en: false,
+            direct: false,
         };
         let page_a = 0x1000u64;
         let page_b = 0x2000u64;
         let k1 = key(0x10, page_a + 0x10);
         let k2 = key(0x20, page_a + 0x20);
         let k3 = key(0x30, page_b + 0x30);
+        let host_of = |k: &CacheKey| CODE_EL1_VA_BASE + 0x8000 + k.pc;
         for k in [k1, k2, k3] {
             let pa_page = k.pa & !0xFFF;
-            let pa_key = block_pa_key(k.pa, k.el, k.mmu_on, k.tbi, k.fp_en);
-            write_block_map_entry(&mut ctrl, k.pc, pa_key, 0x8000 + k.pc);
+            let pa_key = block_pa_key(k.pa, k.el, k.mmu_on, k.tbi, k.fp_en, k.direct);
+            smem.write_block_map_entry(k.pc, pa_key, host_of(&k));
             jit.page_index.entry(pa_page).or_default().push(k);
-            jit.cache.insert(
-                k,
-                CachedBlock {
-                    entry_va: 0x8000 + k.pc,
-                    pa_page,
-                },
-            );
+            jit.cache.insert(k, CachedBlock { entry_va: host_of(&k) });
         }
-        let key_of = |k: &CacheKey| block_pa_key(k.pa, k.el, k.mmu_on, k.tbi, k.fp_en);
+        let key_of = |k: &CacheKey| block_pa_key(k.pa, k.el, k.mmu_on, k.tbi, k.fp_en, k.direct);
         let idx1 = block_map_index(k1.pc, key_of(&k1));
         let idx2 = block_map_index(k2.pc, key_of(&k2));
         let idx3 = block_map_index(k3.pc, key_of(&k3));
@@ -731,36 +1529,32 @@ mod tests {
             "hash collision in test setup"
         );
 
-        jit.invalidate(false, 0x3000, &mut ctrl, &mut ps);
+        assert!(!jit.drop_page(0x3000, smem));
         assert_eq!(jit.cache.len(), 3);
-        assert!(
-            ctrl[CTRL_OFF_EL1_LOOKUP..CTRL_OFF_EL1_LOOKUP + 8]
-                .iter()
-                .all(|&b| b == 0)
-        );
-        assert_eq!(read_block_map_entry(&ctrl, idx1).host, 0x8000 + k1.pc);
+        assert_eq!(word_at(pctrl.0, CTRL_OFF_EL1_LOOKUP), 0);
+        assert_eq!(block_map_lookup(smem, k1.pc, key_of(&k1)), Some(host_of(&k1)));
 
-        jit.invalidate(false, page_a + 0x123, &mut ctrl, &mut ps);
+        assert!(jit.drop_page(page_a + 0x123, smem));
         assert!(!jit.cache.contains_key(&k1));
         assert!(!jit.cache.contains_key(&k2));
         assert!(jit.cache.contains_key(&k3));
         assert!(!jit.page_index.contains_key(&page_a));
-        assert!(
-            ctrl[CTRL_OFF_EL1_LOOKUP..CTRL_OFF_EL1_LOOKUP + 8]
-                .iter()
-                .all(|&b| b == 0xFF)
-        );
-        assert_eq!(read_block_map_entry(&ctrl, idx1).host, 0);
-        assert_eq!(read_block_map_entry(&ctrl, idx2).host, 0);
-        let e3 = read_block_map_entry(&ctrl, idx3);
-        assert_eq!(e3.host, 0x8000 + k3.pc);
-        assert_eq!(e3.pa_key, key_of(&k3));
-        assert_eq!(e3.pc, k3.pc);
+        // `drop_page` leaves the lookup tables alone; the caller clears them.
+        assert_eq!(word_at(pctrl.0, CTRL_OFF_EL1_LOOKUP), 0);
+        clear_lookups(pctrl);
+        assert_eq!(word_at(pctrl.0, CTRL_OFF_EL1_LOOKUP), u64::MAX);
+        assert_eq!(word_at(pctrl.0, CTRL_OFF_EL1_LOOKUP + 8), 0);
+        assert_eq!(block_map_lookup(smem, k1.pc, key_of(&k1)), None);
+        assert_eq!(block_map_lookup(smem, k2.pc, key_of(&k2)), None);
+        let (e3_pc, e3_key, e3_host) = smem.read_block_map_word(idx3);
+        assert_eq!(e3_pc, k3.pc);
+        assert_eq!(e3_key, key_of(&k3));
+        assert_eq!(unpack_block_host(e3_host, e3_pc, e3_key), Some(host_of(&k3)));
 
-        jit.flush_all(&mut ctrl, &mut ps);
+        jit.flush_all(smem);
         assert!(jit.cache.is_empty());
         assert!(jit.page_index.is_empty());
-        assert_eq!(read_block_map_entry(&ctrl, idx3).host, 0);
+        assert_eq!(block_map_lookup(smem, k3.pc, key_of(&k3)), None);
     }
 
     #[test]
@@ -781,27 +1575,27 @@ mod tests {
         ps.sctlr_el1 = 1;
         ps.tcr_el1 = 16 | 16 << 16 | 2 << 30;
         ps.ttbr0_el1 = 0x1000;
-        let mut ctrl = test_ctrl();
-        let mut code_rw = vec![0u8; CODE_EL1_SIZE + CODE_EL0_ALLOC_START + 4096];
-        let mut jit = JitService::new(64, true, luigi_x86::ALLOCATABLE.len());
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
+        let mut jit = JitService::new(64, true, luigi_x86::ALLOCATABLE.len(), false);
 
-        let first = jit.translate(0x7010, 0, &mut code_rw, &mut ctrl, &mem, &mut ps);
-        let second = jit.translate(0x9010, 0, &mut code_rw, &mut ctrl, &mem, &mut ps);
-        assert_eq!(first.0, TRANSLATE_OK);
+        let first = jit.translate(0x7010, 0, &regs, smem, pctrl, &mem);
+        let second = jit.translate(0x9010, 0, &regs, smem, pctrl, &mem);
+        assert!(matches!(first, Translated::Ok(_)));
         assert_eq!(first, second);
         assert_eq!(jit.translations, 1);
         // The kernel keeps one translation per address.
-        assert_eq!(
-            jit.translate(0x7010, 1, &mut code_rw, &mut ctrl, &mem, &mut ps).0,
-            TRANSLATE_OK
-        );
-        assert_eq!(
-            jit.translate(0x9010, 1, &mut code_rw, &mut ctrl, &mem, &mut ps).0,
-            TRANSLATE_OK
-        );
+        assert!(matches!(
+            jit.translate(0x7010, 1, &regs, smem, pctrl, &mem),
+            Translated::Ok(_)
+        ));
+        assert!(matches!(
+            jit.translate(0x9010, 1, &regs, smem, pctrl, &mem),
+            Translated::Ok(_)
+        ));
         assert_eq!(jit.translations, 3);
 
-        jit.invalidate(false, CODE as u64, &mut ctrl, &mut ps);
+        assert!(jit.drop_page(CODE as u64, smem));
         assert!(jit.cache.is_empty());
     }
 
@@ -813,10 +1607,12 @@ mod tests {
             for mmu_on in [false, true] {
                 for tbi in [false, true] {
                     for fp_en in [false, true] {
-                        for pa in [base_pa, base_pa | (1 << 47)] {
-                            let key = block_pa_key(pa, el, mmu_on, tbi, fp_en);
-                            assert_eq!(key & 0x0000_FFFF_FFFF_FFFF, pa & 0x0000_FFFF_FFFF_FFFF);
-                            assert!(seen.insert(key), "duplicate packed key {key:#x}");
+                        for direct in [false, true] {
+                            for pa in [base_pa, base_pa | (1 << 47)] {
+                                let key = block_pa_key(pa, el, mmu_on, tbi, fp_en, direct);
+                                assert_eq!(key & 0x0000_FFFF_FFFF_FFFF, pa & 0x0000_FFFF_FFFF_FFFF);
+                                assert!(seen.insert(key), "duplicate packed key {key:#x}");
+                            }
                         }
                     }
                 }
@@ -825,39 +1621,771 @@ mod tests {
     }
 
     #[test]
+    fn superblock_can_branch_backwards_and_stays_in_the_page() {
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0; // MMU off
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
+        let mut ram = vec![0u8; 0x2000];
+        let mut put = |at: usize, w: u32| ram[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        put(0x1000, 0xf940_0020); // ldr x0, [x1]
+        put(0x1004, 0xd65f_03c0); // ret
+        put(0x1008, 0x17ff_fffe); // b 0x1000
+        let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
+        let mut jit = JitService::new(8, false, luigi_x86::ALLOCATABLE.len(), false);
+        let status = jit.translate(0x1008, 1, &regs, smem, pctrl, &mem);
+        assert!(matches!(status, Translated::Ok(_)));
+        let mode = BlockMode {
+            el: 1,
+            mmu_on: false,
+            tbi: false,
+            fp_en: false,
+            direct: false,
+        };
+        assert!(jit.cache.contains_key(&mode.keys(0x1008, 0x1008).0));
+        // Lifting continued at 0x1000 below the entry PC and emitted the load's fault entry.
+        assert_eq!(smem.state().fault_count[1].load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn lookahead_translates_a_backward_side_exit_target() {
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0; // MMU off
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
+        let mut ram = vec![0u8; 0x2000];
+        let mut put = |at: usize, w: u32| ram[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        put(0x1000, 0xf940_0020); // ldr x0, [x1]
+        put(0x1008, 0xeb02_003f); // cmp x1, x2
+        let imm19 = (-3i32 as u32) & 0x7ffff;
+        put(0x100c, 0x5400_0000 | imm19 << 5); // b.eq 0x1000
+        put(0x1010, 0xd65f_03c0); // ret
+        let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
+        let mut jit = JitService::new(8, false, luigi_x86::ALLOCATABLE.len(), false);
+        let status = jit.translate(0x1008, 1, &regs, smem, pctrl, &mem);
+        assert!(matches!(status, Translated::Ok(_)));
+        let mode = BlockMode {
+            el: 1,
+            mmu_on: false,
+            tbi: false,
+            fp_en: false,
+            direct: false,
+        };
+        assert!(
+            jit.cache.contains_key(&mode.keys(0x1000, 0x1000).0),
+            "the backward side-exit target was translated ahead"
+        );
+    }
+
+    #[test]
+    fn fetch_stops_at_the_page_boundary() {
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0;
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
+        let mut ram = vec![0u8; 0x2000];
+        for w in ram.as_chunks_mut::<4>().0.iter_mut() {
+            *w = 0xf940_0020u32.to_le_bytes(); // ldr x0, [x1]
+        }
+        let mut jit = JitService::new(8, false, luigi_x86::ALLOCATABLE.len(), false);
+        // b +8 from the last instruction of the page targets the next page and must not be lifted.
+        let mut ram2 = ram.clone();
+        ram2[0xffc..0x1000].copy_from_slice(&0x1400_0002u32.to_le_bytes());
+        let mem2 = SlicePhysMem {
+            ram: &ram2,
+            ram_base: 0,
+        };
+        let status = jit.translate(0xffc, 1, &regs, smem, pctrl, &mem2);
+        assert!(matches!(status, Translated::Ok(_)));
+        let mode = BlockMode {
+            el: 1,
+            mmu_on: false,
+            tbi: false,
+            fp_en: false,
+            direct: false,
+        };
+        assert!(jit.cache.contains_key(&mode.keys(0xffc, 0xffc).0));
+        assert!(
+            !jit.cache.contains_key(&mode.keys(0x1004, 0x1004).0),
+            "the next page was lifted as part of this region"
+        );
+    }
+
+    #[test]
     fn translate_fills_block_map_and_resets_clear_it() {
         let mut ps = zeroed_priv();
         ps.sctlr_el1 = 0;
-        let mut ctrl = test_ctrl();
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
         let code = 0xf9400020u32.to_le_bytes(); // ldr x0, [x1]
         let mem = SlicePhysMem {
             ram: &code,
             ram_base: 0,
         };
-        let mut code_rw = vec![0u8; 4096];
-        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len());
-        let pa_key = block_pa_key(0, 1, false, false, false);
+        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len(), false);
+        let pa_key = block_pa_key(0, 1, false, false, false, false);
         let idx = block_map_index(0, pa_key);
 
-        let (status, entry_va) = jit.translate(0, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
-        assert_eq!(status, TRANSLATE_OK);
-        let entry = read_block_map_entry(&ctrl, idx);
-        assert_eq!(entry.pc, 0);
-        assert_eq!(entry.pa_key, pa_key);
-        assert_eq!(entry.host, entry_va);
+        let Translated::Ok(entry_va) = jit.translate(0, 1, &regs, smem, pctrl, &mem) else {
+            panic!("translation failed");
+        };
+        let (entry_pc, entry_pa_key, entry_host) = smem.read_block_map_word(idx);
+        assert_eq!(entry_pc, 0);
+        assert_eq!(entry_pa_key, pa_key);
+        assert_eq!(unpack_block_host(entry_host, entry_pc, entry_pa_key), Some(entry_va));
+        let lookup_off = CTRL_OFF_EL1_LOOKUP;
+        assert_eq!(word_at(pctrl.0, lookup_off), 0);
+        assert_eq!(word_at(pctrl.0, lookup_off + 8), entry_va);
 
         // A cache hit rewrites the map entry too.
-        clear_block_map(&mut ctrl);
-        let (status, hit_va) = jit.translate(0, 1, &mut code_rw, &mut ctrl, &mem, &mut ps);
-        assert_eq!(status, TRANSLATE_OK);
+        smem.clear_block_map();
+        let Translated::Ok(hit_va) = jit.translate(0, 1, &regs, smem, pctrl, &mem) else {
+            panic!("cache hit failed");
+        };
         assert_eq!(hit_va, entry_va);
-        assert_eq!(read_block_map_entry(&ctrl, idx).host, entry_va);
+        assert_eq!(
+            unpack_block_host(smem.read_block_map_word(idx).2, 0, pa_key),
+            Some(entry_va)
+        );
 
-        jit.request_flush(&mut ctrl);
-        assert_eq!(read_block_map_entry(&ctrl, idx).host, 0);
+        jit.drop_all(smem);
+        assert_eq!(block_map_lookup(smem, 0, pa_key), None);
+        clear_lookups(pctrl);
+        assert_eq!(word_at(pctrl.0, lookup_off), u64::MAX);
+        assert_eq!(word_at(pctrl.0, lookup_off + 8), 0);
 
-        write_block_map_entry(&mut ctrl, 0, pa_key, entry_va);
-        jit.flush_all(&mut ctrl, &mut ps);
-        assert_eq!(read_block_map_entry(&ctrl, idx).host, 0);
+        let Translated::Ok(again_va) = jit.translate(0, 1, &regs, smem, pctrl, &mem) else {
+            panic!("translation after drop_all failed");
+        };
+        assert_eq!(block_map_lookup(smem, 0, pa_key), Some(again_va));
+        jit.flush_all(smem);
+        assert_eq!(block_map_lookup(smem, 0, pa_key), None);
+    }
+
+    #[test]
+    fn torn_block_map_entry_is_a_miss() {
+        let (smem, _) = test_mem();
+        let ((pc_a, key_a), (pc_b, key_b)) = colliding_keys();
+        let host_a = CODE_EL1_VA_BASE + 0x1000;
+        let host_b = CODE_EL1_VA_BASE + 0x2000;
+        let word_a = pack_block_host(host_a, pc_a, key_a);
+        let word_b = pack_block_host(host_b, pc_b, key_b);
+        assert_ne!(word_a >> 32, word_b >> 32, "tag collision in test setup");
+        let idx = block_map_index(pc_a, key_a);
+        assert_eq!(idx, block_map_index(pc_b, key_b));
+
+        // Whole entries are found.
+        smem.write_block_map_entry(pc_a, key_a, host_a);
+        assert_eq!(block_map_lookup(smem, pc_a, key_a), Some(host_a));
+        smem.write_block_map_entry(pc_b, key_b, host_b);
+        assert_eq!(block_map_lookup(smem, pc_b, key_b), Some(host_b));
+        assert_eq!(block_map_lookup(smem, pc_a, key_a), Some(host_a), "both slots are used");
+        smem.clear_block_map_key(pc_b, key_b);
+        assert_eq!(block_map_lookup(smem, pc_b, key_b), None);
+        assert_eq!(block_map_lookup(smem, pc_a, key_a), Some(host_a));
+
+        // Words mixed from the two entries: either the key or the tag does not match.
+        for (pc, key, host_word) in [
+            (pc_a, key_a, word_b),
+            (pc_b, key_b, word_a),
+            (pc_b, key_a, word_b),
+            (pc_a, key_b, word_a),
+        ] {
+            store_block_words(smem, idx, pc, key, host_word);
+            assert_eq!(
+                block_map_lookup(smem, pc_a, key_a),
+                None,
+                "torn mix {pc:#x}/{key:#x}/{host_word:#x}"
+            );
+            assert_eq!(
+                block_map_lookup(smem, pc_b, key_b),
+                None,
+                "torn mix {pc:#x}/{key:#x}/{host_word:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_block_map_readers_never_see_a_wrong_host() {
+        let (smem, _) = test_mem();
+        let ((pc_a, key_a), (pc_b, key_b)) = colliding_keys();
+        let host_a = CODE_EL1_VA_BASE + 0x1000;
+        let host_b = CODE_EL1_VA_BASE + 0x2000;
+        assert_ne!(
+            pack_block_host(host_a, pc_a, key_a) >> 32,
+            pack_block_host(host_b, pc_b, key_b) >> 32,
+            "tag collision in test setup"
+        );
+        let idx = block_map_index(pc_a, key_a);
+        assert_eq!(idx, block_map_index(pc_b, key_b));
+
+        // With the second slot taken by another block, the two blocks keep replacing each other in the first one.
+        store_block_words(smem, idx ^ 1, 0xFFF0, 0xFFFF_0000, 1);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+        let writer_done = Arc::clone(&done);
+        let writer_start = Arc::clone(&start);
+        let writer = std::thread::spawn(move || {
+            writer_start.wait();
+            for i in 0..200_000u32 {
+                if i % 2 == 0 {
+                    smem.write_block_map_entry(pc_a, key_a, host_a);
+                } else {
+                    smem.write_block_map_entry(pc_b, key_b, host_b);
+                }
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        start.wait();
+        let mut reads = 0u64;
+        loop {
+            let (entry_pc, entry_pa_key, word) = smem.read_block_map_word(idx);
+            if entry_pc == pc_a
+                && entry_pa_key == key_a
+                && let Some(host) = unpack_block_host(word, entry_pc, entry_pa_key)
+            {
+                assert_eq!(host, host_a);
+            }
+            if entry_pc == pc_b
+                && entry_pa_key == key_b
+                && let Some(host) = unpack_block_host(word, entry_pc, entry_pa_key)
+            {
+                assert_eq!(host, host_b);
+            }
+            reads += 1;
+            if done.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        writer.join().unwrap();
+        assert!(reads > 0, "reader did not run");
+    }
+
+    #[test]
+    fn drop_all_keeps_code_and_fault_entries() {
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0;
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
+        let code = 0xf9400020u32.to_le_bytes(); // ldr x0, [x1]
+        let mem = SlicePhysMem {
+            ram: &code,
+            ram_base: 0,
+        };
+        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len(), false);
+        let Translated::Ok(entry_va) = jit.translate(0, 1, &regs, smem, pctrl, &mem) else {
+            panic!("translation failed");
+        };
+        let pa_key = block_pa_key(0, 1, false, false, false, false);
+        let el1_fault = CTRL_OFF_FAULT_TABLE + CTRL_FAULT_HALF_SIZE;
+        let fault_count = smem.state().fault_count[1].load(Ordering::Acquire);
+        let epoch = smem.state().jit_epoch.load(Ordering::Acquire);
+        let rip = host_rip_at(smem, el1_fault);
+        let code_off = (entry_va - CODE_EL1_VA_BASE) as usize;
+        let code_before: Vec<u8> = (0..16).map(|i| byte_at(smem.code, code_off + i)).collect();
+
+        jit.drop_all(smem);
+        assert!(jit.cache.is_empty());
+        assert!(jit.page_index.is_empty());
+        assert_eq!(block_map_lookup(smem, 0, pa_key), None);
+        assert_eq!(smem.state().jit_epoch.load(Ordering::Acquire), epoch);
+        assert_eq!(smem.state().fault_count[1].load(Ordering::Acquire), fault_count);
+        assert_eq!(host_rip_at(smem, el1_fault), rip);
+        let code_after: Vec<u8> = (0..16).map(|i| byte_at(smem.code, code_off + i)).collect();
+        assert_eq!(code_after, code_before);
+
+        // A new translation appends; it must not overwrite the old code or fault entries.
+        let Translated::Ok(second_va) = jit.translate(0, 1, &regs, smem, pctrl, &mem) else {
+            panic!("second translation failed");
+        };
+        assert_ne!(second_va, entry_va);
+        assert_eq!(smem.state().fault_count[1].load(Ordering::Acquire), fault_count + 1);
+        assert_eq!(host_rip_at(smem, el1_fault), rip);
+        let code_after_second: Vec<u8> = (0..16).map(|i| byte_at(smem.code, code_off + i)).collect();
+        assert_eq!(code_after_second, code_before);
+        assert_eq!(smem.state().jit_epoch.load(Ordering::Acquire), epoch);
+    }
+
+    #[test]
+    fn translate_full_changes_nothing() {
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0;
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
+        let code = 0xf9400020u32.to_le_bytes(); // ldr x0, [x1]
+        let mem = SlicePhysMem {
+            ram: &code,
+            ram_base: 0,
+        };
+        let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len(), false);
+        let pa_key = block_pa_key(0, 1, false, false, false, false);
+        let el1_fault = CTRL_OFF_FAULT_TABLE + CTRL_FAULT_HALF_SIZE;
+        let code_before: Vec<u8> = (0..64).map(|i| byte_at(smem.code, i)).collect();
+
+        // Fault table full.
+        smem.state().fault_count[1].store(MAX_FAULT_ENTRIES as u32, Ordering::Release);
+        let fault_word = host_rip_at(smem, el1_fault);
+        assert_eq!(jit.translate(0, 1, &regs, smem, pctrl, &mem), Translated::Full);
+        assert_eq!(
+            smem.state().fault_count[1].load(Ordering::Acquire),
+            MAX_FAULT_ENTRIES as u32
+        );
+        assert_eq!(host_rip_at(smem, el1_fault), fault_word);
+        assert_eq!(smem.state().jit_epoch.load(Ordering::Acquire), 0);
+        assert_eq!(jit.translations, 0);
+        assert_eq!(jit.host_bytes, 0);
+        assert!(jit.cache.is_empty());
+        assert!(jit.page_index.is_empty());
+        assert_eq!(jit.el1_used, 0);
+        assert_eq!(jit.el0_used, CODE_EL0_ALLOC_START);
+        assert_eq!(block_map_lookup(smem, 0, pa_key), None);
+        assert_eq!(word_at(pctrl.0, CTRL_OFF_EL1_LOOKUP), 0);
+        let code_after: Vec<u8> = (0..64).map(|i| byte_at(smem.code, i)).collect();
+        assert_eq!(code_after, code_before);
+
+        // Code cache full.
+        smem.state().fault_count[1].store(0, Ordering::Release);
+        jit.el1_used = CODE_EL1_SIZE;
+        assert_eq!(jit.translate(0, 1, &regs, smem, pctrl, &mem), Translated::Full);
+        assert_eq!(smem.state().fault_count[1].load(Ordering::Acquire), 0);
+        assert_eq!(jit.el1_used, CODE_EL1_SIZE);
+        assert_eq!(smem.state().jit_epoch.load(Ordering::Acquire), 0);
+        assert_eq!(jit.translations, 0);
+        assert_eq!(jit.host_bytes, 0);
+        assert!(jit.cache.is_empty());
+        assert!(jit.page_index.is_empty());
+        assert_eq!(block_map_lookup(smem, 0, pa_key), None);
+        assert_eq!(word_at(pctrl.0, CTRL_OFF_EL1_LOOKUP), 0);
+        let code_after_cache_full: Vec<u8> = (0..64).map(|i| byte_at(smem.code, i)).collect();
+        assert_eq!(code_after_cache_full, code_before);
+    }
+    struct TestMemory {
+        page: Mutex<Vec<u8>>,
+    }
+
+    impl TestMemory {
+        fn new(ram: &[u8]) -> Arc<TestMemory> {
+            let mut page = vec![0u8; 4096];
+            let n = ram.len().min(4096);
+            page[..n].copy_from_slice(&ram[..n]);
+            Arc::new(TestMemory { page: Mutex::new(page) })
+        }
+
+        fn replace_page(&self, bytes: &[u8]) {
+            let mut page = self.page.lock().unwrap_or_else(|e| e.into_inner());
+            page.fill(0);
+            let n = bytes.len().min(4096);
+            page[..n].copy_from_slice(&bytes[..n]);
+        }
+    }
+
+    impl PhysReader for TestMemory {
+        fn read_u64(&self, pa: u64) -> Option<u64> {
+            let page = self.page.lock().unwrap_or_else(|e| e.into_inner());
+            let off = pa as usize;
+            let slice = page.get(off..off.checked_add(8)?)?;
+            Some(u64::from_le_bytes(slice.try_into().unwrap()))
+        }
+    }
+
+    impl PhysMem for TestMemory {
+        fn read_u32(&self, pa: u64) -> Option<u32> {
+            let page = self.page.lock().unwrap_or_else(|e| e.into_inner());
+            let off = pa as usize;
+            let slice = page.get(off..off.checked_add(4)?)?;
+            Some(u32::from_le_bytes(slice.try_into().unwrap()))
+        }
+
+        fn read_page(&self, page_pa: u64) -> GuestPage {
+            let mut out = GuestPage::new();
+            if page_pa != 0 {
+                return out;
+            }
+            let page = self.page.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..1024usize {
+                let off = i * 4;
+                let word = u32::from_le_bytes(page[off..off + 4].try_into().unwrap());
+                out.set_word(i, word);
+            }
+            out
+        }
+    }
+
+    impl GuestMemory for TestMemory {
+        fn read_page(&self, page_pa: u64) -> GuestPage {
+            <TestMemory as PhysMem>::read_page(self, page_pa)
+        }
+    }
+
+    struct GatedMemory {
+        inner: Arc<TestMemory>,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl GuestMemory for GatedMemory {
+        fn read_page(&self, page_pa: u64) -> GuestPage {
+            if let Some(tx) = self.entered.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = rx.recv();
+            }
+            <TestMemory as PhysMem>::read_page(&self.inner, page_pa)
+        }
+    }
+
+    fn page_from_bytes(bytes: &[u8]) -> GuestPage {
+        let mut page = GuestPage::new();
+        for i in 0..1024usize {
+            let off = i * 4;
+            let word = if off + 4 <= bytes.len() {
+                u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+            } else {
+                0
+            };
+            page.set_word(i, word);
+        }
+        page
+    }
+
+    #[test]
+    fn worker_publishes_lookahead_into_block_map_only() {
+        let ram = loads(0x1000);
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0;
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
+        let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
+        let fake = TestMemory::new(&ram);
+        let jit = Arc::new(Mutex::new(JitService::new(
+            1,
+            false,
+            luigi_x86::ALLOCATABLE.len(),
+            false,
+        )));
+        let mem_dyn: Arc<dyn GuestMemory> = fake;
+        let pool = WorkerPool::spawn(&jit, mem_dyn, smem, 1);
+
+        let first = {
+            let mut guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+            guard.translate(0, 1, &regs, smem, pctrl, &mem)
+        };
+        let Translated::Ok(first_va) = first else {
+            panic!("requested block failed: {first:?}");
+        };
+        assert!(
+            pool.queue.wait_idle(Duration::from_secs(5)),
+            "worker did not drain its queue"
+        );
+
+        let guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+        let expected = 1 + WORKER_DEPTH as u64;
+        assert_eq!(guard.translations, expected);
+        assert_eq!(guard.cache.len(), expected as usize);
+        for i in 0..=WORKER_DEPTH as u64 {
+            let pc = i * 4;
+            let pa_key = block_pa_key(pc, 1, false, false, false, false);
+            assert_ne!(block_map_lookup(smem, pc, pa_key), None, "block {pc:#x} is mapped");
+        }
+        let beyond = (WORKER_DEPTH as u64 + 1) * 4;
+        let beyond_key = block_pa_key(beyond, 1, false, false, false, false);
+        assert_eq!(block_map_lookup(smem, beyond, beyond_key), None);
+        assert_eq!(
+            block_map_lookup(smem, 0, block_pa_key(0, 1, false, false, false, false)),
+            Some(first_va)
+        );
+        // The worker publishes only into the block map; the lookup entry for pc=4 stays untouched.
+        assert_eq!(word_at(pctrl.0, CTRL_OFF_EL1_LOOKUP + 16), 0);
+        drop(guard);
+        drop(pool);
+    }
+
+    #[test]
+    fn worker_discards_block_after_drop_page_between_fetch_and_publish() {
+        let ram = loads(0x1000);
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0;
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
+        let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
+        let inner = TestMemory::new(&ram);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gated: Arc<dyn GuestMemory> = Arc::new(GatedMemory {
+            inner,
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let jit = Arc::new(Mutex::new(JitService::new(
+            1,
+            false,
+            luigi_x86::ALLOCATABLE.len(),
+            false,
+        )));
+        let pool = WorkerPool::spawn(&jit, gated, smem, 1);
+
+        let first = {
+            let mut guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+            guard.translate(0, 1, &regs, smem, pctrl, &mem)
+        };
+        assert!(matches!(first, Translated::Ok(_)), "{first:?}");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker did not fetch the lookahead page");
+
+        // The worker has copied the page and waits before publishing.
+        let removed = {
+            let mut guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = guard.drop_page(0, smem);
+            assert!(guard.cache.is_empty(), "drop_page removes the requested block");
+            removed
+        };
+        assert!(removed);
+        release_tx.send(()).expect("release worker");
+        assert!(pool.queue.wait_idle(Duration::from_secs(5)), "worker did not finish");
+
+        let guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.cache.is_empty(), "stale lookahead block was published");
+        assert_eq!(guard.translations, 1, "only the requested block was published");
+        let key4 = block_pa_key(4, 1, false, false, false, false);
+        assert_eq!(block_map_lookup(smem, 4, key4), None);
+        drop(guard);
+        drop(pool);
+    }
+
+    #[test]
+    fn worker_depth_follows_a_synthetic_call_graph() {
+        // Every block is a direct jump to the next one, so the graph is a 1024-block chain in one page.
+        let ram = bonds_chain(0x1000);
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0;
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, pctrl) = test_mem();
+        let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
+        let fake = TestMemory::new(&ram);
+        let jit = Arc::new(Mutex::new(JitService::new(
+            1,
+            false,
+            luigi_x86::ALLOCATABLE.len(),
+            false,
+        )));
+        let mem_dyn: Arc<dyn GuestMemory> = fake;
+        let pool = WorkerPool::spawn(&jit, mem_dyn, smem, 1);
+        let first = {
+            let mut guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+            guard.translate(0, 1, &regs, smem, pctrl, &mem)
+        };
+        assert!(matches!(first, Translated::Ok(_)), "{first:?}");
+        assert!(pool.queue.wait_idle(Duration::from_secs(5)));
+        let guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.translations, 1 + WORKER_DEPTH as u64);
+        let last = WORKER_DEPTH as u64 * 4;
+        let pa_key = block_pa_key(last, 1, false, false, false, false);
+        assert_ne!(block_map_lookup(smem, last, pa_key), None);
+        let past = (WORKER_DEPTH as u64 + 1) * 4;
+        let past_key = block_pa_key(past, 1, false, false, false, false);
+        assert_eq!(block_map_lookup(smem, past, past_key), None);
+        assert_eq!(guard.cache.len(), 1 + WORKER_DEPTH as usize);
+        assert!(
+            guard.cache.len() > 1 + LOOKAHEAD,
+            "worker depth must beat synchronous lookahead"
+        );
+        drop(guard);
+        drop(pool);
+    }
+
+    fn bonds_chain(ram_size: usize) -> Vec<u8> {
+        let mut ram = vec![0u8; ram_size];
+        // `b +4` with max_insns=1 ends the block with a direct exit to the next instruction.
+        ram.as_chunks_mut::<4>().0.fill(0x1400_0001u32.to_le_bytes());
+        ram
+    }
+
+    #[test]
+    fn worker_queue_is_bounded() {
+        let queue = JobQueue::new(WORKER_QUEUE_SIZE);
+        let job = TransJob {
+            pc: 0,
+            pa: 0,
+            mode: BlockMode {
+                el: 1,
+                mmu_on: false,
+                tbi: false,
+                fp_en: false,
+                direct: false,
+            },
+            generation: 0,
+            depth: WORKER_DEPTH,
+        };
+        for _ in 0..WORKER_QUEUE_SIZE {
+            assert!(queue.push(job));
+        }
+        assert!(!queue.push(job), "queue accepted more than its capacity");
+        queue.stop();
+    }
+
+    #[test]
+    fn worker_stops_and_joins_on_drop() {
+        let (smem, _pctrl) = test_mem();
+        let fake = TestMemory::new(&loads(0x1000));
+        let jit = Arc::new(Mutex::new(JitService::new(
+            8,
+            false,
+            luigi_x86::ALLOCATABLE.len(),
+            false,
+        )));
+        let mem_dyn: Arc<dyn GuestMemory> = fake;
+        let pool = WorkerPool::spawn(&jit, mem_dyn, smem, 1);
+        let jit2 = Arc::clone(&jit);
+        let (tx, rx) = mpsc::channel();
+        let dropper = thread::spawn(move || {
+            drop(pool);
+            drop(jit2);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("worker pool drop deadlocked");
+        dropper.join().unwrap();
+        drop(jit);
+    }
+
+    #[test]
+    fn stress_concurrent_translation_and_invalidation() {
+        fn version_page(v: u64) -> Vec<u8> {
+            let imm = (v & 0x7FFF) as u32 | 1;
+            let movz_x0 = 0xD280_0000u32 | (imm << 5);
+            // cbz x0, +0xFC from pc=4 targets 0x100; fallthrough at 8 is `ret`.
+            let cbz = 0xB400_0000u32 | (0x3F << 5);
+            let ret = 0xD65F_03C0u32;
+            let movz_x1 = 0xD280_0000u32 | (imm << 5) | 1;
+            let mut bytes = vec![0u8; 4096];
+            let mut put = |at: usize, w: u32| bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            put(0, movz_x0);
+            put(4, cbz);
+            put(8, ret);
+            put(0x100, movz_x1);
+            put(0x104, ret);
+            bytes
+        }
+        fn expected_cfg() -> CompileConfig {
+            CompileConfig {
+                max_insns: 8,
+                optimize: false,
+                max_regs: luigi_x86::ALLOCATABLE.len(),
+                smp: false,
+                stats_on: false,
+                next_slot: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0;
+        let regs = TransRegs::from_priv(&ps);
+        let (smem, _pctrl) = test_mem();
+        let page = TestMemory::new(&version_page(1));
+        let jit = Arc::new(Mutex::new(JitService::new(
+            8,
+            false,
+            luigi_x86::ALLOCATABLE.len(),
+            false,
+        )));
+        let mem_dyn: Arc<dyn GuestMemory> = Arc::clone(&page) as Arc<dyn GuestMemory>;
+        let pool = WorkerPool::spawn(&jit, mem_dyn, smem, 2);
+        let mode = BlockMode {
+            el: 1,
+            mmu_on: false,
+            tbi: false,
+            fp_en: false,
+            direct: false,
+        };
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut requesters = Vec::new();
+        for id in 0..3u64 {
+            let jit = Arc::clone(&jit);
+            let page = Arc::clone(&page);
+            let done = Arc::clone(&done);
+            requesters.push(thread::spawn(move || {
+                let pc = if id % 2 == 0 { 0u64 } else { 0x100u64 };
+                let mut attempts = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    let prep = {
+                        let mut guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+                        let mem: &dyn PhysMem = &*page;
+                        match guard.prepare(pc, 1, &regs, smem, mem) {
+                            PreparedResult::Ready(Translated::Ok(_)) => continue,
+                            PreparedResult::Ready(t) => panic!("prepare failed: {t:?}"),
+                            PreparedResult::Pending(prep) => prep,
+                        }
+                    };
+                    let compiled = match prep.compile() {
+                        Ok(compiled) => compiled,
+                        Err(t) => panic!("compile failed: {t:?}"),
+                    };
+                    let mut guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.publish_request(*prep, compiled, smem) {
+                        PublishOutcome::Retry => {}
+                        PublishOutcome::Done(t, _) => {
+                            assert!(matches!(t, Translated::Ok(_)), "publish failed: {t:?}");
+                            attempts += 1;
+                        }
+                    }
+                }
+                attempts
+            }));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut version = 1u64;
+        while Instant::now() < deadline {
+            version += 1;
+            let bytes = version_page(version);
+            page.replace_page(&bytes);
+            let copied = page_from_bytes(&bytes);
+            let ea = compile_page(&expected_cfg(), 0, 0, mode, &copied).expect("compile block A");
+            let eb = compile_page(&expected_cfg(), 0x100, 0x100, mode, &copied).expect("compile block B");
+            {
+                let mut guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+                guard.drop_page(0, smem);
+            }
+            // Every block still present after drop_page returned must have been compiled from the current bytes.
+            let guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+            for &(pc, expected) in &[(0u64, ea.code.as_slice()), (0x100u64, eb.code.as_slice())] {
+                let key = mode.keys(pc, pc).0;
+                if let Some(block) = guard.cache.get(&key) {
+                    let off = (block.entry_va - CODE_EL1_VA_BASE) as usize;
+                    let actual: Vec<u8> = (0..expected.len()).map(|i| byte_at(smem.code, off + i)).collect();
+                    assert_eq!(
+                        actual, expected,
+                        "stale code in cache for pc={pc:#x}, version={version}"
+                    );
+                }
+                let pa_key = block_pa_key(pc, 1, false, false, false, false);
+                if let Some(host_va) = block_map_lookup(smem, pc, pa_key) {
+                    let off = (host_va - CODE_EL1_VA_BASE) as usize;
+                    let actual: Vec<u8> = (0..expected.len()).map(|i| byte_at(smem.code, off + i)).collect();
+                    assert_eq!(
+                        actual, expected,
+                        "stale code in block map for pc={pc:#x}, version={version}"
+                    );
+                }
+            }
+            drop(guard);
+            thread::sleep(Duration::from_micros(100));
+        }
+        done.store(true, Ordering::Relaxed);
+        for t in requesters {
+            t.join().expect("requester panicked");
+        }
+        drop(pool);
+        let guard = jit.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            guard.translations > 0,
+            "no blocks were translated during the stress test"
+        );
+        drop(guard);
     }
 }

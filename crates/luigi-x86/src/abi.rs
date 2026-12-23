@@ -18,17 +18,16 @@ pub mod ctx {
     /// `X0`–`X30` and `SP` (index 31), 8 bytes each.
     pub const REGS: i32 = 0;
     pub const PC: i32 = 256;
-    /// NZCV as four bytes, each 0 or 1.
-    pub const FLAG_N: i32 = 264;
-    pub const FLAG_Z: i32 = 265;
-    pub const FLAG_C: i32 = 266;
-    pub const FLAG_V: i32 = 267;
+    /// NZCV as a 16-bit word ([`super::pack_nzcv`]): what `lahf; seto al` leaves in `ax` after an x86 subtraction.
+    pub const FLAGS: i32 = 264;
     /// Non-zero when the runtime wants translated code to stop at the next block entry.
     pub const PENDING: i32 = 268;
+    /// Set to 1 by the runtime when this vCPU has asked others for invalidations that its next `DSB` must wait for. That
+    /// `DSB` ([`luigi_ir::FenceKind::Dsb`]) changes it to 2 and sets `PENDING`, and the dispatcher then waits.
+    pub const DSB_WAIT: i32 = 269;
     /// One of [`super::exit`].
     pub const EXIT_REASON: i32 = 272;
-    /// Immediate of an exception exit; for [`super::exit::CHAIN`], `1` if the target PC is on a different 4 KiB
-    /// page than the region's entry PC, else `0`.
+    /// Immediate of an exception exit; for [`super::exit::CHAIN`], flags about the target.
     pub const EXIT_IMM: i32 = 276;
     /// For [`super::exit::CHAIN`]: host address of the `rel32` field of the `jmp` to patch.
     pub const CHAIN_SITE: i32 = 280;
@@ -72,11 +71,17 @@ pub mod ctx {
     }
 }
 
+pub use luigi_helpers::flags::{PACKED_FLAGS, PACKED_N, PACKED_NOT_C, PACKED_V, PACKED_Z, pack_nzcv, unpack_nzcv};
+
 /// Exit reasons (`ctx.exit_reason`).
 pub mod exit {
     /// An unchained direct exit: `ctx.pc` is the target, `ctx.chain_site` the jump to patch,
-    /// `ctx.exit_imm` is `1` if the target is on a different 4 KiB page than the region entry, else `0`.
+    /// `ctx.exit_imm` a combination of [`CHAIN_CROSS_PAGE`] and [`CHAIN_USER_DIRECT`].
     pub const CHAIN: u32 = 1;
+    /// The target is on a different 4 KiB page than the region entry.
+    pub const CHAIN_CROSS_PAGE: i32 = 1;
+    /// The block uses the direct form of the user view, and may only be linked to blocks that do too.
+    pub const CHAIN_USER_DIRECT: i32 = 2;
     /// An indirect branch missed the lookup table: `ctx.pc` is the target.
     pub const INDIRECT: u32 = 2;
     /// `exit_exception`: bits 15:8 hold the [`luigi_ir::ExceptionKind`] index, `ctx.pc` the instruction,
@@ -92,7 +97,7 @@ pub mod exit {
 pub const FRAME_SLOTS: usize = 256;
 
 /// Number of lookup-table entries (a power of two). Index: `(pc >> 2) & (LOOKUP_ENTRIES - 1)`.
-pub const LOOKUP_ENTRIES: usize = 4096;
+pub const LOOKUP_ENTRIES: usize = 1 << 15;
 
 /// One lookup-table entry: a guest PC and the host address of its translation. Empty entries hold
 /// [`EMPTY_PC`], which no guest PC can equal (it is not 4-byte aligned).

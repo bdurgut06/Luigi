@@ -56,7 +56,7 @@ fn git(dir: &Path, args: &[&str]) -> Result {
     run_tool(Command::new("git").current_dir(dir).args(args))
 }
 
-fn fetch(src: &Path) -> Result {
+pub(crate) fn fetch(src: &Path) -> Result {
     let head = Command::new("git")
         .current_dir(src)
         .args(["rev-parse", "HEAD"])

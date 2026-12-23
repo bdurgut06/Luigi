@@ -10,12 +10,12 @@ use std::time::Duration;
 use luigi_jit::Context;
 use luigi_mmu::proto::{
     ExitCmd, FEAT_FSGSBASE, FEAT_INVPCID, FEAT_PCID, FEAT_SMEP, LUIGI_EXIT_PORT, PSTATE_DAIF_MASK, PSTATE_EL1H,
-    RamRegion, TraceEvent, VcpuPrivState, sysreg,
+    RamRegion, SharedState, TRANSLATE_ERROR, TRANSLATE_INSN_ABORT, TRANSLATE_OK, TraceEvent, VcpuPrivState, sysreg,
 };
 use luigi_mmu::views::{
-    CODE_EL1_SIZE, CODE_GPA_BASE, CODE_RW_SIZE, CTRL_GPA_BASE, CTRL_OFF_CTX, CTRL_OFF_PRIV, CTRL_PT_POOL_SIZE,
-    CTRL_SIZE, CTX_VA, EL0_EPILOGUE_VA, EL0_LOOKUP_VA, EL0_STACK_TOP_VA, EL1_LOOKUP_VA, FAULT_TABLE_VA, PT_POOL_VA,
-    RAM_GPA_BASE, SOFT_TLB_VA, STUB_GPA_BASE, STUB_SIZE, STUB_STACK_TOP_VA,
+    CODE_EL1_SIZE, CODE_GPA_BASE, CODE_RW_SIZE, CTRL_GPA_BASE, CTRL_OFF_CTX, CTRL_OFF_PRIV, CTRL_OFF_SHARED,
+    CTRL_PT_POOL_SIZE, CTRL_SIZE, CTX_VA, EL0_EPILOGUE_VA, EL0_LOOKUP_VA, EL0_STACK_TOP_VA, EL1_LOOKUP_VA,
+    FAULT_TABLE_VA, PT_POOL_VA, RAM_GPA_BASE, SOFT_TLB_VA, STUB_ENTRY_RSP, STUB_GPA_BASE, STUB_SIZE,
 };
 
 mod elf;
@@ -25,10 +25,14 @@ mod jit_service;
 mod kvm;
 mod memmap;
 mod pagetable;
+pub mod profile;
+mod shared;
 
-pub use external::{ExternalConfig, ExternalMachine, KickHandle, VcpuState, VmmExit};
-use jit_service::JitService;
+pub use external::ExternalMachine;
+use jit_service::{JitService, PrivateCtrl, SharedMem, TransRegs, Translated, clear_lookups};
 use kvm::{Kvm, KvmExit, KvmRegs, KvmSegment, KvmUserspaceMemoryRegion, KvmXcr, KvmXcrs, Vcpu, Vm};
+pub use profile::ExitStats;
+pub use shared::{ExternalConfig, ExternalVcpu, ExternalVm, KickHandle, VcpuState, VmmExit};
 
 /// The in-VM stub (`luigi-stub`) as an ELF64 x86-64 image, built by this crate's build script.
 pub static STUB_IMAGE: &[u8] = include_bytes!(env!("LUIGI_STUB_IMAGE"));
@@ -270,6 +274,7 @@ pub struct Machine {
     ram_mem: MmapBuf,
     config: MachineConfig,
     jit: JitService,
+    stats: ExitStats,
     trace_log: Vec<TraceEvent>,
 }
 
@@ -311,6 +316,7 @@ pub(crate) fn data_seg(selector: u16) -> KvmSegment {
 
 impl Machine {
     pub fn new(config: MachineConfig) -> Result<Machine, VmmError> {
+        let host = luigi_x86::HostFeatures::detect_checked().map_err(VmmError::Invalid)?;
         let kvm = Kvm::open()?;
         let cpuid = kvm.get_supported_cpuid()?;
 
@@ -374,7 +380,15 @@ impl Machine {
             &stub_elf,
             config.ram_base,
             config.ram_size as u64,
+            profile::block_profile_enabled(),
+            0,
+            1,
         );
+        // SAFETY: `CTRL_OFF_SHARED` is page-aligned inside `ctrl_mem` and outlives the VM.
+        unsafe {
+            let state = &*ctrl_mem.as_ptr().add(CTRL_OFF_SHARED).cast::<SharedState>();
+            state.nr_vcpus.store(1, Ordering::Release);
+        }
 
         // Register KVM memslots.
         let slots = [
@@ -410,6 +424,10 @@ impl Machine {
         for slot in &slots {
             // SAFETY: all four `MmapBuf` allocations live inside `Machine` alongside `_vm`.
             unsafe { vm.set_user_memory_region(slot)? };
+        }
+        if let Some(region) = profile::kvm_region() {
+            // SAFETY: the profiling counters live in a leaked static allocation that outlives the VM.
+            unsafe { vm.set_user_memory_region(&region)? };
         }
 
         let vcpu = vm.create_vcpu(0)?;
@@ -459,7 +477,7 @@ impl Machine {
         sregs.efer = (1 << 0) | (1 << 8) | (1 << 10) | (1 << 11);
         hostcpu::set_initial_sregs(&vcpu, &mut sregs, &mut features)?;
 
-        // Configure XCR0 (x87 + SSE + AVX when supported).
+        // Configure XCR0 (x87 + SSE + AVX when supported, plus AVX-512 state on the v4 tier).
         if has_xsave && (xcr0_mask & 0x3) == 0x3 {
             let mut xcrs = KvmXcrs {
                 nr_xcrs: 1,
@@ -468,14 +486,20 @@ impl Machine {
             xcrs.xcrs[0] = KvmXcr {
                 xcr: 0,
                 reserved: 0,
-                value: xcr0_mask & 0x7,
+                value: hostcpu::xcr0_value(xcr0_mask, &host),
             };
-            let _ = vcpu.set_xcrs(&xcrs);
+            if let Err(e) = vcpu.set_xcrs(&xcrs)
+                && host.avx512
+            {
+                return Err(VmmError::Invalid(format!(
+                    "KVM rejected the AVX-512 XCR0 state for the v4 tier: {e}"
+                )));
+            }
         }
 
         let regs = KvmRegs {
             rip: stub_elf.entry,
-            rsp: STUB_STACK_TOP_VA,
+            rsp: STUB_ENTRY_RSP,
             rflags: 0x2,
             ..KvmRegs::default()
         };
@@ -494,8 +518,9 @@ impl Machine {
             ctrl_mem,
             code_mem,
             ram_mem,
-            jit: JitService::new(config.max_insns, config.optimize, config.max_regs),
+            jit: JitService::new(config.max_insns, config.optimize, config.max_regs, false),
             config,
+            stats: ExitStats::new(),
             trace_log: Vec::new(),
         };
 
@@ -507,6 +532,7 @@ impl Machine {
         let cpacr_el1 = machine.config.cpacr_el1;
         let ps = machine.priv_state_mut();
         ps.ctx_va = CTX_VA;
+        ps.vcpu_index = 0;
         ps.el0_stack_top = EL0_STACK_TOP_VA;
         ps.el0_epilogue_va = EL0_EPILOGUE_VA;
         ps.el1_lookup_va = EL1_LOOKUP_VA;
@@ -539,6 +565,7 @@ impl Machine {
         ps.mpidr_el1 = 0x8000_0000;
         ps.cntfrq_el0 = cntfrq;
         ps.cpacr_el1 = cpacr_el1;
+        ps.stats_enabled = profile::stats_enabled() as u8;
 
         Ok(machine)
     }
@@ -601,10 +628,12 @@ impl Machine {
 
     /// Flushes all cached translations and lookup tables.
     pub fn flush_jit(&mut self) {
-        let ctrl = self.ctrl_mem.as_slice_mut();
-        // SAFETY: disjoint offsets `CTRL_OFF_PRIV` vs lookup/fault tables inside `ctrl`.
-        let ps = unsafe { &mut *(ctrl.as_mut_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
-        self.jit.flush_all(ctrl, ps);
+        // SAFETY: `ctrl_mem` and `code_mem` live in `self` for the duration of the call, and the vCPU is not running.
+        let smem = unsafe { SharedMem::new(self.ctrl_mem.as_ptr(), self.code_mem.as_ptr()) };
+        // SAFETY: single vCPU in the host, so its private lookup tables may be written.
+        let pctrl = unsafe { PrivateCtrl::new(self.ctrl_mem.as_ptr()) };
+        self.jit.flush_all(smem);
+        clear_lookups(pctrl);
     }
 
     /// Drains trace events from the stub's ring buffer into the host log and returns them.
@@ -628,29 +657,55 @@ impl Machine {
                     let Some(cmd) = ExitCmd::from_u8(data) else {
                         return Err(VmmError::StubPanic(format!("unknown ExitCmd {data}")));
                     };
+                    self.stats.record(cmd, self.priv_state().exit_arg[0]);
                     match cmd {
                         ExitCmd::Translate => {
-                            let ctrl = self.ctrl_mem.as_slice_mut();
-                            // SAFETY: `CTRL_OFF_PRIV` is disjoint from lookup and fault tables inside `ctrl`.
-                            let ps = unsafe { &mut *(ctrl.as_mut_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
-                            let pc = ps.exit_arg[0];
-                            let el = ps.exit_arg[1] as u8;
-                            let mem = jit_service::SlicePhysMem {
-                                ram: self.ram_mem.as_slice(),
-                                ram_base: self.config.ram_base,
+                            let (pc, el) = {
+                                let ps = self.priv_state();
+                                (ps.exit_arg[0], ps.exit_arg[1] as u8)
                             };
-                            let (status, val) =
-                                self.jit.translate(pc, el, self.code_mem.as_slice_mut(), ctrl, &mem, ps);
+                            let regs = TransRegs::from_priv(self.priv_state());
+                            let (status, val) = {
+                                let mem = jit_service::SlicePhysMem {
+                                    ram: self.ram_mem.as_slice(),
+                                    ram_base: self.config.ram_base,
+                                };
+                                // SAFETY: `ctrl_mem` and `code_mem` live in `self` for the duration of the call.
+                                let smem = unsafe { SharedMem::new(self.ctrl_mem.as_ptr(), self.code_mem.as_ptr()) };
+                                // SAFETY: this vCPU is in an exit, so the host may write its lookup tables.
+                                let pctrl = unsafe { PrivateCtrl::new(self.ctrl_mem.as_ptr()) };
+                                let mut result = self.jit.translate(pc, el, &regs, smem, pctrl, &mem);
+                                if result == Translated::Full {
+                                    // A single vCPU in an exit can flush and retry without stopping the world.
+                                    self.jit.flush_all(smem);
+                                    clear_lookups(pctrl);
+                                    result = self.jit.translate(pc, el, &regs, smem, pctrl, &mem);
+                                }
+                                match result {
+                                    Translated::Ok(entry_va) => (TRANSLATE_OK, entry_va),
+                                    Translated::InsnAbort(fsc) => (TRANSLATE_INSN_ABORT, fsc),
+                                    Translated::Error | Translated::Full => (TRANSLATE_ERROR, 0),
+                                }
+                            };
+                            let ps = self.priv_state_mut();
                             ps.exit_res[0] = status;
                             ps.exit_res[1] = val;
                         }
                         ExitCmd::Invalidate => {
-                            let ctrl = self.ctrl_mem.as_slice_mut();
-                            // SAFETY: `CTRL_OFF_PRIV` is disjoint from lookup and fault tables inside `ctrl`.
-                            let ps = unsafe { &mut *(ctrl.as_mut_ptr().add(CTRL_OFF_PRIV).cast::<VcpuPrivState>()) };
-                            let is_all = ps.exit_arg[0] != 0;
-                            let val = ps.exit_arg[1];
-                            ps.exit_res[0] = self.jit.invalidate(is_all, val, ctrl, ps) as u64;
+                            let (is_all, val) = {
+                                let ps = self.priv_state();
+                                (ps.exit_arg[0] != 0, ps.exit_arg[1])
+                            };
+                            // SAFETY: `ctrl_mem` and `code_mem` live in `self` for the duration of the call.
+                            let smem = unsafe { SharedMem::new(self.ctrl_mem.as_ptr(), self.code_mem.as_ptr()) };
+                            let invalidated = if is_all {
+                                self.jit.drop_all(smem);
+                                true
+                            } else {
+                                self.jit.drop_page(val, smem)
+                            };
+                            // The stub then empties its lookup tables itself, which is cheaper because it knows the used entries.
+                            self.priv_state_mut().exit_res[0] = invalidated as u64;
                         }
                         ExitCmd::Mmio => {
                             let (pa, size, is_write, val, timer_mask) = {
@@ -769,6 +824,13 @@ impl Machine {
                 other => return Err(VmmError::UnexpectedExit(other)),
             }
         }
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let ps = self.priv_state();
+        profile::finish_vm(&self.jit, &self.stats, (ps.block_map_hits, ps.block_map_misses));
     }
 }
 

@@ -73,6 +73,8 @@ impl TestVm {
             trap_brk: 0,
             trap_hvc: 1,
             cntfrq_hz: 62_500_000,
+            max_vcpus: 1,
+            _pad: 0,
         };
         // SAFETY: valid config pointer.
         let vm = unsafe { luigi_vm_create(&cfg) };

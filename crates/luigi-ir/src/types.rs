@@ -403,8 +403,11 @@ named_enum! {
         Load = "load",
         /// Orders stores against later stores (`DMB ISHST`).
         Store = "store",
-        /// Orders everything (`DMB ISH`, `DSB`).
+        /// Orders everything (`DMB ISH`, and `DSB` with a single vCPU).
         Full = "full",
+        /// `DSB` with several vCPUs: like `Full`, and also waits for the invalidations that this vCPU asked others for.
+        /// The wait happens on entry to the next region, so the lifter ends the region after it.
+        Dsb = "dsb",
         /// Context synchronization (`ISB`): ends the region in the lifter.
         Isb = "isb",
     }

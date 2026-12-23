@@ -42,14 +42,32 @@ fn run_vectors(options: Options) {
     );
 }
 
+/// The tiers to test: v3 always, and v4 too when the host supports it. The tier is passed explicitly, so
+/// `LUIGI_HOST_TIER` does not hide one of them.
+fn tiers() -> Vec<HostFeatures> {
+    let mut tiers = vec![HostFeatures::v3_host()];
+    if let Ok(v4) = HostFeatures::v4_host() {
+        tiers.push(v4);
+    }
+    tiers
+}
+
+fn run_vectors_tiers(options: Options) {
+    for host in tiers() {
+        let mut o = options.clone();
+        o.codegen.host = host;
+        run_vectors(o);
+    }
+}
+
 #[test]
 fn vectors_optimized() {
-    run_vectors(Options::default());
+    run_vectors_tiers(Options::default());
 }
 
 #[test]
 fn vectors_unoptimized() {
-    run_vectors(Options {
+    run_vectors_tiers(Options {
         optimize: false,
         ..Options::default()
     });
@@ -98,7 +116,7 @@ fn vectors_without_host_crypto() {
 
 #[test]
 fn vectors_one_register() {
-    run_vectors(Options {
+    run_vectors_tiers(Options {
         codegen: Config {
             max_regs: 1,
             ..Config::default()
@@ -109,7 +127,7 @@ fn vectors_one_register() {
 
 #[test]
 fn vectors_three_registers_unoptimized() {
-    run_vectors(Options {
+    run_vectors_tiers(Options {
         optimize: false,
         codegen: Config {
             max_regs: 3,
@@ -122,7 +140,7 @@ fn vectors_three_registers_unoptimized() {
 #[test]
 fn vectors_relocatable() {
     for optimize in [true, false] {
-        run_vectors(Options {
+        run_vectors_tiers(Options {
             optimize,
             relocatable: true,
             ..Options::default()

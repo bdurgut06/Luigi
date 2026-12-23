@@ -6,12 +6,12 @@
 use std::cell::RefCell;
 use std::ffi::{CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
-use luigi_vmm::{ExternalConfig, ExternalMachine, KickHandle, VcpuState, VmmExit};
+use luigi_vmm::{ExternalConfig, ExternalVcpu, ExternalVm, KickHandle, VcpuState, VmmExit};
 
 /// Version of the C ABI described by `luigi.h`. Bump it on every incompatible change.
-pub const LUIGI_ABI_VERSION: u32 = 2;
+pub const LUIGI_ABI_VERSION: u32 = 3;
 
 /// Flag for [`luigi_mem_map`] indicating a read-only RAM/ROM region.
 pub const LUIGI_MEM_READONLY: u32 = 1 << 0;
@@ -52,20 +52,16 @@ fn catch_i32<F: FnOnce() -> Result<(), String>>(f: F) -> i32 {
     }
 }
 
-struct VmInner {
-    machine: Mutex<ExternalMachine>,
-    kick: KickHandle,
-}
-
 /// Opaque VM handle owned by the external VMM.
 pub struct LuigiVm {
-    inner: Arc<VmInner>,
+    vm: ExternalVm,
 }
 
-/// Opaque vCPU handle owned by the external VMM (single-vCPU vCPU 0 in M6).
+/// Opaque handle for one vCPU. May be called from any thread except where a function says otherwise.
 pub struct LuigiVcpu {
-    inner: Arc<VmInner>,
-    index: u32,
+    // `vcpu` is dropped before `kick` so the vCPU unregisters its kick target before the handle goes away.
+    vcpu: Mutex<ExternalVcpu>,
+    kick: KickHandle,
 }
 
 /// VM creation parameters passed to [`luigi_vm_create`].
@@ -84,6 +80,9 @@ pub struct LuigiVmConfig {
     pub trap_hvc: u8,
     /// Guest `CNTFRQ_EL0` in Hz (0 uses default 62.5 MHz).
     pub cntfrq_hz: u64,
+    /// How many vCPUs the VM may have (0 means 1, at most 64).
+    pub max_vcpus: u32,
+    pub _pad: u32,
 }
 
 /// Exit reason returned by [`luigi_vcpu_run`].
@@ -275,7 +274,8 @@ pub extern "C" fn luigi_last_error() -> *const c_char {
     LAST_ERROR.with(|slot| slot.borrow().as_ptr())
 }
 
-/// Creates a new Luigi VM instance. Returns NULL on error (details in [`luigi_last_error`]).
+/// Creates a new Luigi VM instance with `max_vcpus` vCPUs (`0` means 1, at most 64). Returns NULL on error (details
+/// in [`luigi_last_error`]). May be called from any thread.
 ///
 /// # Safety
 /// `cfg` must be either null (defaults used) or point to a valid [`LuigiVmConfig`].
@@ -299,15 +299,18 @@ pub unsafe extern "C" fn luigi_vm_create(cfg: *const LuigiVmConfig) -> *mut Luig
             if c.cntfrq_hz != 0 {
                 ext.cntfrq_hz = c.cntfrq_hz;
             }
+            if c.max_vcpus != 0 {
+                if c.max_vcpus > 64 {
+                    return Err(format!(
+                        "luigi_vm_create: max_vcpus {} out of range 1..=64",
+                        c.max_vcpus
+                    ));
+                }
+                ext.max_vcpus = c.max_vcpus as usize;
+            }
         }
-        let machine = ExternalMachine::new(ext).map_err(|e| e.to_string())?;
-        let kick = machine.kick_handle();
-        let vm = Box::new(LuigiVm {
-            inner: Arc::new(VmInner {
-                machine: Mutex::new(machine),
-                kick,
-            }),
-        });
+        let vm = ExternalVm::new(ext).map_err(|e| e.to_string())?;
+        let vm = Box::new(LuigiVm { vm });
         Ok::<*mut LuigiVm, String>(Box::into_raw(vm))
     }));
     match res {
@@ -325,6 +328,9 @@ pub unsafe extern "C" fn luigi_vm_create(cfg: *const LuigiVmConfig) -> *mut Luig
 
 /// Destroys a VM created by [`luigi_vm_create`]. Safe to call with NULL.
 ///
+/// Call it after every vCPU thread has stopped using the VM. vCPU handles created from it may still be destroyed
+/// afterwards, in any order.
+///
 /// # Safety
 /// `vm` must be null or a live pointer returned by [`luigi_vm_create`] not yet destroyed.
 #[unsafe(no_mangle)]
@@ -338,6 +344,8 @@ pub unsafe extern "C" fn luigi_vm_destroy(vm: *mut LuigiVm) {
 }
 
 /// Maps host memory `[host_va, host_va + size)` into guest physical address `guest_pa`.
+///
+/// Takes no vCPU lock and may be called from any thread; running vCPUs are stopped around the change.
 ///
 /// # Safety
 /// `vm` must be a valid handle, and `host_va` must remain mapped and valid until unmapped or destroyed.
@@ -359,13 +367,12 @@ pub unsafe extern "C" fn luigi_mem_map(
         // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
         let vm_ref = unsafe { &*vm };
         let readonly = (flags & LUIGI_MEM_READONLY) != 0;
-        let mut machine = lock_machine(&vm_ref.inner)?;
         // SAFETY: caller guarantees `host_va` remains valid for `size` bytes while mapped.
-        unsafe { machine.map_memory(guest_pa, host_va, size, readonly) }.map_err(|e| e.to_string())
+        unsafe { vm_ref.vm.map_memory(guest_pa, host_va, size, readonly) }.map_err(|e| e.to_string())
     })
 }
 
-/// Unmaps a previously mapped guest physical memory region.
+/// Unmaps a previously mapped guest physical memory region. Takes no vCPU lock and may be called from any thread.
 ///
 /// # Safety
 /// `vm` must be a valid handle returned by [`luigi_vm_create`].
@@ -377,25 +384,24 @@ pub unsafe extern "C" fn luigi_mem_unmap(vm: *mut LuigiVm, guest_pa: u64, size: 
         }
         // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
         let vm_ref = unsafe { &*vm };
-        let mut machine = lock_machine(&vm_ref.inner)?;
-        machine.unmap_memory(guest_pa, size).map_err(|e| e.to_string())
+        vm_ref.vm.unmap_memory(guest_pa, size).map_err(|e| e.to_string())
     })
 }
 
-/// Locks the machine, kicking the vCPU out of [`luigi_vcpu_run`] if it is running.
-fn lock_machine(inner: &VmInner) -> Result<MutexGuard<'_, ExternalMachine>, String> {
-    match inner.machine.try_lock() {
+/// Locks a vCPU, kicking it out of [`luigi_vcpu_run`] first if another thread is running it.
+fn lock_vcpu(vcpu: &LuigiVcpu) -> Result<MutexGuard<'_, ExternalVcpu>, String> {
+    match vcpu.vcpu.try_lock() {
         Ok(g) => Ok(g),
         Err(TryLockError::WouldBlock) => {
-            inner.kick.kick();
-            inner.machine.lock().map_err(|_| "vm mutex poisoned".to_string())
+            vcpu.kick.kick();
+            vcpu.vcpu.lock().map_err(|_| "vcpu mutex poisoned".to_string())
         }
-        Err(TryLockError::Poisoned(_)) => Err("vm mutex poisoned".to_string()),
+        Err(TryLockError::Poisoned(_)) => Err("vcpu mutex poisoned".to_string()),
     }
 }
 
 /// Starts (`enable = true`) or stops tracking guest writes to a region previously mapped with [`luigi_mem_map`].
-/// `guest_pa` and `size` must match the mapping exactly.
+/// `guest_pa` and `size` must match the mapping exactly. May be called from any thread; takes no vCPU lock.
 ///
 /// # Safety
 /// `vm` must be a valid handle returned by [`luigi_vm_create`].
@@ -407,7 +413,8 @@ pub unsafe extern "C" fn luigi_mem_set_dirty_log(vm: *mut LuigiVm, guest_pa: u64
         }
         // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
         let vm_ref = unsafe { &*vm };
-        lock_machine(&vm_ref.inner)?
+        vm_ref
+            .vm
             .set_dirty_log(guest_pa, size, enable)
             .map_err(|e| e.to_string())
     })
@@ -416,7 +423,7 @@ pub unsafe extern "C" fn luigi_mem_set_dirty_log(vm: *mut LuigiVm, guest_pa: u64
 /// Fetches and clears the dirty bitmap of a mapped region that has dirty tracking enabled.
 ///
 /// `bitmap` receives one bit per 4 KiB page (bit `n % 64` of word `n / 64` is page `n`) and must hold `words` words,
-/// at least `size / 4096` bits.
+/// at least `size / 4096` bits. May be called from any thread; takes no vCPU lock.
 ///
 /// # Safety
 /// `vm` must be a valid handle returned by [`luigi_vm_create`], and `bitmap` must be writable for `words` words.
@@ -436,14 +443,16 @@ pub unsafe extern "C" fn luigi_mem_get_dirty_log(
         let vm_ref = unsafe { &*vm };
         // SAFETY: checked non-null; caller guarantees `words` writable words.
         let bitmap = unsafe { std::slice::from_raw_parts_mut(bitmap, words) };
-        lock_machine(&vm_ref.inner)?
+        vm_ref
+            .vm
             .get_dirty_log(guest_pa, size, bitmap)
             .map_err(|e| e.to_string())
     })
 }
 
 /// Freezes (`running = false`) or resumes the guest counter and timers, so that guest time stands still while the
-/// VMM has the machine paused. Call it only while no vCPU is inside [`luigi_vcpu_run`]. The counter starts running.
+/// VMM has the machine paused. Call it only while no vCPU is inside [`luigi_vcpu_run`]; it takes no vCPU lock. May
+/// be called from any thread. The counter starts running.
 ///
 /// # Safety
 /// `vm` must be a valid handle returned by [`luigi_vm_create`].
@@ -455,12 +464,13 @@ pub unsafe extern "C" fn luigi_vm_set_clock_running(vm: *mut LuigiVm, running: b
         }
         // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
         let vm_ref = unsafe { &*vm };
-        lock_machine(&vm_ref.inner)?.set_clock_running(running);
+        vm_ref.vm.set_clock_running(running);
         Ok(())
     })
 }
 
-/// Creates a vCPU handle for `index` (only `index == 0` is supported in M6).
+/// Creates a vCPU handle for `index`, which must be below `max_vcpus` and not created before. Each index can be
+/// created once; errors are reported through [`luigi_last_error`] and return NULL. May be called from any thread.
 ///
 /// # Safety
 /// `vm` must be a valid handle returned by [`luigi_vm_create`].
@@ -471,14 +481,16 @@ pub unsafe extern "C" fn luigi_vcpu_create(vm: *mut LuigiVm, index: u32) -> *mut
         if vm.is_null() {
             return Err("luigi_vcpu_create: null vm".into());
         }
-        if index != 0 {
-            return Err(format!("luigi_vcpu_create: only vcpu 0 supported (got {index})"));
-        }
         // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
         let vm_ref = unsafe { &*vm };
+        let vcpu = vm_ref
+            .vm
+            .create_vcpu(index as usize)
+            .map_err(|e| format!("luigi_vcpu_create: {e}"))?;
+        let kick = vcpu.kick_handle();
         let vcpu = Box::new(LuigiVcpu {
-            inner: Arc::clone(&vm_ref.inner),
-            index,
+            vcpu: Mutex::new(vcpu),
+            kick,
         });
         Ok::<*mut LuigiVcpu, String>(Box::into_raw(vcpu))
     }));
@@ -495,7 +507,8 @@ pub unsafe extern "C" fn luigi_vcpu_create(vm: *mut LuigiVm, index: u32) -> *mut
     }
 }
 
-/// Destroys a vCPU handle created by [`luigi_vcpu_create`]. Safe to call with NULL.
+/// Destroys a vCPU handle created by [`luigi_vcpu_create`]. Safe to call with NULL. Call it after this vCPU's
+/// `luigi_vcpu_run` has returned. Handles may be destroyed in any order, also after [`luigi_vm_destroy`].
 ///
 /// # Safety
 /// `vcpu` must be null or a live pointer returned by [`luigi_vcpu_create`] not yet destroyed.
@@ -504,13 +517,14 @@ pub unsafe extern "C" fn luigi_vcpu_destroy(vcpu: *mut LuigiVcpu) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !vcpu.is_null() {
             // SAFETY: caller transfers ownership of a live `LuigiVcpu` pointer back to Rust.
-            let _v = unsafe { Box::from_raw(vcpu) };
-            let _ = _v.index;
+            drop(unsafe { Box::from_raw(vcpu) });
         }
     }));
 }
 
-/// Runs the vCPU until QEMU must service an exit, writing the details to `out_exit`.
+/// Runs the vCPU until QEMU must service an exit, writing the details to `out_exit`. Must be called by the single
+/// thread that drives this vCPU, and not concurrently with another call on the same handle. Different vCPUs may run
+/// on different threads at the same time. Locks only this vCPU.
 ///
 /// # Safety
 /// `vcpu` and `out_exit` must be valid non-null pointers.
@@ -522,12 +536,8 @@ pub unsafe extern "C" fn luigi_vcpu_run(vcpu: *mut LuigiVcpu, out_exit: *mut Lui
         }
         // SAFETY: checked non-null; caller guarantees valid `LuigiVcpu`.
         let vcpu_ref = unsafe { &*vcpu };
-        let mut machine = vcpu_ref
-            .inner
-            .machine
-            .lock()
-            .map_err(|_| "vm mutex poisoned".to_string())?;
-        let exit = match machine.run_until_exit() {
+        let mut vcpu_state = vcpu_ref.vcpu.lock().map_err(|_| "vcpu mutex poisoned".to_string())?;
+        let exit = match vcpu_state.run_until_exit() {
             Ok(e) => e,
             Err(err) => {
                 // SAFETY: checked non-null writable `out_exit`.
@@ -614,7 +624,8 @@ pub unsafe extern "C" fn luigi_vcpu_run(vcpu: *mut LuigiVcpu, out_exit: *mut Lui
     })
 }
 
-/// Supplies the result value for the pending MMIO read, sysreg read, or PSCI exit (0 = resume, 1 = stop).
+/// Supplies the result value for the pending MMIO read, sysreg read, or PSCI exit (0 = resume, 1 = stop). Call it
+/// on the vCPU's own thread between two [`luigi_vcpu_run`] calls.
 ///
 /// # Safety
 /// `vcpu` must be a valid non-null handle.
@@ -626,12 +637,8 @@ pub unsafe extern "C" fn luigi_vcpu_complete_exit(vcpu: *mut LuigiVcpu, value: u
         }
         // SAFETY: checked non-null.
         let vcpu_ref = unsafe { &*vcpu };
-        let mut machine = vcpu_ref
-            .inner
-            .machine
-            .lock()
-            .map_err(|_| "vm mutex poisoned".to_string())?;
-        machine.complete_exit(value);
+        let mut vcpu_state = vcpu_ref.vcpu.lock().map_err(|_| "vcpu mutex poisoned".to_string())?;
+        vcpu_state.complete_exit(value);
         Ok(())
     })
 }
@@ -639,7 +646,7 @@ pub unsafe extern "C" fn luigi_vcpu_complete_exit(vcpu: *mut LuigiVcpu, value: u
 /// Refuses the pending exit instead of completing it, so the guest takes an exception on that instruction:
 /// a synchronous external abort for MMIO, a synchronous exception with `ESR_EL1 = esr` for a system register access
 /// (`esr = 0` means Undefined Instruction), and Undefined Instruction for a PSCI exit. `esr` is only used for
-/// system registers.
+/// system registers. Call it on the vCPU's own thread between two [`luigi_vcpu_run`] calls.
 ///
 /// # Safety
 /// `vcpu` must be a valid non-null handle.
@@ -651,12 +658,8 @@ pub unsafe extern "C" fn luigi_vcpu_fail_exit(vcpu: *mut LuigiVcpu, esr: u64) ->
         }
         // SAFETY: checked non-null.
         let vcpu_ref = unsafe { &*vcpu };
-        let mut machine = vcpu_ref
-            .inner
-            .machine
-            .lock()
-            .map_err(|_| "vm mutex poisoned".to_string())?;
-        machine.fail_exit(esr).map_err(|e| e.to_string())
+        let mut vcpu_state = vcpu_ref.vcpu.lock().map_err(|_| "vcpu mutex poisoned".to_string())?;
+        vcpu_state.fail_exit(esr).map_err(|e| e.to_string())
     })
 }
 
@@ -666,6 +669,9 @@ pub unsafe extern "C" fn luigi_vcpu_fail_exit(vcpu: *mut LuigiVcpu, esr: u64) ->
 /// reset, or before the first run. Other exits happen in the middle of an instruction (and MMIO in the middle of a
 /// translated block), so complete them, call [`luigi_vcpu_kick`] and run until the `Kick` exit first. The same
 /// applies to [`luigi_vcpu_set_state`]. At a PSCI exit the general-purpose registers are up to date as well.
+///
+/// May be called on the vCPU's own thread between runs, or from another thread while it is stopped. If the vCPU is
+/// running in another thread, this kicks it and waits for [`luigi_vcpu_run`] to return.
 ///
 /// # Safety
 /// `vcpu` and `out_state` must be valid non-null pointers.
@@ -677,19 +683,16 @@ pub unsafe extern "C" fn luigi_vcpu_get_state(vcpu: *mut LuigiVcpu, out_state: *
         }
         // SAFETY: checked non-null.
         let vcpu_ref = unsafe { &*vcpu };
-        let machine = vcpu_ref
-            .inner
-            .machine
-            .lock()
-            .map_err(|_| "vm mutex poisoned".to_string())?;
-        let state = LuigiVcpuState::from(machine.get_vcpu_state());
+        let vcpu_state = lock_vcpu(vcpu_ref)?;
+        let state = LuigiVcpuState::from(vcpu_state.get_vcpu_state());
         // SAFETY: checked non-null writable `out_state`.
         unsafe { *out_state = state };
         Ok(())
     })
 }
 
-/// Writes architectural arm64 vCPU state from `state` into Luigi.
+/// Writes architectural arm64 vCPU state from `state` into Luigi. Call it on the vCPU's own thread between runs, or
+/// from another thread while it is stopped; a running vCPU is kicked and waited for like [`luigi_vcpu_get_state`].
 ///
 /// # Safety
 /// `vcpu` and `state` must be valid non-null pointers.
@@ -703,17 +706,14 @@ pub unsafe extern "C" fn luigi_vcpu_set_state(vcpu: *mut LuigiVcpu, state: *cons
         let vcpu_ref = unsafe { &*vcpu };
         // SAFETY: checked non-null readable `state`.
         let rust_state = VcpuState::from(unsafe { *state });
-        let mut machine = vcpu_ref
-            .inner
-            .machine
-            .lock()
-            .map_err(|_| "vm mutex poisoned".to_string())?;
-        machine.set_vcpu_state(&rust_state);
+        let mut vcpu_state = lock_vcpu(vcpu_ref)?;
+        vcpu_state.set_vcpu_state(&rust_state);
         Ok(())
     })
 }
 
-/// Resets vCPU state and restarts the in-VM stub cleanly.
+/// Resets vCPU state and restarts the in-VM stub cleanly. Call it on the vCPU's own thread between runs, or from
+/// another thread while it is stopped; a running vCPU is kicked and waited for like [`luigi_vcpu_get_state`].
 ///
 /// # Safety
 /// `vcpu` must be a valid non-null handle.
@@ -725,16 +725,13 @@ pub unsafe extern "C" fn luigi_vcpu_reset(vcpu: *mut LuigiVcpu) -> i32 {
         }
         // SAFETY: checked non-null.
         let vcpu_ref = unsafe { &*vcpu };
-        let mut machine = vcpu_ref
-            .inner
-            .machine
-            .lock()
-            .map_err(|_| "vm mutex poisoned".to_string())?;
-        machine.reset_vcpu().map_err(|e| e.to_string())
+        let mut vcpu_state = lock_vcpu(vcpu_ref)?;
+        vcpu_state.reset_vcpu().map_err(|e| e.to_string())
     })
 }
 
-/// Updates the vCPU's external IRQ and FIQ lines atomically (safe to call from any thread).
+/// Updates the vCPU's external IRQ and FIQ lines atomically. May be called from any thread; it never waits for the
+/// vCPU to stop.
 ///
 /// # Safety
 /// `vcpu` must be a valid non-null handle.
@@ -744,12 +741,12 @@ pub unsafe extern "C" fn luigi_vcpu_set_irq(vcpu: *mut LuigiVcpu, irq: bool, fiq
         if !vcpu.is_null() {
             // SAFETY: checked non-null.
             let vcpu_ref = unsafe { &*vcpu };
-            vcpu_ref.inner.kick.set_irq_lines(irq, fiq, 0);
+            vcpu_ref.kick.set_irq_lines(irq, fiq, 0);
         }
     }));
 }
 
-/// Interrupts a running [`luigi_vcpu_run`] from any thread (safe to call from any thread).
+/// Interrupts a running [`luigi_vcpu_run`] from any thread. It never waits for the vCPU to stop.
 ///
 /// # Safety
 /// `vcpu` must be a valid non-null handle.
@@ -759,13 +756,16 @@ pub unsafe extern "C" fn luigi_vcpu_kick(vcpu: *mut LuigiVcpu) {
         if !vcpu.is_null() {
             // SAFETY: checked non-null.
             let vcpu_ref = unsafe { &*vcpu };
-            vcpu_ref.inner.kick.kick();
+            vcpu_ref.kick.kick();
         }
     }));
 }
 
 /// Returns the asserted timer PPI bitmask (bit 0 = virtual PPI 27, bit 1 = physical PPI 30) and writes the earliest
 /// remaining timer delay in nanoseconds (`u64::MAX` if no timer is armed) to `out_wait_ns` (if non-null).
+///
+/// May be called from any thread. If the vCPU is busy running, it kicks it and returns [`LUIGI_TIMER_STATE_BUSY`]
+/// instead of waiting.
 ///
 /// # Safety
 /// `vcpu` must be a valid non-null handle; `out_wait_ns` must be null or writable.
@@ -777,15 +777,15 @@ pub unsafe extern "C" fn luigi_vcpu_timer_state(vcpu: *mut LuigiVcpu, out_wait_n
         }
         // SAFETY: checked non-null.
         let vcpu_ref = unsafe { &*vcpu };
-        let machine = match vcpu_ref.inner.machine.try_lock() {
+        let vcpu_state = match vcpu_ref.vcpu.try_lock() {
             Ok(g) => g,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                vcpu_ref.inner.kick.kick();
+            Err(TryLockError::WouldBlock) => {
+                vcpu_ref.kick.kick();
                 return (LUIGI_TIMER_STATE_BUSY, 1_000_000);
             }
-            Err(std::sync::TryLockError::Poisoned(_)) => return (0u64, u64::MAX),
+            Err(TryLockError::Poisoned(_)) => return (0u64, u64::MAX),
         };
-        machine.timer_state()
+        vcpu_state.timer_state()
     }));
     let (mask, wait_ns) = res.unwrap_or((0, u64::MAX));
     if !out_wait_ns.is_null() {

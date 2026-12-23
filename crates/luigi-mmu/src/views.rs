@@ -23,9 +23,23 @@ pub const USER_TBI_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
 pub const STUB_VA_BASE: u64 = 0xFFFF_8000_0000_0000;
 pub const STUB_SIZE: usize = 16 << 20;
 
-/// Control memory: context block, stacks, lookup tables, priv state, fault table, PT pool, block map (128 MiB).
+/// Control memory: context block, stacks, lookup tables, priv state, fault table, PT pool, block map (352 MiB).
 pub const CTRL_VA_BASE: u64 = 0xFFFF_8000_0100_0000;
-pub const CTRL_SIZE: usize = 128 << 20;
+pub const CTRL_SIZE: usize = 352 << 20;
+
+const _: () = {
+    assert!(CTRL_OFF_SHARED + CTRL_SHARED_SIZE <= CTRL_SIZE);
+    assert!(CTRL_OFF_BLOCK_MAP + crate::proto::BLOCK_MAP_SIZE <= CTRL_OFF_SHARED);
+    assert!(CTRL_VA_BASE + CTRL_SIZE as u64 <= CODE_EL1_VA_BASE);
+    assert!(CODE_EL1_VA_BASE + CODE_EL1_SIZE as u64 <= CODE_EL0_VA_BASE);
+    assert!(CODE_EL0_VA_BASE + CODE_EL0_SIZE as u64 <= CODE_RW_VA_BASE);
+    assert!(EL0_LOOKUP_RW_VA + CTRL_LOOKUP_SIZE as u64 <= CTX_ALIAS_VA_BASE);
+    assert!(PROFILE_VA_BASE + PROFILE_SIZE as u64 <= PHYSMAP_VA_BASE);
+    assert!(CTRL_GPA_BASE + CTRL_SIZE as u64 <= CODE_GPA_BASE);
+    assert!(CODE_GPA_BASE + CODE_RW_SIZE as u64 <= PROFILE_GPA_BASE);
+    assert!(PROFILE_GPA_BASE + PROFILE_SIZE as u64 <= RAM_GPA_BASE);
+    assert!((STUB_SIZE + CTRL_SIZE) as u64 <= VCPU_GPA_STRIDE);
+};
 
 // Fixed offsets inside `CTRL_VA_BASE`.
 /// `VcpuContext` (4 KiB, `U=1, R/W=1, NX=1`).
@@ -34,40 +48,52 @@ pub const CTRL_CTX_SIZE: usize = 0x1000;
 /// EL0 spill stack (4 KiB, `U=1, R/W=1, NX=1`).
 pub const CTRL_OFF_EL0_STACK: usize = 0x0000_1000;
 pub const CTRL_EL0_STACK_SIZE: usize = 0x1000;
-/// EL0 indirect-branch lookup table (64 KiB, `U=1, R/W=0, NX=1`).
+/// Entries (guest PC, host address) of each indirect-branch lookup table; the same as `luigi_x86::abi::LOOKUP_ENTRIES`.
+pub const LOOKUP_ENTRIES: usize = 1 << 15;
+/// EL0 indirect-branch lookup table (512 KiB, `U=1, R/W=0, NX=1`).
 pub const CTRL_OFF_EL0_LOOKUP: usize = 0x0000_2000;
-pub const CTRL_LOOKUP_SIZE: usize = 4096 * 16; // 64 KiB
+pub const CTRL_LOOKUP_SIZE: usize = LOOKUP_ENTRIES * 16;
 /// `VcpuPrivState` (16 KiB, `U=0, R/W=1, NX=1`).
-pub const CTRL_OFF_PRIV: usize = 0x0001_2000;
+pub const CTRL_OFF_PRIV: usize = CTRL_OFF_EL0_LOOKUP + CTRL_LOOKUP_SIZE;
 pub const CTRL_PRIV_SIZE: usize = 0x4000;
-/// EL1 indirect-branch lookup table (64 KiB, `U=0, R/W=1, NX=1`).
-pub const CTRL_OFF_EL1_LOOKUP: usize = 0x0001_6000;
+/// EL1 indirect-branch lookup table (512 KiB, `U=0, R/W=1, NX=1`).
+pub const CTRL_OFF_EL1_LOOKUP: usize = CTRL_OFF_PRIV + CTRL_PRIV_SIZE;
 /// `LDTR`/`STTR` software TLB (4 KiB, `U=0, R/W=1, NX=1`).
-pub const CTRL_OFF_SOFT_TLB: usize = 0x0002_6000;
+pub const CTRL_OFF_SOFT_TLB: usize = CTRL_OFF_EL1_LOOKUP + CTRL_LOOKUP_SIZE;
 pub const CTRL_SOFT_TLB_SIZE: usize = 256 * 16; // 4 KiB
 /// GDT + TSS (4 KiB, `U=0, R/W=1, NX=1`).
-pub const CTRL_OFF_GDT: usize = 0x0002_7000;
+pub const CTRL_OFF_GDT: usize = CTRL_OFF_SOFT_TLB + CTRL_SOFT_TLB_SIZE;
 /// IDT (4 KiB, `U=0, R/W=1, NX=1`).
-pub const CTRL_OFF_IDT: usize = 0x0002_8000;
+pub const CTRL_OFF_IDT: usize = CTRL_OFF_GDT + 0x1000;
 /// Ring-0 stub stack (64 KiB, `U=0, R/W=1, NX=1`).
-pub const CTRL_OFF_STUB_STACK: usize = 0x0002_9000;
+pub const CTRL_OFF_STUB_STACK: usize = CTRL_OFF_IDT + 0x1000;
 pub const CTRL_STUB_STACK_SIZE: usize = 0x1_0000;
 /// `#PF` IST1 stack (32 KiB, `U=0, R/W=1, NX=1`).
-pub const CTRL_OFF_IST1_STACK: usize = 0x0003_9000;
+pub const CTRL_OFF_IST1_STACK: usize = CTRL_OFF_STUB_STACK + CTRL_STUB_STACK_SIZE;
 pub const CTRL_IST_STACK_SIZE: usize = 0x8000;
 /// `#GP`/`#DF` IST2 stack (32 KiB, `U=0, R/W=1, NX=1`).
-pub const CTRL_OFF_IST2_STACK: usize = 0x0004_1000;
-/// Fault metadata table (64 MiB, `U=0, R/W=1, NX=1`), split into EL0 and EL1 halves. A full half flushes all
-/// translations, so each is sized to fill up no earlier than its code cache (one entry per 115 to 160 bytes of code).
-pub const CTRL_OFF_FAULT_TABLE: usize = 0x0004_9000;
-pub const CTRL_FAULT_TABLE_SIZE: usize = 64 << 20;
+pub const CTRL_OFF_IST2_STACK: usize = CTRL_OFF_IST1_STACK + CTRL_IST_STACK_SIZE;
+/// Fault metadata table (256 MiB, `U=0, R/W=1, NX=1`), split into EL0 and EL1 halves. A full half flushes all
+/// translations, so each is sized to fill up no earlier than its code cache (one entry per 140 to 200 bytes of code).
+pub const CTRL_OFF_FAULT_TABLE: usize = CTRL_OFF_IST2_STACK + CTRL_IST_STACK_SIZE;
+pub const CTRL_FAULT_TABLE_SIZE: usize = 256 << 20;
 /// Size of each per-EL half of the fault metadata table.
 pub const CTRL_FAULT_HALF_SIZE: usize = CTRL_FAULT_TABLE_SIZE / 2;
 /// Page-table pool (28 MiB, `U=0, R/W=1, NX=1`).
 pub const CTRL_OFF_PT_POOL: usize = CTRL_OFF_FAULT_TABLE + CTRL_FAULT_TABLE_SIZE;
 pub const CTRL_PT_POOL_SIZE: usize = 28 << 20;
-/// Direct-mapped shared block map (12 MiB, `U=0, R/W=1, NX=1`), right after the PT pool.
+/// Direct-mapped shared block map (48 MiB, `U=0, R/W=1, NX=1`), right after the PT pool.
 pub const CTRL_OFF_BLOCK_MAP: usize = CTRL_OFF_PT_POOL + CTRL_PT_POOL_SIZE;
+/// [`crate::proto::SharedState`] (2 MiB, `U=0, R/W=1, NX=1`), right after the block map.
+pub const CTRL_OFF_SHARED: usize = CTRL_OFF_BLOCK_MAP + (48 << 20);
+pub const CTRL_SHARED_SIZE: usize = 2 << 20;
+
+/// Whether the control page at `off` is one copy that all vCPUs map (`docs/smp.md`). Every other control page exists
+/// once per vCPU, at the same virtual address.
+#[inline]
+pub const fn ctrl_page_is_shared(off: usize) -> bool {
+    (off >= CTRL_OFF_FAULT_TABLE && off < CTRL_OFF_PT_POOL) || off >= CTRL_OFF_BLOCK_MAP
+}
 
 /// Convenience virtual addresses for control regions.
 pub const CTX_VA: u64 = CTRL_VA_BASE + CTRL_OFF_CTX as u64;
@@ -81,19 +107,23 @@ pub const SOFT_TLB_VA: u64 = CTRL_VA_BASE + CTRL_OFF_SOFT_TLB as u64;
 pub const GDT_VA: u64 = CTRL_VA_BASE + CTRL_OFF_GDT as u64;
 pub const IDT_VA: u64 = CTRL_VA_BASE + CTRL_OFF_IDT as u64;
 pub const STUB_STACK_TOP_VA: u64 = CTRL_VA_BASE + (CTRL_OFF_STUB_STACK + CTRL_STUB_STACK_SIZE) as u64;
+/// `rsp` for starting the stub's `_start`: a function expects `rsp % 16 == 8` at its first instruction, because a `call`
+/// has pushed the return address. Translated blocks rely on their frame being 16-byte aligned.
+pub const STUB_ENTRY_RSP: u64 = STUB_STACK_TOP_VA - 8;
 pub const IST1_STACK_TOP_VA: u64 = CTRL_VA_BASE + (CTRL_OFF_IST1_STACK + CTRL_IST_STACK_SIZE) as u64;
 pub const IST2_STACK_TOP_VA: u64 = CTRL_VA_BASE + (CTRL_OFF_IST2_STACK + CTRL_IST_STACK_SIZE) as u64;
 pub const FAULT_TABLE_VA: u64 = CTRL_VA_BASE + CTRL_OFF_FAULT_TABLE as u64;
 pub const PT_POOL_VA: u64 = CTRL_VA_BASE + CTRL_OFF_PT_POOL as u64;
 pub const BLOCK_MAP_VA: u64 = CTRL_VA_BASE + CTRL_OFF_BLOCK_MAP as u64;
+pub const SHARED_VA: u64 = CTRL_VA_BASE + CTRL_OFF_SHARED as u64;
 
-/// Translated EL1 code cache (32 MiB, `U=0, R/W=0, NX=0`).
-pub const CODE_EL1_VA_BASE: u64 = 0xFFFF_8000_1000_0000;
-pub const CODE_EL1_SIZE: usize = 32 << 20;
+/// Translated EL1 code cache (64 MiB, `U=0, R/W=0, NX=0`).
+pub const CODE_EL1_VA_BASE: u64 = 0xFFFF_8000_1800_0000;
+pub const CODE_EL1_SIZE: usize = 64 << 20;
 
-/// Translated EL0 code cache (128 MiB, `U=1, R/W=0, NX=0`).
+/// Translated EL0 code cache (512 MiB, `U=1, R/W=0, NX=0`).
 pub const CODE_EL0_VA_BASE: u64 = 0xFFFF_8000_2000_0000;
-pub const CODE_EL0_SIZE: usize = 128 << 20;
+pub const CODE_EL0_SIZE: usize = 512 << 20;
 
 /// Offset in `CODE_EL0_VA_BASE` holding the 4-byte `syscall; ud2` ring-3 epilogue.
 pub const EL0_EPILOGUE_OFFSET: u64 = 0;
@@ -104,12 +134,28 @@ pub const EL0_HELPER_VA: u64 = CODE_EL0_VA_BASE + EL0_HELPER_OFFSET;
 /// Offset in `CODE_EL0_VA_BASE` where translated EL0 blocks start.
 pub const CODE_EL0_ALLOC_START: usize = 32;
 
-/// Supervisor-only writable alias of both code caches (`[0..32M)` = EL1, `[32M..160M)` = EL0).
-pub const CODE_RW_VA_BASE: u64 = 0xFFFF_8000_3000_0000;
+/// Supervisor-only writable alias of both code caches (`[0..64M)` = EL1, `[64M..576M)` = EL0).
+pub const CODE_RW_VA_BASE: u64 = 0xFFFF_8000_4000_0000;
 pub const CODE_RW_SIZE: usize = CODE_EL1_SIZE + CODE_EL0_SIZE;
 
 /// Supervisor-only writable alias of `EL0_LOOKUP_VA` (`U=0, R/W=1, NX=1`) so ring-3 EL0 stays RO.
 pub const EL0_LOOKUP_RW_VA: u64 = CODE_RW_VA_BASE + CODE_RW_SIZE as u64;
+
+/// Supervisor-only writable alias of the context page of every vCPU, 4 KiB each, indexed by vCPU number. A vCPU sets
+/// `pending` of another one through it.
+pub const CTX_ALIAS_VA_BASE: u64 = 0xFFFF_8000_6800_0000;
+
+/// Profiling counter region (16 MiB, `U=1, R/W=1, NX=1`), mapped only when `LUIGI_BLOCK_PROFILE` is set.
+///
+/// Holds 2 M 8-byte per-block counters. It sits in the free part of the window between the control aliases and the
+/// physmap.
+pub const PROFILE_VA_BASE: u64 = 0xFFFF_8000_6C00_0000;
+pub const PROFILE_SIZE: usize = 16 << 20;
+
+/// x86 GPA of the profiling counter region.
+pub const PROFILE_GPA_BASE: u64 = 0x0000_0000_4800_0000;
+/// KVM memslot of the profiling counter region, above the slots of the vCPUs' private memory (128 to 255 for 64 vCPUs).
+pub const PROFILE_KVM_SLOT: u32 = 300;
 
 /// Linear map of guest physical RAM inside the window (up to 120 GiB, `U=0, R/W=1, NX=1`).
 pub const PHYSMAP_VA_BASE: u64 = 0xFFFF_8001_0000_0000;
@@ -118,9 +164,34 @@ pub const PHYSMAP_MAX_SIZE: u64 = WINDOW_END - PHYSMAP_VA_BASE;
 /// x86 guest physical addresses (GPAs) for the KVM memslots.
 pub const STUB_GPA_BASE: u64 = 0x0000_0000_0000_0000;
 pub const CTRL_GPA_BASE: u64 = 0x0000_0000_0100_0000;
-pub const CODE_GPA_BASE: u64 = 0x0000_0000_1000_0000;
+pub const CODE_GPA_BASE: u64 = 0x0000_0000_2000_0000;
 /// `x86_gpa = RAM_GPA_BASE + arm_pa`.
 pub const RAM_GPA_BASE: u64 = 0x0000_0001_0000_0000;
+
+/// Private memory of vCPU `n > 0`: `VCPU_GPA_BASE + n * VCPU_GPA_STRIDE`. It is above all guest RAM, whose highest
+/// x86 GPA is `RAM_GPA_BASE + PHYSMAP_MAX_SIZE`.
+pub const VCPU_GPA_BASE: u64 = 0x0000_0020_0000_0000;
+pub const VCPU_GPA_STRIDE: u64 = 512 << 20;
+
+/// x86 GPA of the stub image of a vCPU.
+#[inline]
+pub const fn stub_gpa(vcpu: usize) -> u64 {
+    if vcpu == 0 {
+        STUB_GPA_BASE
+    } else {
+        VCPU_GPA_BASE + vcpu as u64 * VCPU_GPA_STRIDE
+    }
+}
+
+/// x86 GPA of the control memory of a vCPU. Shared control pages ([`ctrl_page_is_shared`]) are in that of vCPU 0.
+#[inline]
+pub const fn ctrl_gpa(vcpu: usize) -> u64 {
+    if vcpu == 0 {
+        CTRL_GPA_BASE
+    } else {
+        stub_gpa(vcpu) + STUB_SIZE as u64
+    }
+}
 
 /// Returns true if `addr` is canonical under 4-level x86-64 paging (bits 63:47 all equal).
 #[inline]
@@ -157,6 +228,25 @@ pub const fn kernel_va_to_x86_raw(va: u64) -> u64 {
 #[inline]
 pub const fn kernel_x86_to_va(x86: u64) -> u64 {
     x86.wrapping_sub(KERNEL_GS_BASE)
+}
+
+/// `r14` while translated EL0 code runs: `-2^48`, which turns the VAs `[2^47, 2^48)` into canonical `gs:` offsets.
+///
+/// Blocks for ordinary processes access memory as `gs:[base + r14 + disp]`. That is only safe on a CPU that checks the
+/// `gs:` *offset* for being canonical: the VAs whose linear address lies in the window, `[2^47 - WINDOW_SIZE, 2^47)`,
+/// have a non-canonical offset. The stub probes for the check before it uses this form.
+pub const USER_HIGH_BASE: u64 = 0u64.wrapping_sub(1 << 48);
+
+/// Raw `gs:` offset of the direct form, `va + USER_HIGH_BASE`.
+#[inline]
+pub const fn user_va_to_direct_offset(va: u64) -> u64 {
+    va.wrapping_add(USER_HIGH_BASE)
+}
+
+/// Whether the direct form of the user view reaches `va` without a fault. All other valid VAs still work, on the slow path.
+#[inline]
+pub const fn user_va_is_direct(va: u64) -> bool {
+    va >= 1 << 47 && va < 1 << 48
 }
 
 /// User-view x86 `gs:` offset for an arm64 VA: `((va & USER_TBI_MASK) ^ 2^47) - 2^47 (mod 2^64)`.
@@ -239,7 +329,10 @@ mod tests {
         for w in ranges.windows(2) {
             assert!(w[0].0 + w[0].1 <= w[1].0, "overlap: {w:x?}");
         }
-        const { assert!(CTRL_OFF_PT_POOL + CTRL_PT_POOL_SIZE <= CTRL_SIZE) };
+        const { assert!(CTRL_OFF_SHARED + CTRL_SHARED_SIZE <= CTRL_SIZE) };
+        const { assert!(EL0_LOOKUP_RW_VA + CTRL_LOOKUP_SIZE as u64 <= CTX_ALIAS_VA_BASE) };
+        const { assert!(RAM_GPA_BASE + PHYSMAP_MAX_SIZE <= VCPU_GPA_BASE) };
+        const { assert!((STUB_SIZE + CTRL_SIZE) as u64 <= VCPU_GPA_STRIDE) };
         assert_eq!(KERNEL_GS_BASE, 0x0000_8020_0000_0000);
         assert_eq!(USER_GS_BASE, 0x0000_0020_0000_0000);
         assert_eq!(WINDOW_BASE >> 39 & 0x1FF, 256);
@@ -267,6 +360,45 @@ mod tests {
                                 "WINDOW BREACH: va={va:#018x} -> x86={x86:#018x}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_form_never_reaches_the_window_with_a_canonical_offset() {
+        // The CPU raises #GP unless both the offset and the linear address are canonical.
+        let canonical_everywhere = |va: u64| {
+            let offset = user_va_to_direct_offset(va);
+            let x86 = offset.wrapping_add(USER_GS_BASE);
+            (is_canonical(offset) && is_canonical(x86)).then_some(x86)
+        };
+        for top in 0..=0xFFFFu64 {
+            // Every 128 GiB slice for the interesting tops, the slices around bit 47 for the others.
+            let slices: &[u64] = if matches!(top, 0..=2 | 0x7F | 0x80 | 0xFF | 0x100 | 0xFF00 | 0xFFFE | 0xFFFF) {
+                &core::array::from_fn::<u64, 2048, _>(|i| i as u64)
+            } else {
+                &[0, 1, 1022, 1023, 1024, 1025, 2046, 2047]
+            };
+            for &slice in slices {
+                for off in [0, 1, 0xFFF, 0x100_1000, (1 << 37) - 8, (1 << 37) - 1] {
+                    let va = (top << 48) | (slice << 37) | off;
+                    let reached = canonical_everywhere(va);
+                    if let Some(x86) = reached {
+                        assert!(!in_window(x86), "WINDOW BREACH: va={va:#018x} -> x86={x86:#018x}");
+                    }
+                    if user_va_is_direct(va) {
+                        // Same mapping as the masked form, so both share one set of page tables.
+                        assert_eq!(reached, user_va_to_x86(va, false), "va={va:#018x}");
+                    } else if let Some(x86) = reached {
+                        // Invalid addresses can only land where the masked form maps VAs below 2^47. The root maps
+                        // nothing there while a process uses the direct form.
+                        assert_eq!(top, 1, "va={va:#018x}");
+                        assert!(
+                            user_x86_to_va(x86).is_some_and(|v| !user_va_is_direct(v)),
+                            "va={va:#018x}"
+                        );
                     }
                 }
             }

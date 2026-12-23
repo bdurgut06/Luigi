@@ -7,28 +7,31 @@
 
 use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use luigi_helpers as _;
+use luigi_helpers::flags::{pack_nzcv, unpack_nzcv};
 use luigi_mmu::proto::{
-    BlockMapEntry, CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, TRACE_TRANSLATE,
-    TRANSLATE_INSN_ABORT, TRANSLATE_OK, TraceEvent, VcpuPrivState, block_key_pc, block_map_index, block_pa_key,
-    fp_enabled,
+    BlockMapEntry, CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, SharedState, TRACE_TRANSLATE,
+    TRANSLATE_INSN_ABORT, TRANSLATE_OK, TRANSLATE_RETRY, TraceEvent, VcpuPrivState, block_key_pc, block_map_index,
+    block_pa_key, fp_enabled, unpack_block_host,
 };
 use luigi_mmu::views::{
-    BLOCK_MAP_VA, EL0_HELPER_VA, EL0_LOOKUP_RW_VA, EL0_LOOKUP_VA, KERNEL_GS_BASE, PRIV_VA, USER_GS_BASE, USER_TBI_MASK,
+    BLOCK_MAP_VA, EL0_HELPER_VA, KERNEL_GS_BASE, LOOKUP_ENTRIES, PRIV_VA, SHARED_VA, USER_GS_BASE, USER_HIGH_BASE,
 };
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, walk};
 
 mod arch;
 mod mmu_fault;
 mod shadow;
+mod shootdown;
 mod sysreg;
 mod trap;
 
 // ABI constants matching `luigi_x86::abi`.
 const CTX_PC: u64 = 256;
-const CTX_PENDING: u64 = 268;
+pub(crate) const CTX_PENDING: u64 = 268;
+pub(crate) const CTX_DSB_WAIT: u64 = 269;
 const CTX_EXIT_REASON: u64 = 272;
 const CTX_EXIT_IMM: u64 = 276;
 const CTX_CHAIN_SITE: u64 = 280;
@@ -39,10 +42,12 @@ const CTX_HELPER_FN: u64 = 312;
 const CTX_VREGS: u64 = 320;
 const CTX_FPCR: u64 = 832;
 const CTX_FPSR: u64 = 836;
-const CTX_FLAG_N: u64 = 264;
+pub(crate) const CTX_FLAGS: u64 = 264;
 pub(crate) const CTX_PC_PAGE: u64 = 888;
 
 const EXIT_CHAIN: u32 = 1;
+const CHAIN_CROSS_PAGE: u32 = 1;
+const CHAIN_USER_DIRECT: u32 = 2;
 const EXIT_INDIRECT: u32 = 2;
 const EXIT_EXCEPTION: u32 = 3;
 const EXIT_PENDING: u32 = 4;
@@ -69,11 +74,8 @@ pub extern "sysv64" fn luigi_stub_helper_exec(ctx: u64, packed: u64, arg0: u64, 
     // SAFETY: `ctx` points to the mapped `VcpuContext` page (`CTX_VA`) with `vregs`, `flags`, `fpcr`, `fpsr`
     // at fixed non-overlapping offsets.
     unsafe {
-        let fptr = (ctx + CTX_FLAG_N) as *mut u8;
-        let mut flags = ((fptr.read() & 1) << 3)
-            | ((fptr.add(1).read() & 1) << 2)
-            | ((fptr.add(2).read() & 1) << 1)
-            | (fptr.add(3).read() & 1);
+        let fptr = (ctx + CTX_FLAGS) as *mut u16;
+        let mut flags = unpack_nzcv(fptr.read());
         let vregs = &mut *((ctx + CTX_VREGS) as *mut [[u64; 2]; 32]);
         let fpcr = &mut *((ctx + CTX_FPCR) as *mut u32);
         let fpsr = &mut *((ctx + CTX_FPSR) as *mut u32);
@@ -86,10 +88,7 @@ pub extern "sysv64" fn luigi_stub_helper_exec(ctx: u64, packed: u64, arg0: u64, 
         let id = (packed >> 32) as u16;
         let imm = packed as u32;
         let ret = luigi_helpers::exec_helper_raw(&mut fp, id, imm, arg0, arg1);
-        fptr.write((flags >> 3) & 1);
-        fptr.add(1).write((flags >> 2) & 1);
-        fptr.add(2).write((flags >> 1) & 1);
-        fptr.add(3).write(flags & 1);
+        fptr.write(pack_nzcv(flags));
         ret
     }
 }
@@ -98,6 +97,13 @@ pub extern "sysv64" fn luigi_stub_helper_exec(ctx: u64, packed: u64, arg0: u64, 
 fn priv_state() -> &'static mut VcpuPrivState {
     // SAFETY: `PRIV_VA` is mapped RW at ring 0 for the whole lifetime of the stub.
     unsafe { &mut *(PRIV_VA as *mut VcpuPrivState) }
+}
+
+/// The state shared by all vCPUs.
+#[inline]
+pub(crate) fn shared() -> &'static SharedState {
+    // SAFETY: `SHARED_VA` is mapped RW at ring 0 for the whole lifetime of the stub, and all fields are atomic.
+    unsafe { &*(SHARED_VA as *const SharedState) }
 }
 
 #[inline]
@@ -119,9 +125,21 @@ fn ctx_read_u32(ctx: u64, off: u64) -> u32 {
 }
 
 #[inline]
-fn ctx_clear_pending(ctx: u64) {
+fn ctx_read_u8(ctx: u64, off: u64) -> u8 {
     // SAFETY: `ctx` points to the mapped `VcpuContext` page.
-    unsafe { ((ctx + CTX_PENDING) as *mut u8).write(0) };
+    unsafe { ((ctx + off) as *const u8).read() }
+}
+
+#[inline]
+fn ctx_write_u8(ctx: u64, off: u64, val: u8) {
+    // SAFETY: `ctx` points to the mapped `VcpuContext` page.
+    unsafe { ((ctx + off) as *mut u8).write(val) };
+}
+
+#[inline]
+fn ctx_clear_pending(ctx: u64) {
+    // SAFETY: `ctx` points to the mapped `VcpuContext` page; other vCPUs store `pending` through the alias.
+    unsafe { AtomicU8::from_ptr((ctx + CTX_PENDING) as *mut u8).store(0, Ordering::SeqCst) };
 }
 
 /// Looks up `pc` in the active lookup table; returns `Some(host_entry)` on hit.
@@ -129,30 +147,11 @@ fn lookup_pc(lookup_va: u64, pc: u64) -> Option<u64> {
     if !pc.is_multiple_of(4) {
         return None;
     }
-    let idx = ((pc >> 2) & 4095) as usize;
+    let idx = (pc >> 2) as usize & (LOOKUP_ENTRIES - 1);
     let ptr = lookup_va as *const u64;
-    // SAFETY: `lookup_va` holds 4096 16-byte `(pc, host)` entries.
-    let (entry_pc, host) = unsafe { (ptr.add(idx * 2).read(), ptr.add(idx * 2 + 1).read()) };
+    // SAFETY: `lookup_va` holds `LOOKUP_ENTRIES` 16-byte `(pc, host)` entries.
+    let (entry_pc, host) = unsafe { (ptr.add(idx * 2).read_volatile(), ptr.add(idx * 2 + 1).read_volatile()) };
     if entry_pc == pc && host != 0 { Some(host) } else { None }
-}
-
-/// Writes `(pc, host)` into the lookup table, using the supervisor alias for the EL0 table.
-fn lookup_store(lookup_va: u64, pc: u64, host: u64) {
-    if !pc.is_multiple_of(4) {
-        return;
-    }
-    let target = if lookup_va == EL0_LOOKUP_VA {
-        EL0_LOOKUP_RW_VA
-    } else {
-        lookup_va
-    };
-    let idx = ((pc >> 2) & 4095) as usize;
-    let ptr = target as *mut u64;
-    // SAFETY: `target` is the supervisor-writable alias of a lookup table holding 4096 16-byte entries.
-    unsafe {
-        ptr.add(idx * 2).write(pc);
-        ptr.add(idx * 2 + 1).write(host);
-    }
 }
 
 /// Looks up `pc`, requesting a translation from the host JIT on miss.
@@ -186,7 +185,7 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
             let reader = shadow::PhysmapReader { priv_state: ps };
             let page = walk(&cfg, pc, ctx, &reader).ok();
             if let Some(page) = &page {
-                // SAFETY: single-vCPU stub with IF=0.
+                // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
                 unsafe { shadow::get() }.note_code(el, pc, page);
             }
             page.map(|w| w.pa)
@@ -195,22 +194,45 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
         };
         if let Some(pa) = pa {
             let fp_en = fp_enabled(ps.cpacr_el1, el);
-            let pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en);
+            let pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en, el == 0 && mmu_on && ps.user_direct != 0);
             let key_pc = block_key_pc(pc, el);
-            let idx = block_map_index(key_pc, pa_key);
-            // SAFETY: `BLOCK_MAP_VA` is a page-aligned supervisor-mapped control region with
-            // `BLOCK_MAP_ENTRIES` entries.
-            let entry = unsafe { (BLOCK_MAP_VA as *const BlockMapEntry).add(idx).read() };
-            if entry.host != 0 && entry.pc == key_pc && entry.pa_key == pa_key {
-                lookup_store(lookup_va, pc, entry.host);
-                return Some(entry.host);
+            let first = block_map_index(key_pc, pa_key);
+            for idx in [first, first ^ 1] {
+                // SAFETY: `BLOCK_MAP_VA` is a page-aligned supervisor-mapped control region with
+                // `BLOCK_MAP_ENTRIES` entries, and the host writes its words atomically.
+                let entry = unsafe { &*(BLOCK_MAP_VA as *const BlockMapEntry).add(idx) };
+                let entry_pc = entry.pc.load(Ordering::Acquire);
+                let entry_pa_key = entry.pa_key.load(Ordering::Acquire);
+                let host_word = entry.host.load(Ordering::Acquire);
+                if entry_pc == key_pc
+                    && entry_pa_key == pa_key
+                    && let Some(host) = unpack_block_host(host_word, entry_pc, entry_pa_key)
+                {
+                    if ps.stats_enabled != 0 {
+                        ps.block_map_hits += 1;
+                    }
+                    // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+                    unsafe { shadow::get() }.lookup_store(el, pc, host);
+                    return Some(host);
+                }
+            }
+            if ps.stats_enabled != 0 {
+                ps.block_map_misses += 1;
             }
         }
     }
 
+    // The host stores the block in the lookup table, even if the result is not used below.
+    // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+    unsafe { shadow::get() }.log_lookup(el, pc);
     ps.exit_arg[0] = pc;
     ps.exit_arg[1] = el as u64;
     arch::host_exit(ps, ExitCmd::Translate);
+    // While this vCPU was in the host, another one may have flushed the code cache (the address in `exit_res` would then
+    // point into reused memory) or posted an invalidation. Look the block up again; the dispatcher applies the flush.
+    if ps.physmap_dirty.load(Ordering::Acquire) != 0 || shootdown::service(ps) {
+        return None;
+    }
 
     let status = ps.exit_res[0];
     match status {
@@ -230,6 +252,7 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
             sysreg::take_insn_abort(ps, pc, el, fsc);
             None
         }
+        TRANSLATE_RETRY => None,
         _ => {
             panic!("host translation failed for pc={pc:#x} el={el} status={status}");
         }
@@ -253,12 +276,21 @@ pub extern "C" fn _start() -> ! {
     );
 
     let ps = priv_state();
-    // SAFETY: single-vCPU stub with IF=0.
+    shootdown::enter_guest(ps);
+    // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
     let shadow = unsafe { shadow::get() };
     shadow.init(ps);
-    shadow::clear_lookup(ps.el1_lookup_va);
-    shadow::clear_lookup(ps.el0_lookup_va);
+    shadow.clear_lookup(1);
+    shadow.clear_lookup(0);
     shadow::clear_soft_tlb(ps.soft_tlb_va);
+
+    // The direct form of the user view keeps EL0 out of the window only if the CPU checks the `gs:` offset. Try exactly
+    // what a wild pointer would do: read a window page through an offset that is not canonical.
+    shadow.load_gs(USER_GS_BASE);
+    // SAFETY: the address is mapped, and `handle_gp` continues at `luigi_probe_gs_fault` if the read faults.
+    ps.gs_offset_checked = unsafe { trap::luigi_probe_gs(ps.ctx_va.wrapping_sub(USER_GS_BASE)) } as u8;
+    ps.user_direct = 0;
+    shadow.load_gs(0);
 
     let ctx = ps.ctx_va;
     ctx_write_u64(ctx, CTX_SOFT_TLB, ps.soft_tlb_va);
@@ -275,8 +307,20 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         // a kick that is missed below leaves `pending` set and the next block exits straight away.
         ctx_clear_pending(ctx);
 
-        // SAFETY: single-vCPU stub with IF=0.
-        unsafe { shadow::get() }.apply_physmap_changes(ps);
+        // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+        if unsafe { shadow::get() }.apply_physmap_changes(ps) {
+            next_code_va = None;
+        }
+        if shootdown::service(ps) {
+            next_code_va = None;
+        }
+        if ctx_read_u8(ctx, CTX_DSB_WAIT) == 2 {
+            // `DSB` found outstanding invalidations: wait for the other vCPUs and clear the request.
+            if shootdown::wait(ps) {
+                next_code_va = None;
+            }
+            ctx_write_u8(ctx, CTX_DSB_WAIT, 0);
+        }
 
         if ps.host_stop.swap(0, Ordering::AcqRel) != 0 {
             next_code_va = None;
@@ -307,6 +351,11 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         ps.active_el = el;
         ps.active_mmu = mmu_on as u8;
 
+        if mmu_on && el == 0 {
+            // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+            unsafe { shadow::get() }.select_user_form(ps);
+        }
+
         let pc = ctx_read_u64(ctx, CTX_PC);
         let code_va = match next_code_va.take() {
             Some(va) => va,
@@ -317,7 +366,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         };
 
         // Switch CR3 and GS.base for the active address-space view.
-        // SAFETY: single-vCPU stub with IF=0.
+        // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
         let shadow = unsafe { shadow::get() };
         let (root_pa, pcid) = shadow.active_root(mmu_on, el, ps.tcr_el1, ps.ttbr0_el1, ps.ttbr1_el1);
         shadow.load_cr3(root_pa, pcid);
@@ -336,10 +385,9 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
             ctx_write_u64(ctx, CTX_LOOKUP, ps.el0_lookup_va);
             ctx_write_u64(ctx, CTX_EPILOGUE, ps.el0_epilogue_va);
             ctx_write_u64(ctx, CTX_HELPER_FN, EL0_HELPER_VA);
-            // Always load USER_TBI_MASK in r14 so user-view accesses can never hit the window;
-            // when TCR_EL1.TBI0 == 0, the JIT emits an explicit check on bits 63:48.
+            // Only the direct form of the user view uses r14, but blocks of both forms can run in one go.
             // SAFETY: `ctx`, `code_va`, and `el0_stack_top` are mapped `U=1` for ring-3 EL0 execution.
-            unsafe { trap::luigi_enter_el0(ctx, code_va, ps.el0_stack_top, USER_TBI_MASK) }
+            unsafe { trap::luigi_enter_el0(ctx, code_va, ps.el0_stack_top, USER_HIGH_BASE) }
         } else {
             ctx_write_u64(ctx, CTX_LOOKUP, ps.el1_lookup_va);
             ctx_write_u64(ctx, CTX_EPILOGUE, trap::luigi_el1_epilogue as *const () as usize as u64);
@@ -370,12 +418,14 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 let epoch = shadow::jit_epoch();
                 if let Some(target_va) = resolve_block(ps, exit_pc, el) {
                     // Only patch chains when the target stays in the same EL/view, and when translating it did not
-                    // reset the code cache (`site` would then point into new code). `imm != 0` marks cross-page
-                    // chains, the only ones that need recording for later unlinking.
-                    if shadow::jit_epoch() == epoch {
-                        // SAFETY: single-vCPU stub with IF=0.
+                    // reset the code cache (`site` would then point into new code). EL0 code is shared between
+                    // processes, so blocks of different forms of the user view must stay apart. Only cross-page chains
+                    // need recording for later unlinking.
+                    let same_form = el != 0 || !mmu_on || (imm & CHAIN_USER_DIRECT != 0) == (ps.user_direct != 0);
+                    if same_form && shadow::jit_epoch() == epoch {
+                        // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
                         let shadow = unsafe { shadow::get() };
-                        shadow.patch_chain(site, target_va, exit_pc, imm != 0);
+                        shadow.patch_chain(site, target_va, exit_pc, imm & CHAIN_CROSS_PAGE != 0);
                     }
                     next_code_va = Some(target_va);
                 }
@@ -429,6 +479,12 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 }
                 EXC_UNDEF => sysreg::take_undef(ps, exit_pc),
                 EXC_WFI => {
+                    if imm == 2 && crate::shared().nr_vcpus.load(Ordering::Acquire) > 1 {
+                        // `WFE`: Luigi does not model events, so do not sleep like `WFI`.
+                        ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
+                        arch::pause();
+                        continue;
+                    }
                     let irq_word = ps.irq_pending.load(Ordering::Acquire);
                     let external = (irq_word & 3) != 0;
                     let timer_en = ((irq_word >> 8) & 3) as u64;

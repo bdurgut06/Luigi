@@ -14,10 +14,10 @@ index a60f114..4eedb90 100644
      select FSDEV_9P if VIRTFS
 diff --git a/accel/luigi/luigi-accel-ops.c b/accel/luigi/luigi-accel-ops.c
 new file mode 100644
-index 0000000..3bb7ddf
+index 0000000..d6a599c
 --- /dev/null
 +++ b/accel/luigi/luigi-accel-ops.c
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,183 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator - vCPU thread and AccelOpsClass
@@ -65,6 +65,16 @@ index 0000000..3bb7ddf
 +    run_on_cpu(cpu, do_luigi_cpu_synchronize_post_reset, RUN_ON_CPU_NULL);
 +}
 +
++/* PSCI CPU_ON resets the target CPU on its own thread without a system reset. */
++static void luigi_cpu_reset_hold(CPUState *cpu)
++{
++    if (cpu->thread && qemu_cpu_is_self(cpu) &&
++        cpu->accel && cpu->accel->vcpu) {
++        luigi_arch_reset_vcpu(cpu);
++        cpu->vcpu_dirty = true;
++    }
++}
++
 +static void luigi_cpu_synchronize_post_init(CPUState *cpu)
 +{
 +    run_on_cpu(cpu, do_luigi_cpu_synchronize_set_dirty, RUN_ON_CPU_NULL);
@@ -79,6 +89,12 @@ index 0000000..3bb7ddf
 +{
 +    generic_handle_interrupt(cpu, mask);
 +    luigi_arch_handle_interrupt(cpu, mask);
++}
++
++static void luigi_kick_vcpu_thread(CPUState *cpu)
++{
++    cpus_kick_thread(cpu);
++    luigi_arch_kick_vcpu_thread(cpu);
 +}
 +
 +static void dummy_signal(int sig)
@@ -162,8 +178,9 @@ index 0000000..3bb7ddf
 +    AccelOpsClass *ops = ACCEL_OPS_CLASS(oc);
 +
 +    ops->create_vcpu_thread = luigi_start_vcpu_thread;
-+    ops->kick_vcpu_thread = luigi_arch_kick_vcpu_thread;
++    ops->kick_vcpu_thread = luigi_kick_vcpu_thread;
 +    ops->handle_interrupt = luigi_handle_interrupt;
++    ops->cpu_reset_hold = luigi_cpu_reset_hold;
 +
 +    ops->synchronize_post_reset = luigi_cpu_synchronize_post_reset;
 +    ops->synchronize_post_init = luigi_cpu_synchronize_post_init;
@@ -186,10 +203,10 @@ index 0000000..3bb7ddf
 +type_init(luigi_accel_ops_register_types);
 diff --git a/accel/luigi/luigi-all.c b/accel/luigi/luigi-all.c
 new file mode 100644
-index 0000000..565d138
+index 0000000..c836e0b
 --- /dev/null
 +++ b/accel/luigi/luigi-all.c
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,457 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator - VM lifecycle and memory listener
@@ -427,6 +444,61 @@ index 0000000..565d138
 +    }
 +}
 +
++static void luigi_eventfd_add(MemoryListener *listener,
++                              MemoryRegionSection *section,
++                              bool match_data, uint64_t data,
++                              EventNotifier *e)
++{
++    LuigiState *s = luigi_state;
++    uint64_t addr = section->offset_within_address_space;
++    uint64_t size = int128_get64(section->size);
++    int i;
++
++    qemu_mutex_lock(&s->ioeventfd_lock);
++    for (i = 0; i < LUIGI_MAX_IOEVENTFDS; i++) {
++        LuigiIoeventfd *fd = &s->ioeventfds[i];
++
++        if (!fd->present) {
++            fd->present = true;
++            fd->addr = addr;
++            fd->size = size;
++            fd->match_data = match_data;
++            fd->data = data;
++            fd->notifier = e;
++            qemu_mutex_unlock(&s->ioeventfd_lock);
++            return;
++        }
++    }
++    qemu_mutex_unlock(&s->ioeventfd_lock);
++    /* The normal MMIO path still signals an unrecorded eventfd. */
++    error_report_once("luigi: more than %d ioeventfds, not using the fast path",
++                      LUIGI_MAX_IOEVENTFDS);
++}
++
++static void luigi_eventfd_del(MemoryListener *listener,
++                              MemoryRegionSection *section,
++                              bool match_data, uint64_t data,
++                              EventNotifier *e)
++{
++    LuigiState *s = luigi_state;
++    uint64_t addr = section->offset_within_address_space;
++    uint64_t size = int128_get64(section->size);
++    int i;
++
++    qemu_mutex_lock(&s->ioeventfd_lock);
++    for (i = 0; i < LUIGI_MAX_IOEVENTFDS; i++) {
++        LuigiIoeventfd *fd = &s->ioeventfds[i];
++
++        if (fd->present && fd->addr == addr && fd->size == size &&
++            fd->match_data == match_data && fd->data == data &&
++            fd->notifier == e) {
++            memset(fd, 0, sizeof(*fd));
++            break;
++        }
++    }
++    qemu_mutex_unlock(&s->ioeventfd_lock);
++}
++
 +static MemoryListener luigi_memory_listener = {
 +    .name = "luigi",
 +    .priority = MEMORY_LISTENER_PRIORITY_ACCEL,
@@ -435,6 +507,8 @@ index 0000000..565d138
 +    .log_start = luigi_log_start,
 +    .log_stop = luigi_log_stop,
 +    .log_sync = luigi_log_sync,
++    .eventfd_add = luigi_eventfd_add,
++    .eventfd_del = luigi_eventfd_del,
 +};
 +
 +/*
@@ -469,6 +543,7 @@ index 0000000..565d138
 +        .trap_brk = 0,
 +        .trap_hvc = 1, /* PSCI is handled by QEMU */
 +        .cntfrq_hz = 0, /* set per vCPU, see "-cpu max,cntfrq=" */
++        .max_vcpus = ms->smp.max_cpus,
 +    };
 +
 +    s->vm = luigi_vm_create(&cfg);
@@ -548,6 +623,7 @@ index 0000000..565d138
 +    s->max_insns = 64;
 +    s->max_regs = 0;
 +    s->opt = true;
++    qemu_mutex_init(&s->ioeventfd_lock);
 +}
 +
 +static void luigi_accel_class_init(ObjectClass *oc, const void *data)
@@ -706,10 +782,10 @@ index 0000000..003ac31
 +#endif
 diff --git a/include/system/luigi_int.h b/include/system/luigi_int.h
 new file mode 100644
-index 0000000..ab07e31
+index 0000000..ccb68a1
 --- /dev/null
 +++ b/include/system/luigi_int.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,69 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator support (internal header)
@@ -722,9 +798,11 @@ index 0000000..ab07e31
 +#include "accel/accel-ops.h"
 +#include "exec/cpu-common.h"
 +#include "qemu/timer.h"
++#include "qemu/thread.h"
 +#include "system/luigi.h"
 +
 +#define LUIGI_MAX_SLOTS 32
++#define LUIGI_MAX_IOEVENTFDS 64
 +
 +typedef struct LuigiSlot {
 +    bool present;
@@ -736,10 +814,21 @@ index 0000000..ab07e31
 +    bool dirty_log;
 +} LuigiSlot;
 +
++typedef struct LuigiIoeventfd {
++    bool present;
++    bool match_data;
++    uint64_t addr;
++    uint64_t size;
++    uint64_t data;
++    EventNotifier *notifier;
++} LuigiIoeventfd;
++
 +struct LuigiState {
 +    AccelState parent_obj;
 +    LuigiVm *vm;
 +    LuigiSlot slots[LUIGI_MAX_SLOTS];
++    LuigiIoeventfd ioeventfds[LUIGI_MAX_IOEVENTFDS];
++    QemuMutex ioeventfd_lock;
 +
 +    /* -accel luigi,... properties */
 +    uint32_t max_insns;
@@ -940,10 +1029,10 @@ index ae84d8e..496c364 100644
          aarch64_host_initfn(obj);
 diff --git a/target/arm/luigi/luigi.c b/target/arm/luigi/luigi.c
 new file mode 100644
-index 0000000..e0de0e3
+index 0000000..afdfc29
 --- /dev/null
 +++ b/target/arm/luigi/luigi.c
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,678 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator - AArch64 architecture backend
@@ -951,6 +1040,7 @@ index 0000000..e0de0e3
 +
 +#include "qemu/osdep.h"
 +#include "qemu/error-report.h"
++#include "qemu/event_notifier.h"
 +#include "qemu/log.h"
 +#include "qemu/main-loop.h"
 +#include "hw/core/cpu.h"
@@ -1023,8 +1113,20 @@ index 0000000..e0de0e3
 +
 +int luigi_arch_init_vcpu(CPUState *cpu)
 +{
++    uint64_t expected = ((uint64_t)cpu->cpu_index & 15) |
++                        (((uint64_t)cpu->cpu_index >> 4) << 8);
++    uint64_t mpidr = arm_cpu_mp_affinity(ARM_CPU(cpu));
++    LuigiVcpu *vcpu;
++
++    if (mpidr != expected) {
++        error_report("luigi: vCPU %d mp-affinity 0x%" PRIx64
++                     " does not match Luigi's 0x%" PRIx64,
++                     cpu->cpu_index, mpidr, expected);
++        return -1;
++    }
++
 +    luigi_trace_timer = getenv("LUIGI_TRACE_TIMER") != NULL;
-+    LuigiVcpu *vcpu = luigi_vcpu_create(luigi_state->vm, cpu->cpu_index);
++    vcpu = luigi_vcpu_create(luigi_state->vm, cpu->cpu_index);
 +    if (!vcpu) {
 +        error_report("luigi: luigi_vcpu_create(%d) failed: %s",
 +                     cpu->cpu_index, luigi_last_error());
@@ -1306,10 +1408,49 @@ index 0000000..e0de0e3
 +    }
 +}
 +
++static bool luigi_handle_ioeventfd(const LuigiExit *exit)
++{
++    bool matched = false;
++
++    if (!exit->is_write) {
++        return false;
++    }
++
++    qemu_mutex_lock(&luigi_state->ioeventfd_lock);
++    for (int i = 0; i < LUIGI_MAX_IOEVENTFDS; i++) {
++        LuigiIoeventfd *fd = &luigi_state->ioeventfds[i];
++
++        if (!fd->present || fd->addr != exit->addr_or_reg) {
++            continue;
++        }
++        if (fd->size != 0 && fd->size != exit->size) {
++            continue;
++        }
++        if (fd->match_data) {
++            uint64_t mask = exit->size >= 8 ? ~0ULL
++                : (exit->size ? (1ULL << (exit->size * 8)) - 1 : ~0ULL);
++
++            if ((exit->value & mask) != (fd->data & mask)) {
++                continue;
++            }
++        }
++        event_notifier_set(fd->notifier);
++        matched = true;
++        break;
++    }
++    qemu_mutex_unlock(&luigi_state->ioeventfd_lock);
++    return matched;
++}
++
 +static void luigi_handle_mmio(CPUState *cpu, const LuigiExit *exit)
 +{
 +    uint64_t val = exit->value;
 +    MemTxResult res = MEMTX_ERROR;
++
++    if (luigi_handle_ioeventfd(exit)) {
++        luigi_vcpu_complete_exit(cpu->accel->vcpu, val);
++        return;
++    }
 +
 +    if (exit->size <= sizeof(val)) {
 +        res = address_space_rw(&address_space_memory, exit->addr_or_reg,
@@ -1386,6 +1527,9 @@ index 0000000..e0de0e3
 +        return EXCP_HLT;
 +    case QEMU_PSCI_0_1_FN_CPU_OFF:
 +    case QEMU_PSCI_0_2_FN_CPU_OFF:
++        if (cpu->accel->timer) {
++            timer_del(cpu->accel->timer);
++        }
 +        arm_set_cpu_off(arm_cpu_mp_affinity(arm_cpu));
 +        luigi_vcpu_complete_exit(cpu->accel->vcpu, 1);
 +        cpu->halted = 1;
@@ -1393,7 +1537,8 @@ index 0000000..e0de0e3
 +    case QEMU_PSCI_0_1_FN_CPU_ON:
 +    case QEMU_PSCI_0_2_FN_CPU_ON:
 +    case QEMU_PSCI_0_2_FN64_CPU_ON:
-+        ret = QEMU_PSCI_RET_NOT_SUPPORTED;
++        ret = arm_set_cpu_on(env->xregs[1], env->xregs[2], env->xregs[3],
++                             1, true);
 +        break;
 +    case QEMU_PSCI_0_1_FN_CPU_SUSPEND:
 +    case QEMU_PSCI_0_2_FN_CPU_SUSPEND:
@@ -1408,6 +1553,9 @@ index 0000000..e0de0e3
 +        case QEMU_PSCI_0_2_FN64_AFFINITY_INFO:
 +        case QEMU_PSCI_0_2_FN_SYSTEM_RESET:
 +        case QEMU_PSCI_0_2_FN_SYSTEM_OFF:
++        case QEMU_PSCI_0_1_FN_CPU_ON:
++        case QEMU_PSCI_0_2_FN_CPU_ON:
++        case QEMU_PSCI_0_2_FN64_CPU_ON:
 +        case QEMU_PSCI_0_1_FN_CPU_OFF:
 +        case QEMU_PSCI_0_2_FN_CPU_OFF:
 +        case QEMU_PSCI_0_1_FN_CPU_SUSPEND:
@@ -1440,6 +1588,11 @@ index 0000000..e0de0e3
 +    LuigiExit exit;
 +    int rc;
 +
++    if (ARM_CPU(cpu)->power_state == PSCI_OFF) {
++        cpu->halted = 1;
++        return EXCP_HLT;
++    }
++
 +    if (cpu->halted) {
 +        if (!cpu_has_work(cpu)) {
 +            return EXCP_HLT;
@@ -1462,7 +1615,19 @@ index 0000000..e0de0e3
 +
 +    cpu->accel->mid_insn = false;
 +    bql_unlock();
++    if (qatomic_load_acquire(&cpu->exit_request)) {
++        luigi_vcpu_kick(vcpu);
++    }
 +    rc = luigi_vcpu_run(vcpu, &exit);
++    if (rc == 0 && exit.kind == LUIGI_EXIT_KIND_MMIO) {
++        cpu->accel->mid_insn = true;
++        luigi_handle_mmio(cpu, &exit);
++        bql_lock();
++        luigi_vcpu_set_irq(vcpu,
++                           cpu_test_interrupt(cpu, CPU_INTERRUPT_HARD),
++                           cpu_test_interrupt(cpu, CPU_INTERRUPT_FIQ));
++        return 0;
++    }
 +    bql_lock();
 +
 +    if (rc != 0) {
@@ -1473,13 +1638,6 @@ index 0000000..e0de0e3
 +    }
 +
 +    switch (exit.kind) {
-+    case LUIGI_EXIT_KIND_MMIO:
-+        cpu->accel->mid_insn = true;
-+        luigi_handle_mmio(cpu, &exit);
-+        luigi_vcpu_set_irq(vcpu,
-+                           cpu_test_interrupt(cpu, CPU_INTERRUPT_HARD),
-+                           cpu_test_interrupt(cpu, CPU_INTERRUPT_FIQ));
-+        return 0;
 +    case LUIGI_EXIT_KIND_SYSREG:
 +        cpu->accel->mid_insn = true;
 +        luigi_handle_sysreg(cpu, exit.addr_or_reg, exit.extra,

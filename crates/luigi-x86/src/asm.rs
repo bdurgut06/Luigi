@@ -286,7 +286,33 @@ pub enum Sse {
     Pmovzxdq,
     /// Adds unsigned bytes with saturation.
     Paddusb,
+    Pcmpeqb,
+    Pcmpeqw,
     Pcmpeqd,
+    Pcmpeqq,
+    Pcmpgtb,
+    Pcmpgtw,
+    Pcmpgtd,
+    Pcmpgtq,
+    Pminsb,
+    Pminsw,
+    Pminsd,
+    Pminub,
+    Pminuw,
+    Pminud,
+    Pmaxsb,
+    Pmaxsw,
+    Pmaxsd,
+    Pmaxub,
+    Pmaxuw,
+    Pmaxud,
+    Pabsb,
+    Pabsw,
+    Pabsd,
+    Pmullw,
+    Pmulld,
+    Pmaddubsw,
+    Pmaddwd,
     Punpcklbw,
     Punpckhbw,
     Punpcklwd,
@@ -305,6 +331,38 @@ pub enum Sse {
     Sha256rnds2,
     Sha256msg1,
     Sha256msg2,
+    Addss,
+    Addsd,
+    Subss,
+    Subsd,
+    Mulss,
+    Mulsd,
+    Divss,
+    Divsd,
+    Sqrtss,
+    Sqrtsd,
+    Minss,
+    Minsd,
+    Maxss,
+    Maxsd,
+    Minps,
+    Minpd,
+    Maxps,
+    Maxpd,
+    Ucomiss,
+    Ucomisd,
+    Cvtss2sd,
+    Cvtsd2ss,
+    Addps,
+    Addpd,
+    Subps,
+    Subpd,
+    Mulps,
+    Mulpd,
+    Divps,
+    Divpd,
+    Cvtdq2ps,
+    Cvttps2dq,
 }
 
 impl Sse {
@@ -337,7 +395,33 @@ impl Sse {
             Sse::Pmovzxwd => (P66, &[0x0F, 0x38, 0x33]),
             Sse::Pmovzxdq => (P66, &[0x0F, 0x38, 0x35]),
             Sse::Paddusb => (P66, &[0x0F, 0xDC]),
+            Sse::Pcmpeqb => (P66, &[0x0F, 0x74]),
+            Sse::Pcmpeqw => (P66, &[0x0F, 0x75]),
             Sse::Pcmpeqd => (P66, &[0x0F, 0x76]),
+            Sse::Pcmpeqq => (P66, &[0x0F, 0x38, 0x29]),
+            Sse::Pcmpgtb => (P66, &[0x0F, 0x64]),
+            Sse::Pcmpgtw => (P66, &[0x0F, 0x65]),
+            Sse::Pcmpgtd => (P66, &[0x0F, 0x66]),
+            Sse::Pcmpgtq => (P66, &[0x0F, 0x38, 0x37]),
+            Sse::Pminsb => (P66, &[0x0F, 0x38, 0x38]),
+            Sse::Pminsw => (P66, &[0x0F, 0xEA]),
+            Sse::Pminsd => (P66, &[0x0F, 0x38, 0x39]),
+            Sse::Pminub => (P66, &[0x0F, 0xDA]),
+            Sse::Pminuw => (P66, &[0x0F, 0x38, 0x3A]),
+            Sse::Pminud => (P66, &[0x0F, 0x38, 0x3B]),
+            Sse::Pmaxsb => (P66, &[0x0F, 0x38, 0x3C]),
+            Sse::Pmaxsw => (P66, &[0x0F, 0xEE]),
+            Sse::Pmaxsd => (P66, &[0x0F, 0x38, 0x3D]),
+            Sse::Pmaxub => (P66, &[0x0F, 0xDE]),
+            Sse::Pmaxuw => (P66, &[0x0F, 0x38, 0x3E]),
+            Sse::Pmaxud => (P66, &[0x0F, 0x38, 0x3F]),
+            Sse::Pabsb => (P66, &[0x0F, 0x38, 0x1C]),
+            Sse::Pabsw => (P66, &[0x0F, 0x38, 0x1D]),
+            Sse::Pabsd => (P66, &[0x0F, 0x38, 0x1E]),
+            Sse::Pmullw => (P66, &[0x0F, 0xD5]),
+            Sse::Pmulld => (P66, &[0x0F, 0x38, 0x40]),
+            Sse::Pmaddubsw => (P66, &[0x0F, 0x38, 0x04]),
+            Sse::Pmaddwd => (P66, &[0x0F, 0xF5]),
             Sse::Punpcklbw => (P66, &[0x0F, 0x60]),
             Sse::Punpckhbw => (P66, &[0x0F, 0x68]),
             Sse::Punpcklwd => (P66, &[0x0F, 0x61]),
@@ -355,6 +439,38 @@ impl Sse {
             Sse::Sha256rnds2 => (None, &[0x0F, 0x38, 0xCB]),
             Sse::Sha256msg1 => (None, &[0x0F, 0x38, 0xCC]),
             Sse::Sha256msg2 => (None, &[0x0F, 0x38, 0xCD]),
+            Sse::Addss => (Some(0xF3), &[0x0F, 0x58]),
+            Sse::Addsd => (Some(0xF2), &[0x0F, 0x58]),
+            Sse::Subss => (Some(0xF3), &[0x0F, 0x5C]),
+            Sse::Subsd => (Some(0xF2), &[0x0F, 0x5C]),
+            Sse::Mulss => (Some(0xF3), &[0x0F, 0x59]),
+            Sse::Mulsd => (Some(0xF2), &[0x0F, 0x59]),
+            Sse::Divss => (Some(0xF3), &[0x0F, 0x5E]),
+            Sse::Divsd => (Some(0xF2), &[0x0F, 0x5E]),
+            Sse::Sqrtss => (Some(0xF3), &[0x0F, 0x51]),
+            Sse::Sqrtsd => (Some(0xF2), &[0x0F, 0x51]),
+            Sse::Minss => (Some(0xF3), &[0x0F, 0x5D]),
+            Sse::Minsd => (Some(0xF2), &[0x0F, 0x5D]),
+            Sse::Maxss => (Some(0xF3), &[0x0F, 0x5F]),
+            Sse::Maxsd => (Some(0xF2), &[0x0F, 0x5F]),
+            Sse::Minps => (None, &[0x0F, 0x5D]),
+            Sse::Minpd => (P66, &[0x0F, 0x5D]),
+            Sse::Maxps => (None, &[0x0F, 0x5F]),
+            Sse::Maxpd => (P66, &[0x0F, 0x5F]),
+            Sse::Ucomiss => (None, &[0x0F, 0x2E]),
+            Sse::Ucomisd => (P66, &[0x0F, 0x2E]),
+            Sse::Cvtss2sd => (Some(0xF3), &[0x0F, 0x5A]),
+            Sse::Cvtsd2ss => (Some(0xF2), &[0x0F, 0x5A]),
+            Sse::Addps => (None, &[0x0F, 0x58]),
+            Sse::Addpd => (P66, &[0x0F, 0x58]),
+            Sse::Subps => (None, &[0x0F, 0x5C]),
+            Sse::Subpd => (P66, &[0x0F, 0x5C]),
+            Sse::Mulps => (None, &[0x0F, 0x59]),
+            Sse::Mulpd => (P66, &[0x0F, 0x59]),
+            Sse::Divps => (None, &[0x0F, 0x5E]),
+            Sse::Divpd => (P66, &[0x0F, 0x5E]),
+            Sse::Cvtdq2ps => (None, &[0x0F, 0x5B]),
+            Sse::Cvttps2dq => (Some(0xF3), &[0x0F, 0x5B]),
         }
     }
 }
@@ -368,6 +484,12 @@ pub enum SseImm {
     /// Bit 0 of the immediate selects the half of `dst`, bit 4 the half of `src`.
     Pclmulqdq,
     Sha1rnds4,
+    Cmpss,
+    Cmpsd,
+    Cmpps,
+    Cmppd,
+    Roundss,
+    Roundsd,
 }
 
 /// Shifts by an immediate: `Ps?ldq` count in bytes, the others in bits per lane.
@@ -375,12 +497,94 @@ pub enum SseImm {
 pub enum SseShift {
     Psllw,
     Psrlw,
+    Psraw,
     Pslld,
     Psrld,
+    Psrad,
     Psllq,
     Psrlq,
     Pslldq,
     Psrldq,
+}
+
+impl Sse {
+    /// VEX/EVEX map, mandatory prefix (`pp`) and opcode of a two-operand SSE instruction.
+    pub(crate) const fn vex_parts(self) -> (u8, u8, u8) {
+        let (prefix, opcode) = self.encoding();
+        let pp = match prefix {
+            None => 0,
+            Some(0x66) => 1,
+            Some(0xF3) => 2,
+            Some(0xF2) => 3,
+            _ => 0,
+        };
+        let (map, op) = match opcode {
+            [0x0F, 0x38, op] => (2, *op),
+            [0x0F, 0x3A, op] => (3, *op),
+            [0x0F, op] => (1, *op),
+            _ => (1, 0),
+        };
+        (map, pp, op)
+    }
+}
+
+impl SseShift {
+    /// VEX/EVEX encoding: `(w, opcode, /digit)`.
+    pub(crate) const fn vex_parts(self) -> (bool, u8, u8) {
+        match self {
+            SseShift::Psllw => (false, 0x71, 6),
+            SseShift::Psrlw => (false, 0x71, 2),
+            SseShift::Psraw => (false, 0x71, 4),
+            SseShift::Pslld => (false, 0x72, 6),
+            SseShift::Psrld => (false, 0x72, 2),
+            SseShift::Psrad => (false, 0x72, 4),
+            SseShift::Psllq => (true, 0x73, 6),
+            SseShift::Psrlq => (true, 0x73, 2),
+            SseShift::Pslldq => (false, 0x73, 7),
+            SseShift::Psrldq => (false, 0x73, 3),
+        }
+    }
+}
+
+/// AVX-512 opmask register (`k0`–`k7`). `k0` as a mask operand means "unmasked".
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Kreg(pub u8);
+
+/// EVEX-only 128-bit instructions that have no legacy or VEX encoding.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Evex {
+    Vpabsq,
+    Vpopcntb,
+    Vpermi2b,
+    Vpsllvw,
+    Vpsrlvw,
+    Vpsravw,
+    Vpsllvd,
+    Vpsllvq,
+    Vpsrlvd,
+    Vpsrlvq,
+    Vpsravd,
+    Vpsravq,
+}
+
+impl Evex {
+    /// `(w, map, pp, opcode)`.
+    const fn encoding(self) -> (bool, u8, u8, u8) {
+        match self {
+            Evex::Vpabsq => (true, 2, 1, 0x1F),
+            Evex::Vpopcntb => (false, 2, 1, 0x54),
+            Evex::Vpermi2b => (false, 2, 1, 0x75),
+            Evex::Vpsllvw => (true, 2, 1, 0x12),
+            Evex::Vpsrlvw => (true, 2, 1, 0x10),
+            Evex::Vpsravw => (true, 2, 1, 0x11),
+            Evex::Vpsllvd => (false, 2, 1, 0x47),
+            Evex::Vpsllvq => (true, 2, 1, 0x47),
+            Evex::Vpsrlvd => (false, 2, 1, 0x45),
+            Evex::Vpsrlvq => (true, 2, 1, 0x45),
+            Evex::Vpsravd => (false, 2, 1, 0x46),
+            Evex::Vpsravq => (true, 2, 1, 0x46),
+        }
+    }
 }
 
 struct Fixup {
@@ -612,6 +816,224 @@ impl Asm {
         self.modrm_tail(reg.0, rm);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn vex3(&mut self, w: bool, map: u8, pp: u8, dst: Xmm, src1: Xmm, src2: XmmRm, opcode: u8) {
+        debug_assert!(dst.0 < 16 && src1.0 < 16);
+        let rm = match src2 {
+            XmmRm::Reg(x) => {
+                debug_assert!(x.0 < 16);
+                Rm::Reg(Reg(x.0))
+            }
+            XmmRm::Mem(m) => Rm::Mem(m),
+        };
+        self.vex(w, map, pp, Reg(src1.0), opcode, Reg(dst.0), rm);
+    }
+
+    /// VEX.128 three-operand form of a legacy SSE instruction: `dst = f(src1, src2)`.
+    pub fn vex_sse(&mut self, op: Sse, dst: Xmm, src1: Xmm, src2: impl Into<XmmRm>) {
+        let (map, pp, opcode) = op.vex_parts();
+        self.vex3(false, map, pp, dst, src1, src2.into(), opcode);
+    }
+
+    /// VEX.128 two-operand form (or unary conversion) with `vvvv = 0`.
+    pub fn vex_unary(&mut self, op: Sse, dst: Xmm, src: impl Into<XmmRm>) {
+        let (map, pp, opcode) = op.vex_parts();
+        self.vex3(false, map, pp, dst, Xmm(0), src.into(), opcode);
+    }
+
+    /// `vpshufd dst, src, imm` (VEX encoding; `vvvv` is reserved).
+    pub fn vex_pshufd(&mut self, dst: Xmm, src: impl Into<XmmRm>, imm: u8) {
+        self.vex3(false, 1, 1, dst, Xmm(0), src.into(), 0x70);
+        self.byte(imm);
+    }
+
+    /// `vpalignr dst, src1, src2, imm` (VEX encoding).
+    pub fn vex_palignr(&mut self, dst: Xmm, src1: Xmm, src2: impl Into<XmmRm>, imm: u8) {
+        self.vex3(false, 3, 1, dst, src1, src2.into(), 0x0F);
+        self.byte(imm);
+    }
+
+    /// VEX.128 immediate shift: `dst = shift(src, imm)`.
+    pub fn vex_shift_imm(&mut self, op: SseShift, dst: Xmm, src: impl Into<XmmRm>, imm: u8) {
+        let (w, opcode, digit) = op.vex_parts();
+        debug_assert!(dst.0 < 16);
+        let rm = match src.into() {
+            XmmRm::Reg(x) => {
+                debug_assert!(x.0 < 16);
+                Rm::Reg(Reg(x.0))
+            }
+            XmmRm::Mem(m) => Rm::Mem(m),
+        };
+        // The destination is in `vvvv`; ModRM.reg is the /digit extension.
+        self.vex(w, 1, 1, Reg(dst.0), opcode, Reg(digit), rm);
+        self.byte(imm);
+    }
+
+    /// EVEX prefix and opcode for 128-bit instructions with full 32-register and opmask support.
+    #[allow(clippy::too_many_arguments)]
+    fn evex_raw(
+        &mut self,
+        w: bool,
+        map: u8,
+        pp: u8,
+        opcode: u8,
+        reg: u8,
+        vvvv: u8,
+        rm: XmmRm,
+        mask: Option<Kreg>,
+        zero: bool,
+    ) {
+        debug_assert!(reg < 32 && vvvv < 32);
+        let (x, b) = match rm {
+            XmmRm::Reg(r) => {
+                debug_assert!(r.0 < 32);
+                (((r.0 >> 4) & 1 == 0) as u8, ((r.0 >> 3) & 1 == 0) as u8)
+            }
+            XmmRm::Mem(m) => {
+                if m.gs {
+                    self.byte(0x65);
+                }
+                if m.addr32 {
+                    self.byte(0x67);
+                }
+                (
+                    (!m.index.is_some_and(Reg::high)) as u8,
+                    (!m.base.is_some_and(Reg::high)) as u8,
+                )
+            }
+        };
+        let r = ((reg >> 3) & 1 == 0) as u8;
+        let rp = ((reg >> 4) & 1 == 0) as u8;
+        let p0 = r << 7 | x << 6 | b << 5 | rp << 4 | map;
+        let p1 = (w as u8) << 7 | (!vvvv & 0xF) << 3 | 1 << 2 | pp;
+        let vp = ((vvvv >> 4) & 1 == 0) as u8;
+        let p2 = (zero as u8) << 7 | vp << 3 | mask.map_or(0, |k| k.0 & 7);
+        self.byte(0x62);
+        self.byte(p0);
+        self.byte(p1);
+        self.byte(p2);
+        self.byte(opcode);
+        self.modrm_tail(reg, rm.rm());
+    }
+
+    /// EVEX.128 three-operand instruction: `dst = op(dst, src1, src2)`.
+    pub fn evex_op(&mut self, op: Evex, dst: Xmm, src1: Xmm, src2: impl Into<XmmRm>, mask: Option<Kreg>, zero: bool) {
+        let (w, map, pp, opcode) = op.encoding();
+        self.evex_raw(w, map, pp, opcode, dst.0, src1.0, src2.into(), mask, zero);
+    }
+
+    /// EVEX.128 unary instruction (`src1` reserved as zero).
+    pub fn evex_unary(&mut self, op: Evex, dst: Xmm, src: impl Into<XmmRm>, mask: Option<Kreg>, zero: bool) {
+        self.evex_op(op, dst, Xmm(0), src, mask, zero);
+    }
+
+    /// `vpternlogd/q dst, src1, src2, imm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vpternlog(
+        &mut self,
+        w: bool,
+        dst: Xmm,
+        src1: Xmm,
+        src2: impl Into<XmmRm>,
+        imm: u8,
+        mask: Option<Kreg>,
+        zero: bool,
+    ) {
+        self.evex_raw(w, 3, 1, 0x25, dst.0, src1.0, src2.into(), mask, zero);
+        self.byte(imm);
+    }
+
+    /// `vprolq/d dst, src, imm` or `vprorq/d dst, src, imm`.
+    pub fn vprol_imm(&mut self, w: bool, left: bool, dst: Xmm, src: impl Into<XmmRm>, imm: u8) {
+        let digit = if left { 1 } else { 0 };
+        self.evex_raw(w, 1, 1, 0x72, digit, dst.0, src.into(), None, false);
+        self.byte(imm);
+    }
+
+    /// `vpsraq dst, src, imm`.
+    pub fn vpsraq_imm(&mut self, dst: Xmm, src: impl Into<XmmRm>, imm: u8) {
+        self.evex_raw(true, 1, 1, 0x72, 4, dst.0, src.into(), None, false);
+        self.byte(imm);
+    }
+
+    fn size_w(size: Size) -> bool {
+        matches!(size, Size::W | Size::Q)
+    }
+
+    /// `vpcmpeqb/w/d/q k, src1, src2`.
+    pub fn vpcmp_eq(&mut self, size: Size, k: Kreg, src1: Xmm, src2: impl Into<XmmRm>) {
+        match size {
+            Size::Q => self.evex_raw(true, 2, 1, 0x29, k.0, src1.0, src2.into(), None, false),
+            Size::B => self.evex_raw(false, 1, 1, 0x74, k.0, src1.0, src2.into(), None, false),
+            Size::W => self.evex_raw(false, 1, 1, 0x75, k.0, src1.0, src2.into(), None, false),
+            Size::D => self.evex_raw(false, 1, 1, 0x76, k.0, src1.0, src2.into(), None, false),
+        }
+    }
+
+    /// `vpcmp<u>{b,w,d,q} k, src1, src2, imm` (unsigned when `signed` is false).
+    pub fn vpcmp(&mut self, size: Size, signed: bool, k: Kreg, src1: Xmm, src2: impl Into<XmmRm>, imm: u8) {
+        let w = Self::size_w(size);
+        let (opcode, map) = if matches!(size, Size::B | Size::W) {
+            (if signed { 0x3F } else { 0x3E }, 3)
+        } else {
+            (if signed { 0x1F } else { 0x1E }, 3)
+        };
+        self.evex_raw(w, map, 1, opcode, k.0, src1.0, src2.into(), None, false);
+        self.byte(imm);
+    }
+
+    /// `vptestm{b,w,d,q} k, src1, src2`: sets a mask bit where `src1 & src2 != 0`.
+    pub fn vptestm(&mut self, size: Size, k: Kreg, src1: Xmm, src2: impl Into<XmmRm>) {
+        let w = Self::size_w(size);
+        let opcode = if matches!(size, Size::B | Size::W) { 0x26 } else { 0x27 };
+        self.evex_raw(w, 2, 1, opcode, k.0, src1.0, src2.into(), None, false);
+    }
+
+    /// `vpmovm2b/w/d/q dst, k`.
+    pub fn vpmovm2(&mut self, size: Size, dst: Xmm, k: Kreg) {
+        let w = Self::size_w(size);
+        let opcode = if matches!(size, Size::B | Size::W) { 0x28 } else { 0x38 };
+        self.evex_raw(w, 2, 2, opcode, dst.0, 0, XmmRm::Reg(Xmm(k.0)), None, false);
+    }
+
+    /// `vmovdqa [mem], src` (VEX encoding).
+    pub fn vex_movdqa_store(&mut self, mem: Mem, src: Xmm) {
+        debug_assert!(src.0 < 16);
+        self.vex(false, 1, 1, Reg(0), 0x7F, Reg(src.0), Rm::Mem(mem));
+    }
+
+    /// `vmovq dst, src` (VEX encoding): low 64 bits, high cleared.
+    pub fn vex_movq(&mut self, dst: Xmm, src: impl Into<XmmRm>) {
+        debug_assert!(dst.0 < 16);
+        let rm = match src.into() {
+            XmmRm::Reg(x) => {
+                debug_assert!(x.0 < 16);
+                Rm::Reg(Reg(x.0))
+            }
+            XmmRm::Mem(m) => Rm::Mem(m),
+        };
+        self.vex(false, 1, 2, Reg(0), 0x7E, Reg(dst.0), rm);
+    }
+
+    /// `vmovq dst, gpr` (VEX/legacy selection is the caller's).
+    pub fn vex_movq_gpr(&mut self, dst: Xmm, src: Reg) {
+        debug_assert!(dst.0 < 16);
+        self.vex(true, 1, 1, Reg(0), 0x6E, Reg(dst.0), Rm::Reg(src));
+    }
+
+    /// `vmovd dst, gpr` (VEX encoding).
+    pub fn vex_movd_gpr(&mut self, dst: Xmm, src: Reg) {
+        debug_assert!(dst.0 < 16);
+        self.vex(false, 1, 1, Reg(0), 0x6E, Reg(dst.0), Rm::Reg(src));
+    }
+
+    /// `vpextrq dst, src, 1` (VEX encoding).
+    pub fn vex_pextrq_high(&mut self, dst: Reg, src: Xmm) {
+        debug_assert!(src.0 < 16);
+        self.vex(true, 3, 1, Reg(0), 0x16, Reg(src.0), Rm::Reg(dst));
+        self.byte(1);
+    }
+
     // ---- Moves ------------------------------------------------------------------------------------------
 
     /// `mov dst, src` (register to register).
@@ -743,6 +1165,12 @@ impl Asm {
         }
     }
 
+    /// `lock or r/m, imm` (used as a full barrier on a private stack slot).
+    pub fn lock_or_ri(&mut self, size: Size, dst: impl Into<Rm>, imm: i32) {
+        self.byte(0xF0);
+        self.alu_ri(Alu::Or, size, dst, imm);
+    }
+
     /// `test a, b`.
     pub fn test_rr(&mut self, size: Size, a: Reg, b: Reg) {
         let op = if size == Size::B { 0x84 } else { 0x85 };
@@ -863,6 +1291,26 @@ impl Asm {
         self.byte(0xF5);
     }
 
+    /// `lahf`: `ah` = SF, ZF, 0, AF, 0, PF, 1, CF. Leaves EFLAGS alone.
+    pub fn lahf(&mut self) {
+        self.byte(0x9F);
+    }
+
+    /// `sahf`: the inverse of [`Self::lahf`]. Leaves OF alone.
+    pub fn sahf(&mut self) {
+        self.byte(0x9E);
+    }
+
+    /// `pext dst, src, mask` (BMI2).
+    pub fn pext(&mut self, size: Size, dst: Reg, src: Reg, mask: impl Into<Rm>) {
+        self.vex(size == Size::Q, 2, 2, src, 0xF5, dst, mask.into());
+    }
+
+    /// `pdep dst, src, mask` (BMI2).
+    pub fn pdep(&mut self, size: Size, dst: Reg, src: Reg, mask: impl Into<Rm>) {
+        self.vex(size == Size::Q, 2, 3, src, 0xF5, dst, mask.into());
+    }
+
     // ---- Control flow and misc --------------------------------------------------------------------------
 
     fn rel32_to(&mut self, label: Label) {
@@ -909,6 +1357,14 @@ impl Asm {
         }
         self.bytes(&[0x0F, 0x80 + cc as u8]);
         self.rel32_to(label);
+    }
+
+    /// `jcc rel32` to `label`, always in the 6-byte form. Returns the offset of the rel32 field (for patching).
+    pub fn jcc_rel32(&mut self, cc: Cc, label: Label) -> usize {
+        self.bytes(&[0x0F, 0x80 + cc as u8]);
+        let at = self.code.len();
+        self.rel32_to(label);
+        at
     }
 
     /// `jmp r/m64`.
@@ -1023,6 +1479,12 @@ impl Asm {
             SseImm::Palignr => (Some(0x66), &[0x0F, 0x3A, 0x0F]),
             SseImm::Pclmulqdq => (Some(0x66), &[0x0F, 0x3A, 0x44]),
             SseImm::Sha1rnds4 => (None, &[0x0F, 0x3A, 0xCC]),
+            SseImm::Cmpss => (Some(0xF3), &[0x0F, 0xC2]),
+            SseImm::Cmpsd => (Some(0xF2), &[0x0F, 0xC2]),
+            SseImm::Cmpps => (None, &[0x0F, 0xC2]),
+            SseImm::Cmppd => (Some(0x66), &[0x0F, 0xC2]),
+            SseImm::Roundss => (Some(0x66), &[0x0F, 0x3A, 0x0A]),
+            SseImm::Roundsd => (Some(0x66), &[0x0F, 0x3A, 0x0B]),
         };
         self.modrm(Size::D, prefix, opcode, dst.0, src.into().rm(), (false, false));
         self.byte(imm);
@@ -1033,8 +1495,10 @@ impl Asm {
         let (opcode, digit) = match op {
             SseShift::Psllw => (0x71, 6),
             SseShift::Psrlw => (0x71, 2),
+            SseShift::Psraw => (0x71, 4),
             SseShift::Pslld => (0x72, 6),
             SseShift::Psrld => (0x72, 2),
+            SseShift::Psrad => (0x72, 4),
             SseShift::Psllq => (0x73, 6),
             SseShift::Psrlq => (0x73, 2),
             SseShift::Pslldq => (0x73, 7),
@@ -1086,6 +1550,62 @@ impl Asm {
         self.byte(1);
     }
 
+    /// `movd/movq dst, src`: reads the low 32 or 64 bits of an XMM register.
+    pub fn xmm_to_gpr(&mut self, size: Size, dst: Reg, src: Xmm) {
+        let size = if size == Size::Q { Size::Q } else { Size::D };
+        self.modrm(size, Some(0x66), &[0x0F, 0x7E], src.0, Rm::Reg(dst), (false, false));
+    }
+
+    /// `cvtsi2ss/sd dst, src` from a 32- or 64-bit general register.
+    pub fn cvt_int_to_fp(&mut self, double: bool, src_size: Size, dst: Xmm, src: Reg) {
+        let prefix = if double { 0xF2 } else { 0xF3 };
+        let size = if src_size == Size::Q { Size::Q } else { Size::D };
+        self.modrm(size, Some(prefix), &[0x0F, 0x2A], dst.0, Rm::Reg(src), (false, false));
+    }
+
+    /// `cvttss2si/cvttsd2si dst, src`: truncates toward zero, invalid results give the integer indefinite.
+    pub fn cvt_fp_to_int_trunc(&mut self, double: bool, dst_size: Size, dst: Reg, src: Xmm) {
+        let prefix = if double { 0xF2 } else { 0xF3 };
+        let size = if dst_size == Size::Q { Size::Q } else { Size::D };
+        self.modrm(
+            size,
+            Some(prefix),
+            &[0x0F, 0x2C],
+            dst.0,
+            Rm::Reg(Reg(src.0)),
+            (false, false),
+        );
+    }
+
+    /// `movmskps/movmskpd dst, src`.
+    pub fn movmsk(&mut self, double: bool, dst: Reg, src: Xmm) {
+        let prefix = if double { Some(0x66) } else { None };
+        self.modrm(
+            Size::D,
+            prefix,
+            &[0x0F, 0x50],
+            dst.0,
+            Rm::Reg(Reg(src.0)),
+            (false, false),
+        );
+    }
+
+    /// `stmxcsr [mem]`.
+    pub fn stmxcsr(&mut self, mem: Mem) {
+        self.modrm(Size::D, None, &[0x0F, 0xAE], 3, Rm::Mem(mem), (false, false));
+    }
+
+    /// `ldmxcsr [mem]`.
+    pub fn ldmxcsr(&mut self, mem: Mem) {
+        self.modrm(Size::D, None, &[0x0F, 0xAE], 2, Rm::Mem(mem), (false, false));
+    }
+
+    /// `vfmadd231ss/sd/ps/pd dst, src1, src2`: `dst = src1 * src2 + dst` (128-bit or scalar).
+    pub fn vfmadd231(&mut self, double: bool, packed: bool, dst: Xmm, src1: Xmm, src2: Xmm) {
+        let opcode = if packed { 0xB8 } else { 0xB9 };
+        self.vex(double, 2, 1, Reg(src1.0), opcode, Reg(dst.0), Rm::Reg(Reg(src2.0)));
+    }
+
     /// `crc32 dst, src` (CRC-32C) over `size` bytes of `src`; clears the high 32 bits of `dst`.
     pub fn crc32c(&mut self, size: Size, dst: Reg, src: Reg) {
         let opcode = if size == Size::B { 0xF0 } else { 0xF1 };
@@ -1093,10 +1613,17 @@ impl Asm {
         self.modrm(size, Some(0xF2), &[0x0F, 0x38, opcode], dst.0, Rm::Reg(src), byte_regs);
     }
 
-    /// Pads with single-byte `nop`s until `(pos + offset) % align == 0`.
+    /// Pads with single-byte `nop`s until `(pos + offset) % align == 0`, where they are not executed.
     pub fn align(&mut self, align: usize, offset: usize) {
         while !(self.code.len() + offset).is_multiple_of(align) {
             self.byte(0x90);
         }
+    }
+
+    /// Pads with at most one `nop` until `(pos + offset) % 4 == 0`.
+    pub fn align4(&mut self, offset: usize) {
+        const NOPS: [&[u8]; 4] = [&[], &[0x90], &[0x66, 0x90], &[0x0F, 0x1F, 0x00]];
+        let pad = (self.code.len() + offset).wrapping_neg() % 4;
+        self.bytes(NOPS[pad]);
     }
 }

@@ -33,6 +33,7 @@ fn main() {
         let config = luigi_a64::LiftConfig {
             fp_enabled: true,
             el: Some(el),
+            smp: false,
         };
         let mut len = 0;
         let mut counted = |at: u64| {
@@ -61,6 +62,8 @@ fn main() {
                 mem_mode,
                 max_regs: luigi_x86::ALLOCATABLE.len(),
                 host,
+                chain_cross_page: true,
+                counter: None,
             },
         );
         let t3 = Instant::now();

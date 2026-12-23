@@ -24,14 +24,16 @@ as QEMU requires for new files. It implements:
 | QEMU hook | Luigi call |
 |---|---|
 | `AccelClass::init_machine` | `luigi_vm_create()` + memory listener registration |
-| `AccelOpsClass::create_vcpu_thread` | vCPU thread → `luigi_vcpu_create()` + run loop |
+| `AccelOpsClass::create_vcpu_thread` | one thread per vCPU → `luigi_vcpu_create()` + run loop |
+| `AccelOpsClass::kick_vcpu_thread` | `cpus_kick_thread()` (SIG_IPI) + `luigi_vcpu_kick()` |
+| `AccelOpsClass::cpu_reset_hold`, `post_reset` | `luigi_vcpu_reset()` (PSCI `CPU_ON`, system reset) |
 | memory listener `region_add/del` | `luigi_mem_map()` / `luigi_mem_unmap()` |
 | memory listener `log_start/stop/sync` | `luigi_mem_set_dirty_log()` / `luigi_mem_get_dirty_log()` (framebuffers, migration) |
+| memory listener `eventfd_add/del` | ioeventfd table; matching MMIO writes signal the notifier without the BQL or a dispatch |
 | VM state change handler | `luigi_vm_set_clock_running()`: the guest counter stops while the VM is paused |
 | refused MMIO, sysreg and PSCI exits | `luigi_vcpu_fail_exit()`: raises an external abort or UNDEF in the guest |
 | `cpu_synchronize_state` / `post_reset` / `post_init` | `luigi_vcpu_get_state()` / `luigi_vcpu_set_state()` ↔ `CPUARMState` |
-| IRQ/FIQ line changes from the GIC | `luigi_vcpu_set_irq()` |
-| `kick_vcpu_thread` | `luigi_vcpu_kick()` |
+| IRQ/FIQ line changes from the GIC | `luigi_vcpu_set_irq()` (per vCPU) |
 | gdbstub (later) | `luigi_vcpu_set_breakpoint()`, single-step |
 
 ## 2. C ABI (`luigi-ffi`)
@@ -64,18 +66,31 @@ void       luigi_vcpu_kick(LuigiVcpu *vcpu);
 `luigi_vcpu_run()` handles `TRANSLATE` and `INVALIDATE` exits internally by running the JIT, and only returns to
 QEMU for MMIO, sysreg, PSCI, WFI and shutdown.
 
+The VM is created with `max_vcpus = ms->smp.max_cpus`; each realized CPU creates its own `LuigiVcpu` in its thread.
+A vCPU thread never holds the BQL while it is in `luigi_vcpu_run()`, so memory map/unmap (which waits for other vCPUs
+to leave the VM) can run on any thread that holds the BQL. MMIO is answered without the BQL (as KVM does); sysreg
+accesses and PSCI calls run with it. Ioeventfd registrations from the memory listener are matched before the MMIO
+dispatch, so a virtio queue kick only signals the notifier.
+
+MPIDR affinity is checked at vCPU creation: with the virt board and GICv3 (clusters of 16), QEMU's `mp_affinity`
+must be `(index & 15) | ((index >> 4) << 8)`; Luigi's guest-visible `MPIDR_EL1` adds the RES1 bit 31. A mismatched
+CPU is rejected with `error_report()`.
+
 ## 3. Interrupts, GIC and timers
 
 - **GICv3** distributor and redistributors are QEMU device models (MMIO).
 - **GIC CPU interface** (`ICC_*` system registers) initially exits to QEMU's existing CPU-interface code, as `hvf`
-  does. Moving hot registers into the stub is Q6, decided later.
+  does. Moving hot registers into the stub was measured and is not worth it (Q6). `ICC_SGI1R_EL1` writes run under the BQL and raise
+  the target vCPU's IRQ line and kick; every vCPU has its own IRQ/FIQ lines.
 - **Generic timer:** implemented by Luigi. `CNTVCT_EL0`/`CNTPCT_EL0` are computed from the TSC inside the VM
   (scaled to the advertised `CNTFRQ_EL0`). The QEMU shim tracks expiry with a `QEMU_CLOCK_VIRTUAL` timer per vCPU and
   asserts the timer PPI (27 virtual, 30 physical) into QEMU's GIC. Both the counter and that clock stop while the VM is
-  paused.
-- **PSCI** (`HVC` conduit on `virt`): `CPU_ON`, `CPU_OFF`, `SYSTEM_RESET`, `SYSTEM_OFF`, `PSCI_VERSION` and `FEATURES`
-  map to QEMU's existing paths. `CPU_ON` returns NOT_SUPPORTED until M7. A call through the other conduit is UNDEFINED,
-  and a non-zero immediate returns NOT_SUPPORTED.
+  paused; `luigi_vm_set_clock_running()` is called once per VM, not per vCPU.
+- **PSCI** (`HVC` conduit on `virt`): `CPU_ON`, `CPU_OFF`, `SYSTEM_RESET`, `SYSTEM_OFF`, `PSCI_VERSION`,
+  `AFFINITY_INFO` and `FEATURES` map to QEMU's existing paths. `CPU_ON` uses `arm_set_cpu_on()` (entry point, context
+  id, target EL1, AArch64); `CPU_OFF` uses `arm_set_cpu_off()`. Both are listed in `FEATURES`. A powered-off CPU
+  waits in `qemu_process_cpu_events()`; when started, `luigi_vcpu_reset()` and `set_state` push its reset state before
+  it runs. A call through the other conduit is UNDEFINED, and a non-zero immediate returns NOT_SUPPORTED.
 
 ## 4. CPU model
 

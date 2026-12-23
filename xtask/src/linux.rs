@@ -56,6 +56,44 @@ pub enum Disk<'a> {
     ReadOnly(&'a Path),
 }
 
+pub const USAGE: &str = "usage: cargo xtask linux-boot [--accel <luigi|tcg>] [--smp N] [--memory MIB]";
+
+#[derive(Debug)]
+pub struct Args {
+    pub accel: String,
+    pub smp: u32,
+    pub memory_mib: u64,
+}
+
+pub fn parse(args: &[String]) -> Result<Args> {
+    let mut out = Args {
+        accel: "luigi".into(),
+        smp: 1,
+        memory_mib: 512,
+    };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match (arg.as_str(), it.next()) {
+            ("--accel", Some(accel)) if matches!(accel.as_str(), "luigi" | "tcg") => out.accel.clone_from(accel),
+            ("--smp", Some(n)) => out.smp = crate::parse_smp(n)?,
+            ("--memory", Some(m)) => out.memory_mib = crate::parse_memory_mib(m)?,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    Ok(out)
+}
+
+pub struct SpawnOptions<'a> {
+    pub kernel: &'a Path,
+    pub initrd: &'a Path,
+    pub accel: &'a str,
+    pub append: &'a str,
+    pub smp: u32,
+    pub memory_mib: u64,
+    /// Attached in order: the first is /dev/vda, the second /dev/vdb, and so on.
+    pub disks: Vec<Disk<'a>>,
+}
+
 pub struct Console {
     pub child: Child,
     pub stdin: ChildStdin,
@@ -68,50 +106,47 @@ pub struct Console {
 }
 
 impl Console {
-    pub fn spawn(
-        qemu: &Path,
-        kernel: &Path,
-        initrd: &Path,
-        accel: &str,
-        append: &str,
-        disk: Option<Disk>,
-    ) -> Result<Self> {
+    pub fn spawn(qemu: &Path, opts: SpawnOptions) -> Result<Self> {
         let mut cmd = Command::new(qemu);
+        let smp = opts.smp.to_string();
+        let memory = format!("{}M", opts.memory_mib);
         cmd.args([
             "-M",
             "virt,gic-version=3,virtualization=off,secure=off",
             "-accel",
-            accel,
+            opts.accel,
             "-cpu",
             "max",
             "-smp",
-            "1",
+            &smp,
             "-m",
-            "512M",
+            &memory,
             "-nographic",
             "-no-reboot",
             "-kernel",
         ])
-        .arg(kernel)
+        .arg(opts.kernel)
         .arg("-initrd")
-        .arg(initrd)
+        .arg(opts.initrd)
         .arg("-append")
-        .arg(append);
-        if let Some(disk) = disk {
+        .arg(opts.append);
+        let has_disks = !opts.disks.is_empty();
+        for (i, disk) in opts.disks.into_iter().enumerate() {
             let (path, read_only) = match disk {
                 Disk::ReadWrite(path) => (path, "off"),
                 Disk::ReadOnly(path) => (path, "on"),
             };
-            cmd.args([
-                "-drive",
-                &format!("if=none,id=d0,format=raw,readonly={read_only},file={}", path.display()),
-                "-device",
-                "virtio-blk-pci,drive=d0",
-                "-netdev",
-                "user,id=n0",
-                "-device",
-                "virtio-net-pci,netdev=n0",
-            ]);
+            let id = format!("d{i}");
+            cmd.arg("-drive")
+                .arg(format!(
+                    "if=none,id={id},format=raw,readonly={read_only},file={}",
+                    path.display()
+                ))
+                .arg("-device")
+                .arg(format!("virtio-blk-pci,drive={id}"));
+        }
+        if has_disks {
+            cmd.args(["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -286,7 +321,15 @@ fn check_uname(console: &mut Console, step: &str) -> Result {
     Ok(())
 }
 
-fn first_boot(mut console: Console) -> Result {
+fn online_cpu_list(smp: u32) -> String {
+    if smp <= 1 {
+        "0".to_owned()
+    } else {
+        format!("0-{}", smp - 1)
+    }
+}
+
+fn first_boot(mut console: Console, smp: u32) -> Result {
     // Wait for initial BusyBox prompt from rdinit=/bin/sh (`~ #`).
     console.wait_for(0, "~ #", Duration::from_secs(90))?;
     println!("first shell prompt after {:.2?}", console.start.elapsed());
@@ -305,6 +348,19 @@ fn first_boot(mut console: Console) -> Result {
     )?;
 
     check_uname(&mut console, "uname -m")?;
+
+    let expected = online_cpu_list(smp);
+    let output = console.run_step(
+        "cpu online",
+        "cat /sys/devices/system/cpu/online",
+        Duration::from_secs(15),
+    )?;
+    if !has_line(&output, &expected) {
+        return Err(format!(
+            "expected /sys/devices/system/cpu/online to be `{expected}`:\n{output}"
+        ));
+    }
+    console.run_step("proc interrupts", "test -f /proc/interrupts", Duration::from_secs(15))?;
 
     // Load virtio drivers present in initramfs-virt, each in its own step.
     for module in ["virtio_pci", "virtio_blk", "virtio_net"] {
@@ -386,7 +442,7 @@ fn second_boot(mut console: Console) -> Result {
     console.power_off(Duration::from_secs(15))
 }
 
-pub fn linux_boot(target_dir: &Path, accel: &str) -> Result {
+pub fn linux_boot(target_dir: &Path, args: &Args) -> Result {
     let qemu = target_dir.join("qemu-build").join("qemu-system-aarch64");
     let kernel = target_dir.join("linux").join("vmlinuz-virt");
     let initrd = target_dir.join("linux").join("initramfs-virt");
@@ -401,15 +457,30 @@ pub fn linux_boot(target_dir: &Path, accel: &str) -> Result {
 
     let console = Console::spawn(
         &qemu,
-        &kernel,
-        &initrd,
-        accel,
-        FIRST_APPEND,
-        Some(Disk::ReadWrite(&disk)),
+        SpawnOptions {
+            kernel: &kernel,
+            initrd: &initrd,
+            accel: &args.accel,
+            append: FIRST_APPEND,
+            smp: args.smp,
+            memory_mib: args.memory_mib,
+            disks: vec![Disk::ReadWrite(&disk)],
+        },
     )?;
-    first_boot(console)?;
+    first_boot(console, args.smp)?;
 
-    let console = Console::spawn(&qemu, &kernel, &initrd, accel, INIT_APPEND, None)?;
+    let console = Console::spawn(
+        &qemu,
+        SpawnOptions {
+            kernel: &kernel,
+            initrd: &initrd,
+            accel: &args.accel,
+            append: INIT_APPEND,
+            smp: args.smp,
+            memory_mib: args.memory_mib,
+            disks: Vec::new(),
+        },
+    )?;
     second_boot(console)?;
 
     println!("\nlinux-boot: PASS (shell, virtio-blk, virtio-net, FP/crypto, stress, PSCI poweroff, /init)");
@@ -457,5 +528,44 @@ mod tests {
         let (start, status) = find_end_marker(&transcript[offset..]).unwrap();
         assert_eq!(status, 9);
         assert_eq!(&transcript[offset..][..start], "new\r\n");
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_boot_options() {
+        let parsed = parse(&[]).unwrap();
+        assert_eq!(parsed.accel, "luigi");
+        assert_eq!(parsed.smp, 1);
+        assert_eq!(parsed.memory_mib, 512);
+
+        let parsed = parse(&args(&["--smp", "8", "--memory", "2048", "--accel", "tcg"])).unwrap();
+        assert_eq!(parsed.accel, "tcg");
+        assert_eq!(parsed.smp, 8);
+        assert_eq!(parsed.memory_mib, 2048);
+    }
+
+    #[test]
+    fn rejects_bad_boot_options() {
+        for bad in [
+            &["--smp", "0"][..],
+            &["--smp", "65"],
+            &["--smp"],
+            &["--memory", "0"],
+            &["--memory", "x"],
+            &["--accel", "kvm"],
+            &["extra"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn formats_online_cpu_list() {
+        assert_eq!(online_cpu_list(1), "0");
+        assert_eq!(online_cpu_list(2), "0-1");
+        assert_eq!(online_cpu_list(8), "0-7");
     }
 }
