@@ -39,6 +39,8 @@ cargo xtask test --kvm            # host tests + KVM integration suites (needs /
 cargo xtask ci                    # everything CI runs: fmt, clippy, tests, build
 cargo xtask linux-boot [--accel <luigi|tcg>]
                                   # boots Alpine arm64 Linux on -accel luigi (default) or TCG; checks M6 steps
+cargo xtask alpine [--accel <luigi|tcg>] [-c COMMAND]...
+                                  # boots the full Alpine arm64 system and times commands in it
 cargo xtask gen-vectors           # regenerate tests/a64/vectors.txt (llvm-mc, clang, qemu-aarch64)
 cargo xtask fuzz-decoder [N]      # compare the decoder with llvm-mc on N random words
 cargo xtask coremark [--iterations N] [-- HARNESS-OPTIONS]
@@ -61,6 +63,12 @@ executes one instruction between `BRK` traps and reports registers, flags and me
 unmodified Alpine arm64 Linux on `-accel luigi` by default or TCG and checks the M6 steps; it needs
 `target/qemu-build/qemu-system-aarch64` and Alpine's `vmlinuz-virt` and `initramfs-virt` in `target/linux` (not
 downloaded automatically).
+
+`cargo xtask alpine` boots the complete Alpine live system (OpenRC, login, network, `apk`) from a pinned ISO that it
+downloads into `target/alpine`. Without `-c` it opens a root shell and prints the wall-clock time of each command
+after it; `poweroff` ends the session. With `-c COMMAND` (repeatable) it runs each command in its own subshell,
+prints a table of times and exits. Times are measured on the host. The root filesystem is in RAM, so changes are
+lost at poweroff.
 
 `.github/workflows/ci.yml` has a `kvm` job that runs `cargo xtask test --kvm`; `cargo xtask qemu` and
 `cargo xtask linux-boot` are not run in CI, only by hand.

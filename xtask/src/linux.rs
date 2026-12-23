@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use crate::Result;
 
-const END_TAG: &str = "LUIGI_END";
+pub const END_TAG: &str = "LUIGI_END";
 const FIRST_APPEND: &str = "console=ttyAMA0 rdinit=/bin/sh earlycon=pl011,0x09000000";
 const INIT_APPEND: &str = "console=ttyAMA0 earlycon=pl011,0x09000000";
 
 /// Finds the first `<LUIGI_END:status>` marker in `text`, returning its start byte and status.
-fn find_end_marker(text: &str) -> Option<(usize, i32)> {
+pub fn find_end_marker(text: &str) -> Option<(usize, i32)> {
     let needle = format!("<{END_TAG}:");
     let mut from = 0;
     while let Some(rel) = text[from..].find(&needle) {
@@ -50,23 +50,31 @@ fn tail(s: &str, max_bytes: usize) -> &str {
     &s[start..]
 }
 
-struct Console {
-    child: Child,
-    stdin: ChildStdin,
-    rx: mpsc::Receiver<Vec<u8>>,
+/// The raw image behind the guest's virtio-blk disk.
+pub enum Disk<'a> {
+    ReadWrite(&'a Path),
+    ReadOnly(&'a Path),
+}
+
+pub struct Console {
+    pub child: Child,
+    pub stdin: ChildStdin,
+    pub rx: mpsc::Receiver<Vec<u8>>,
     reader: Option<thread::JoinHandle<()>>,
-    transcript: String,
-    start: Instant,
+    pub transcript: String,
+    /// Whether console output is also printed as it arrives.
+    pub echo: bool,
+    pub start: Instant,
 }
 
 impl Console {
-    fn spawn(
+    pub fn spawn(
         qemu: &Path,
         kernel: &Path,
         initrd: &Path,
         accel: &str,
         append: &str,
-        disk: Option<&Path>,
+        disk: Option<Disk>,
     ) -> Result<Self> {
         let mut cmd = Command::new(qemu);
         cmd.args([
@@ -90,9 +98,13 @@ impl Console {
         .arg("-append")
         .arg(append);
         if let Some(disk) = disk {
+            let (path, read_only) = match disk {
+                Disk::ReadWrite(path) => (path, "off"),
+                Disk::ReadOnly(path) => (path, "on"),
+            };
             cmd.args([
                 "-drive",
-                &format!("if=none,id=d0,format=raw,file={}", disk.display()),
+                &format!("if=none,id=d0,format=raw,readonly={read_only},file={}", path.display()),
                 "-device",
                 "virtio-blk-pci,drive=d0",
                 "-netdev",
@@ -129,6 +141,7 @@ impl Console {
             rx,
             reader: Some(reader),
             transcript: String::new(),
+            echo: true,
             start,
         })
     }
@@ -139,14 +152,19 @@ impl Console {
         }
     }
 
-    fn send(&mut self, line: &str) -> Result {
+    pub fn send(&mut self, line: &str) -> Result {
         write!(self.stdin, "{line}\r")
             .and_then(|()| self.stdin.flush())
             .map_err(|e| format!("failed to write `{line}` to QEMU stdin: {e}"))
     }
 
     /// Reads console output until `check` returns `Some`, updating `transcript`.
-    fn wait_until<T>(&mut self, timeout: Duration, what: &str, mut check: impl FnMut(&str) -> Option<T>) -> Result<T> {
+    pub fn wait_until<T>(
+        &mut self,
+        timeout: Duration,
+        what: &str,
+        mut check: impl FnMut(&str) -> Option<T>,
+    ) -> Result<T> {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(value) = check(&self.transcript) {
@@ -162,8 +180,10 @@ impl Console {
             match self.rx.recv_timeout((deadline - now).min(Duration::from_millis(500))) {
                 Ok(chunk) => {
                     let s = String::from_utf8_lossy(&chunk);
-                    print!("{s}");
-                    let _ = std::io::stdout().flush();
+                    if self.echo {
+                        print!("{s}");
+                        let _ = std::io::stdout().flush();
+                    }
                     self.transcript.push_str(&s);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -181,7 +201,7 @@ impl Console {
     }
 
     /// Waits for `needle` at or after `offset` and returns the offset just past it.
-    fn wait_for(&mut self, offset: usize, needle: &str, timeout: Duration) -> Result<usize> {
+    pub fn wait_for(&mut self, offset: usize, needle: &str, timeout: Duration) -> Result<usize> {
         self.wait_until(timeout, &format!("`{needle}`"), |t| {
             t.get(offset..)
                 .and_then(|s| s.find(needle))
@@ -214,7 +234,7 @@ impl Console {
         Ok(output)
     }
 
-    fn power_off(mut self, timeout: Duration) -> Result {
+    pub fn power_off(mut self, timeout: Duration) -> Result {
         self.send("poweroff -f")?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -379,7 +399,14 @@ pub fn linux_boot(target_dir: &Path, accel: &str) -> Result {
     }
     ensure_disk(&disk, 16 << 20)?;
 
-    let console = Console::spawn(&qemu, &kernel, &initrd, accel, FIRST_APPEND, Some(&disk))?;
+    let console = Console::spawn(
+        &qemu,
+        &kernel,
+        &initrd,
+        accel,
+        FIRST_APPEND,
+        Some(Disk::ReadWrite(&disk)),
+    )?;
     first_boot(console)?;
 
     let console = Console::spawn(&qemu, &kernel, &initrd, accel, INIT_APPEND, None)?;

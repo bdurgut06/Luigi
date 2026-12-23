@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod alpine;
 mod coremark;
 mod fuzz_decoder;
 mod linux;
@@ -22,6 +23,9 @@ commands:
   qemu [--release]    build qemu-system-aarch64 with accel/luigi
   linux-boot [--accel <luigi|tcg>]
                       boot unmodified Alpine arm64 Linux (default accel: luigi)
+  alpine [--accel <luigi|tcg>] [-c COMMAND]...
+                      boot the full Alpine arm64 system into a shell that times each command, or time the
+                      given commands and exit (needs curl, bsdtar)
   gen-vectors         regenerate tests/a64/vectors.txt (needs llvm-mc, clang, qemu-aarch64)
   fuzz-decoder [N]    compare the A64 decoder with llvm-mc on N random words (default 200000)
   coremark [--iterations N] [-- HARNESS-OPTIONS]
@@ -74,6 +78,10 @@ fn main() -> ExitCode {
         "linux-boot" => parse_linux_boot(rest).and_then(|accel| {
             let root = workspace_root();
             linux::linux_boot(&target_dir(&root), accel)
+        }),
+        "alpine" => alpine::parse(rest).and_then(|args| {
+            let root = workspace_root();
+            alpine::alpine(&target_dir(&root), &args)
         }),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
