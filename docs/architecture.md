@@ -108,6 +108,11 @@ device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
 - **Capacity:** the EL0 code cache is 512 MiB, the EL1 one 64 MiB, the fault table 256 MiB and the block map 48 MiB. A
   full code cache or fault table drops **all** translations, so they are sized for a parallel kernel build. The host
   provides the memory only when it is first used.
+- **Persistent cache storage** (`luigi-vmm::pcache`): compiled entries (key, words read, x86 code, fault sites,
+  direct exits, instruction count) are stored in `<dir>/<build_id>.ltc` (directory created 0700, file 0600, opened
+  with `O_NOFOLLOW` and only if owned by the effective uid and not group/world-writable). Open maps the file,
+  parses the index and decodes/checksums entries lazily; flush writes a merged file to a same-directory temp file
+  and atomically renames it. The checksum catches accidental damage, not tampering; JIT wiring is separate.
 - A **background recompiler** (idea, not planned yet) retranslates hot blocks into optimized superblocks and publishes them
   atomically. vCPUs keep running the old version meanwhile.
 - **Blocks** end at branches, exception-generating instructions, system register writes that change translation
@@ -167,8 +172,8 @@ and `SVC`/`ERET`, timer reads (`CNTVCT` from the TSC), and chain patching.
 
 ## 6. Supported guest architecture (target)
 
-- **ISA:** ARMv8.0-A A64 + LSE atomics (v8.1), CRC32, AES/SHA1/SHA2/PMULL, FP16 conversions. Later: other v8.x
-  features that distributions detect at runtime (`LDAPR`, DotProd, …).
+- **ISA:** ARMv8.0-A A64 + LSE atomics (v8.1), CRC32, AES/SHA1/SHA2/PMULL, FP16 and DotProd (v8.2), LRCPC (`LDAPR`,
+  v8.3). Later: other v8.x features that distributions detect at runtime.
 - **Exception levels:** EL0 and EL1. The guest boots at EL1 (`-M virt,virtualization=off,secure=off`).
 - **MMU:** 48-bit VA (no FEAT_LVA), 4 KiB granule first, then 16/64 KiB; 8-bit ASIDs; `CSV3 = 1`.
 - **Guest RAM:** up to ~120 GiB (window physmap limit; see [memory §3.1](memory-and-mmu.md#31-the-window-identical-in-both-views)).

@@ -25,6 +25,8 @@ struct Template {
     fpcr: Option<u32>,
     /// Optional fixed `vN` overrides (`[lo, hi]`).
     v_overrides: Vec<(usize, [u64; 2])>,
+    /// `vN` registers filled with half-precision edge values per generated seed.
+    half_regs: Vec<usize>,
 }
 
 fn parse_templates(text: &str) -> Result<Vec<Template>> {
@@ -42,6 +44,7 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
             constraints: Vec::new(),
             fpcr: None,
             v_overrides: Vec::new(),
+            half_regs: Vec::new(),
         };
         for note in notes.split_whitespace() {
             let (k, v) = note
@@ -51,6 +54,20 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
                 t.count = v
                     .parse()
                     .map_err(|_| format!("templates.txt:{}: bad count `{v}`", i + 1))?;
+                continue;
+            }
+            if k == "half" {
+                t.half_regs = v
+                    .split(',')
+                    .map(|r| {
+                        r.strip_prefix('v')
+                            .unwrap_or(r)
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|&n| n <= 31)
+                            .ok_or(format!("templates.txt:{}: bad vreg `{r}`", i + 1))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 continue;
             }
             if k == "fpcr" {
@@ -89,7 +106,7 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
                 .ok_or(format!("templates.txt:{}: bad register `{v}`", i + 1))?;
             if !matches!(
                 k,
-                "addr" | "uaddr" | "small" | "ssmall" | "code" | "fpcr_bits" | "fpsr_bits"
+                "addr" | "uaddr" | "small" | "ssmall" | "code" | "fpcr_bits" | "fpcr16_bits" | "fpsr_bits"
             ) {
                 return Err(format!("templates.txt:{}: unknown annotation `{k}`", i + 1));
             }
@@ -106,7 +123,7 @@ fn assemble(templates: &[Template]) -> Result<Vec<u32>> {
     let mut child = Command::new("llvm-mc")
         .args([
             "--triple=aarch64",
-            "-mattr=+v8a,+lse,+crc,+fp-armv8,+neon,+aes,+sha2",
+            "-mattr=+v8a,+lse,+crc,+fp-armv8,+neon,+aes,+sha2,+rcpc,+dotprod,+fullfp16",
             "-show-encoding",
         ])
         .stdin(Stdio::piped())
@@ -184,6 +201,7 @@ fn constrained_value(kind: &str, rng: &mut Rng) -> u64 {
             SLOT.wrapping_add((if k == 0 { 1 } else { k } * 4) as u64)
         }
         "fpcr_bits" => rng.next_u64() & 0x07c0_0000,
+        "fpcr16_bits" => rng.next_u64() & 0x07c8_0000,
         "fpsr_bits" => rng.next_u64() & 0x0800_009f,
         _ => unreachable!("checked when parsing"),
     }
@@ -207,8 +225,26 @@ fn serialize(insn: u32, input: &Input, buf: &mut Vec<u8>) {
 
 const OUTPUT_SIZE: usize = 8 + 31 * 8 + 3 * 8 + 64 * 8 + 8 + DATA_SIZE as usize;
 
-/// One vector to run: template index, seed, register overrides, input.
-type Job = (usize, u64, Vec<(usize, u64)>, Input);
+/// One vector to run: template index, seed, register overrides, vector overrides, input.
+type Job = (usize, u64, Vec<(usize, u64)>, Vec<(usize, [u64; 2])>, Input);
+
+/// Four half-precision edge/random values packed into a 64-bit vector lane.
+fn half_edge_u64(rng: &mut Rng) -> u64 {
+    const EDGES: [u16; 20] = [
+        0x0000, 0x8000, 0x3c00, 0xbc00, 0x4000, 0x3800, 0x3e00, 0x4100, 0x7c00, 0xfc00, 0x7e00, 0x7e15, 0xff00, 0x7c01,
+        0xfc02, 0x0001, 0x03ff, 0x0400, 0x7bff, 0x3c01,
+    ];
+    let mut out = 0u64;
+    for i in 0..4 {
+        let v = match rng.below(6) {
+            0..=3 => EDGES[rng.below(EDGES.len() as u64) as usize],
+            4 => rng.below(0x4000) as u16,
+            _ => 0x8000 | rng.below(0x4000) as u16,
+        };
+        out |= (v as u64) << (i * 16);
+    }
+    out
+}
 
 pub fn gen_vectors(root: &Path, target: &Path) -> Result {
     let templates_path = root.join("tests/a64/templates.txt");
@@ -233,19 +269,27 @@ pub fn gen_vectors(root: &Path, target: &Path) -> Result {
             for &(r, v) in &overrides {
                 input.regs[r] = v;
             }
+            let mut v_overrides = t.v_overrides.clone();
             for &(vr, val) in &t.v_overrides {
                 input.vregs[vr] = val;
             }
+            for &vr in &t.half_regs {
+                let val = [half_edge_u64(&mut rng), half_edge_u64(&mut rng)];
+                input.vregs[vr] = val;
+                v_overrides.push((vr, val));
+            }
+            let v_overrides = v_overrides;
             if let Some(fpcr) = t.fpcr {
                 input.fpcr = fpcr;
             }
             serialize(words[ti], &input, &mut stdin);
-            jobs.push((ti, seed, overrides, input));
+            jobs.push((ti, seed, overrides, v_overrides, input));
         }
     }
 
     eprintln!("$ qemu-aarch64 {} ({} vectors)", runner.display(), jobs.len());
     let mut child = Command::new("qemu-aarch64")
+        .args(["-cpu", "max"])
         .arg(&runner)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -281,7 +325,7 @@ pub fn gen_vectors(root: &Path, target: &Path) -> Result {
     );
     let mut problems = Vec::new();
     let mut last_template = usize::MAX;
-    for (record, (ti, seed, overrides, input)) in raw.chunks(OUTPUT_SIZE).zip(&jobs) {
+    for (record, (ti, seed, overrides, v_overrides, input)) in raw.chunks(OUTPUT_SIZE).zip(&jobs) {
         let t = &templates[*ti];
         let u64_at = |off: usize| u64::from_le_bytes(record[off..off + 8].try_into().expect("8 bytes"));
         let signal = u32::from_le_bytes(record[0..4].try_into().expect("4 bytes"));
@@ -314,7 +358,7 @@ pub fn gen_vectors(root: &Path, target: &Path) -> Result {
             insn: words[*ti],
             seed: *seed,
             overrides: overrides.clone(),
-            v_overrides: t.v_overrides.clone(),
+            v_overrides: v_overrides.clone(),
             fpcr_override: t.fpcr,
             expect,
             line: 0,

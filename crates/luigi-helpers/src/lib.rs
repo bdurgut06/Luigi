@@ -70,9 +70,10 @@ impl FpState<'_> {
 pub const FPCR_AHP: u32 = 1 << 26;
 pub const FPCR_DN: u32 = 1 << 25;
 pub const FPCR_FZ: u32 = 1 << 24;
+pub const FPCR_FZ16: u32 = 1 << 19;
 pub const FPCR_RMODE_SHIFT: u32 = 22;
 pub const FPCR_RMODE_MASK: u32 = 3 << 22;
-pub const FPCR_WRITABLE_MASK: u32 = FPCR_AHP | FPCR_DN | FPCR_FZ | FPCR_RMODE_MASK;
+pub const FPCR_WRITABLE_MASK: u32 = FPCR_AHP | FPCR_DN | FPCR_FZ | FPCR_FZ16 | FPCR_RMODE_MASK;
 
 /// FPSR cumulative exception bit masks.
 pub const FPSR_IOC: u32 = 1 << 0;

@@ -15,8 +15,9 @@ use luigi_testvec::Rng;
 
 use crate::Result;
 
-/// Features Luigi advertises to guests, in llvm-mc `-mattr` syntax (ARMv8.0-A + LSE + CRC32 + FP/SIMD + AES/SHA2).
-const MATTR: &str = "+v8a,+lse,+crc,+fp-armv8,+neon,+aes,+sha2";
+/// Features Luigi advertises to guests, in llvm-mc `-mattr` syntax (ARMv8.0-A + LSE + LRCPC + DotProd + FP16 +
+/// CRC32 + FP/SIMD + AES/SHA2).
+const MATTR: &str = "+v8a,+lse,+crc,+fp-armv8,+neon,+aes,+sha2,+rcpc,+dotprod,+fullfp16";
 
 /// Deterministic sweep over the scalar and vector Advanced SIMD two-register miscellaneous
 /// encodings (`01 U 11110 size 10000 opcode 10 Rn Rd` and `0 Q U 01110 size 10000 opcode 10 Rn Rd`).
@@ -113,15 +114,24 @@ pub fn fuzz_decoder(count: usize) -> Result {
     writer.join().expect("writer").map_err(|e| e.to_string())?;
 
     // stderr: "<stdin>:LINE:COL: warning: invalid instruction encoding"
+    //         "<stdin>:LINE:COL: warning: potentially undefined instruction encoding"
     let stderr = String::from_utf8_lossy(&output.stderr);
     let mut invalid = vec![false; words.len()];
-    for line in stderr.lines().filter(|l| l.contains("invalid instruction encoding")) {
+    let mut potentially_undefined = vec![false; words.len()];
+    for line in stderr.lines() {
+        let marks = if line.contains("invalid instruction encoding") {
+            &mut invalid
+        } else if line.contains("potentially undefined instruction encoding") {
+            &mut potentially_undefined
+        } else {
+            continue;
+        };
         let n: usize = line
             .split(':')
             .nth(1)
             .and_then(|n| n.trim().parse().ok())
             .ok_or("cannot parse llvm-mc output")?;
-        invalid[n - 1] = true;
+        marks[n - 1] = true;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut texts = stdout
@@ -143,6 +153,14 @@ pub fn fuzz_decoder(count: usize) -> Result {
             continue;
         }
         if llvm_text.as_deref().is_some_and(llvm_quirk) {
+            continue;
+        }
+        if potentially_undefined[i]
+            && llvm_text
+                .as_deref()
+                .is_some_and(|t| t.trim_start().starts_with("ldapr"))
+        {
+            // `LDAPR` with Rs != 11111 is constrained unpredictable: LLVM decodes it, Luigi treats it as Undefined.
             continue;
         }
         let ours_valid = !matches!(insn, Insn::Undefined | Insn::Udf { .. });

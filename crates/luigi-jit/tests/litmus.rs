@@ -133,6 +133,8 @@ const STLR_W2_X1: u32 = 0x889f_fc22;
 const STLR_W2_X0: u32 = 0x889f_fc02;
 const LDAR_W0_X1: u32 = 0x88df_fc20;
 const LDAR_W3_X1: u32 = 0x88df_fc23;
+// ldapr w0, [x1]
+const LDAPR_W0_X1: u32 = 0xb8bf_c020;
 // ldar w0, [x0], ldar w1, [x1]
 const LDAR_W0_X0: u32 = 0x88df_fc00;
 const LDAR_W1_X1: u32 = 0x88df_fc21;
@@ -222,6 +224,39 @@ fn message_passing_ldar_stlr() {
         |_mem, r| r.get(0) == 1 && r.get(1) == 0,
     );
     assert_eq!(forbidden, 0, "message passing with LDAR/STLR violated");
+}
+
+#[test]
+fn message_passing_ldapr_stlr() {
+    let writer = [STR_W2_X3, STLR_W2_X1, BRK];
+    let reader = [LDAPR_W0_X1, LDR_W4_X3, BRK];
+    let forbidden = run_litmus(
+        &[&writer, &reader],
+        2000,
+        |mem| {
+            store_w32(mem, FLAG, 0);
+            store_w32(mem, DATA, 0);
+        },
+        |role, ctx| {
+            if role == 0 {
+                ctx.regs[1] = FLAG;
+                ctx.regs[2] = 1;
+                ctx.regs[3] = DATA;
+            } else {
+                ctx.regs[1] = FLAG;
+                ctx.regs[3] = DATA;
+            }
+        },
+        |role, jit, ctx, mem, results| {
+            run_once_brk(jit, ctx, mem);
+            if role == 1 {
+                results.set(0, ctx.regs[0]);
+                results.set(1, ctx.regs[4]);
+            }
+        },
+        |_mem, r| r.get(0) == 1 && r.get(1) == 0,
+    );
+    assert_eq!(forbidden, 0, "message passing with LDAPR/STLR violated");
 }
 
 #[test]

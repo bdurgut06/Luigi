@@ -70,6 +70,11 @@ pub fn block_profile_enabled() -> bool {
     env().block_profile_path.is_some()
 }
 
+/// Whether a persistent cache directory was requested, so the exit hook must flush it.
+pub fn persistent_cache_requested() -> bool {
+    std::env::var_os("LUIGI_CACHE_DIR").is_some_and(|dir| !dir.is_empty())
+}
+
 // ---- Map files -----------------------------------------------------------------------------------------
 
 /// One entry of a perf map: `start size name`, all numbers in hexadecimal without `0x`.
@@ -494,6 +499,9 @@ pub struct JitSummary {
     pub invalidations: u64,
     pub block_map_hits: u64,
     pub block_map_misses: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_loaded: u64,
 }
 
 static JIT_SUMMARY: OnceLock<Mutex<Option<JitSummary>>> = OnceLock::new();
@@ -501,7 +509,7 @@ static JIT_SUMMARY: OnceLock<Mutex<Option<JitSummary>>> = OnceLock::new();
 /// Per-vCPU exit statistics. `record` is a no-op unless `LUIGI_STATS=1`.
 pub struct ExitStats {
     enabled: bool,
-    counts: [AtomicU64; 16],
+    counts: [AtomicU64; 17],
     sysregs: Mutex<HashMap<u16, u64>>,
     mmio_pages: Mutex<HashMap<u64, u64>>,
 }
@@ -641,11 +649,14 @@ impl ExitStats {
             "    block map hits: {}, misses: {}, hit rate: {hit_rate:.2}%",
             s.block_map_hits, s.block_map_misses
         );
+        let _ = writeln!(out, "    persistent cache hits: {}", s.cache_hits);
+        let _ = writeln!(out, "    persistent cache misses: {}", s.cache_misses);
+        let _ = writeln!(out, "    persistent cache loaded: {}", s.cache_loaded);
         out
     }
 }
 
-const ALL_EXIT_CMDS: [ExitCmd; 15] = [
+const ALL_EXIT_CMDS: [ExitCmd; 16] = [
     ExitCmd::Translate,
     ExitCmd::Mmio,
     ExitCmd::Hvc,
@@ -661,6 +672,7 @@ const ALL_EXIT_CMDS: [ExitCmd; 15] = [
     ExitCmd::TimerSync,
     ExitCmd::Undeliverable,
     ExitCmd::Kick,
+    ExitCmd::Debug,
 ];
 
 fn exit_cmd_name(cmd: ExitCmd) -> &'static str {
@@ -680,6 +692,7 @@ fn exit_cmd_name(cmd: ExitCmd) -> &'static str {
         ExitCmd::TimerSync => "TimerSync",
         ExitCmd::Undeliverable => "Undeliverable",
         ExitCmd::Kick => "Kick",
+        ExitCmd::Debug => "Debug",
     }
 }
 
@@ -687,7 +700,9 @@ fn exit_cmd_name(cmd: ExitCmd) -> &'static str {
 /// flushes map files. `block_map` holds the block map hits and misses of all vCPUs.
 pub fn finish_vm(jit: &JitService, stats: &ExitStats, block_map: (u64, u64)) {
     let env = env();
+    jit.flush_cache();
     if env.stats {
+        let cache = jit.cache_stats().unwrap_or_default();
         let summary = JitSummary {
             blocks_translated: jit.translations,
             host_bytes: jit.host_bytes,
@@ -697,6 +712,9 @@ pub fn finish_vm(jit: &JitService, stats: &ExitStats, block_map: (u64, u64)) {
             invalidations: jit.invalidations,
             block_map_hits: block_map.0,
             block_map_misses: block_map.1,
+            cache_hits: cache.hits,
+            cache_misses: cache.misses,
+            cache_loaded: cache.loaded,
         };
         *JIT_SUMMARY
             .get_or_init(|| Mutex::new(None))
@@ -814,6 +832,9 @@ mod tests {
             invalidations: 2,
             block_map_hits: 3,
             block_map_misses: 1,
+            cache_hits: 5,
+            cache_misses: 2,
+            cache_loaded: 7,
         };
         let report = stats.format_report(Some(&summary));
         assert!(report.contains("SysReg=3"));
@@ -821,6 +842,9 @@ mod tests {
         assert!(report.contains("0x30c8"));
         assert!(report.contains("0x30c8: 2"));
         assert!(report.contains("0x8000000: 2"));
+        assert!(report.contains("persistent cache hits: 5"));
+        assert!(report.contains("persistent cache misses: 2"));
+        assert!(report.contains("persistent cache loaded: 7"));
         assert!(report.contains("blocks translated: 4"));
         assert!(report.contains("average translation time per block: 2000000.0 ns"));
         assert!(report.contains("capacity flushes: 1"));

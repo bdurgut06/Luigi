@@ -11,7 +11,7 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 use luigi_vmm::{ExternalConfig, ExternalVcpu, ExternalVm, KickHandle, VcpuState, VmmExit};
 
 /// Version of the C ABI described by `luigi.h`. Bump it on every incompatible change.
-pub const LUIGI_ABI_VERSION: u32 = 3;
+pub const LUIGI_ABI_VERSION: u32 = 4;
 
 /// Flag for [`luigi_mem_map`] indicating a read-only RAM/ROM region.
 pub const LUIGI_MEM_READONLY: u32 = 1 << 0;
@@ -99,6 +99,7 @@ pub enum LuigiExitKind {
     Brk = 7,
     Hlt = 8,
     Error = 9,
+    Debug = 10,
 }
 
 /// Exit payload populated by [`luigi_vcpu_run`].
@@ -163,6 +164,7 @@ pub struct LuigiVcpuState {
     pub cntp_ctl_el0: u64,
     pub cntp_cval_el0: u64,
     pub cntfrq_el0: u64,
+    pub cntvoff_el2: u64,
     pub contextidr_el1: u64,
     pub par_el1: u64,
     pub amair_el1: u64,
@@ -205,6 +207,7 @@ impl From<VcpuState> for LuigiVcpuState {
             cntp_ctl_el0: s.cntp_ctl_el0,
             cntp_cval_el0: s.cntp_cval_el0,
             cntfrq_el0: s.cntfrq_el0,
+            cntvoff_el2: s.cntvoff_el2,
             contextidr_el1: s.contextidr_el1,
             par_el1: s.par_el1,
             amair_el1: s.amair_el1,
@@ -249,6 +252,7 @@ impl From<LuigiVcpuState> for VcpuState {
             cntp_ctl_el0: s.cntp_ctl_el0,
             cntp_cval_el0: s.cntp_cval_el0,
             cntfrq_el0: s.cntfrq_el0,
+            cntvoff_el2: s.cntvoff_el2,
             contextidr_el1: s.contextidr_el1,
             par_el1: s.par_el1,
             amair_el1: s.amair_el1,
@@ -469,6 +473,92 @@ pub unsafe extern "C" fn luigi_vm_set_clock_running(vm: *mut LuigiVm, running: b
     })
 }
 
+/// Drops all translated code, shadow page tables, TLBs, lookup tables, block map and exclusive monitors before a
+/// loadvm restores guest memory. Call it with every vCPU stopped. May be called from any thread.
+///
+/// # Safety
+/// `vm` must be a valid handle returned by [`luigi_vm_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn luigi_vm_flush(vm: *mut LuigiVm) -> i32 {
+    catch_i32(|| {
+        if vm.is_null() {
+            return Err("luigi_vm_flush: null vm".into());
+        }
+        // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
+        let vm_ref = unsafe { &*vm };
+        vm_ref.vm.flush_guest_state().map_err(|e| e.to_string())
+    })
+}
+
+/// Drops the translations of the guest physical page containing `guest_pa` and clears lookup tables.
+///
+/// # Safety
+/// `vm` must be a valid handle returned by [`luigi_vm_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn luigi_vm_drop_guest_page(vm: *mut LuigiVm, guest_pa: u64) -> i32 {
+    catch_i32(|| {
+        if vm.is_null() {
+            return Err("luigi_vm_drop_guest_page: null vm".into());
+        }
+        // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
+        let vm_ref = unsafe { &*vm };
+        vm_ref.vm.drop_guest_page(guest_pa).map_err(|e| e.to_string())
+    })
+}
+
+/// Reads the current guest physical counter (`CNTPCT_EL0`) into `out`.
+///
+/// # Safety
+/// `vm` must be a valid handle returned by [`luigi_vm_create`] and `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn luigi_vm_get_counter(vm: *mut LuigiVm, out: *mut u64) -> i32 {
+    catch_i32(|| {
+        if vm.is_null() || out.is_null() {
+            return Err("luigi_vm_get_counter: null pointer".into());
+        }
+        // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
+        let vm_ref = unsafe { &*vm };
+        // SAFETY: checked non-null writable `out`.
+        unsafe { *out = vm_ref.vm.current_cntpct() };
+        Ok(())
+    })
+}
+
+/// Sets the guest physical counter value while the VM is stopped, so guest time continues after loadvm.
+///
+/// # Safety
+/// `vm` must be a valid handle returned by [`luigi_vm_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn luigi_vm_set_counter(vm: *mut LuigiVm, cntpct: u64) -> i32 {
+    catch_i32(|| {
+        if vm.is_null() {
+            return Err("luigi_vm_set_counter: null vm".into());
+        }
+        // SAFETY: checked non-null; caller guarantees valid `LuigiVm`.
+        let vm_ref = unsafe { &*vm };
+        vm_ref.vm.set_cntpct(cntpct);
+        Ok(())
+    })
+}
+
+/// Tells a vCPU whether to single-step and whether software breakpoints are installed.
+///
+/// # Safety
+/// `vcpu` must be a valid handle returned by [`luigi_vcpu_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn luigi_vcpu_set_debug(vcpu: *mut LuigiVcpu, single_step: bool, breakpoints: bool) -> i32 {
+    catch_i32(|| {
+        if vcpu.is_null() {
+            return Err("luigi_vcpu_set_debug: null vcpu".into());
+        }
+        // SAFETY: checked non-null; caller guarantees valid `LuigiVcpu`.
+        let vcpu_ref = unsafe { &*vcpu };
+        let vcpu_state = lock_vcpu(vcpu_ref)?;
+        vcpu_state.set_debug_flags(single_step, breakpoints);
+        Ok(())
+    })
+}
+
 /// Creates a vCPU handle for `index`, which must be below `max_vcpus` and not created before. Each index can be
 /// created once; errors are reported through [`luigi_last_error`] and return NULL. May be called from any thread.
 ///
@@ -614,6 +704,11 @@ pub unsafe extern "C" fn luigi_vcpu_run(vcpu: *mut LuigiVcpu, out_exit: *mut Lui
             VmmExit::Hlt { imm, pc } => LuigiExit {
                 kind: LuigiExitKind::Hlt,
                 addr_or_reg: imm as u64,
+                pc,
+                ..LuigiExit::default()
+            },
+            VmmExit::Debug { pc } => LuigiExit {
+                kind: LuigiExitKind::Debug,
                 pc,
                 ..LuigiExit::default()
             },

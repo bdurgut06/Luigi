@@ -85,11 +85,15 @@ pass before moving on.
 - UEFI boot (EDK2), common distro installers (Debian, Fedora, Alpine)
 - `savevm`/`loadvm`, migration, gdbstub
 - **Exit:** install and run a distro end-to-end from virt-manager.
+- **Status:** implemented, **exit criterion not yet met**: no distro has been installed through libvirt or virt-manager.
+  - `cargo xtask install <alpine|debian|fedora>` installs unattended through UEFI, boots the installed disk and logs in.
+    Alpine 3.21, Debian 13 and Fedora 45 pass. Fedora is slow: 40 minutes to install and 4 minutes for the first boot.
+  - `cargo xtask libvirt test` boots the Alpine ISO through libvirt and checks that it runs on Luigi.
+  - `savevm`/`loadvm`, live migration on one host, and gdb breakpoints and single step work with a Linux guest.
 
 ## Later / ideas
 - User-mode front end (run arm64 Linux binaries directly)
 - SVE/SVE2 on AVX-512
-- Persistent translation cache across runs
 - 16K/64K granules, 52-bit addressing, more v8.x/v9 features
 
 ## Performance targets
@@ -133,6 +137,16 @@ These are aspirational and will be revised after M2/M3 measurements.
 - `gzip` spends 58 % of its instructions in one match loop. Few branches are mispredicted there and the loop runs at under
   three instructions per cycle, because each round waits for a load from a 64 KiB table. Native code waits for it too, so 4×
   over TCG may be out of reach for it.
-- CoreMark is limited by the number of x86 instructions. Next candidates: do not save flags that the next compare
-  overwrites (about 5 % fewer instructions), and keep guest registers in host registers across loop iterations.
-- The initramfs boot runs most code only once or twice, so translation dominates it.
+- CoreMark is limited by the number of x86 instructions.
+- The initramfs boot runs most code only once or twice, so translation dominates it. The persistent translation cache
+  (`LUIGI_CACHE_DIR`, off by default) removes most of that on the second and later boots: the kernel reaches `/init` after
+  0.74 s instead of 1.14 s (TCG: 1.10 s; means of three runs, 2026-12-24).
+
+**Tried for CoreMark and removed (2026-12-24).** Both ideas once listed here were built, tested and measured:
+
+- *Not saving flags that the exit's target overwrites:* no measurable gain. Moving a flag save into the one exit that needs
+  it made CoreMark run 9.6 % **more** instructions, because that exit is then no longer a single jump and repeats the compare.
+- *Keeping guest registers in host registers across a one-block loop:* 2 to 4 % slower.
+
+Compared with the commit before this work, measured on the same day with two runs each, CoreMark is 1 % and `sqlite3` 7 %
+faster; `gzip -6` is 6 % and fork + exec 5 % slower.

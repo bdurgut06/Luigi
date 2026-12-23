@@ -5,8 +5,8 @@
 //! `FZ`, `DN`, `AHP`, subnormals, NaN propagation, and cumulative `FPSR` exception flags.
 
 use crate::{
-    FPCR_AHP, FPCR_DN, FPCR_FZ, FPCR_RMODE_MASK, FPCR_RMODE_SHIFT, FPSR_DZC, FPSR_IDC, FPSR_IOC, FPSR_IXC, FPSR_OFC,
-    FPSR_UFC, FpState,
+    FPCR_AHP, FPCR_DN, FPCR_FZ, FPCR_FZ16, FPCR_RMODE_MASK, FPCR_RMODE_SHIFT, FPSR_DZC, FPSR_IDC, FPSR_IOC, FPSR_IXC,
+    FPSR_OFC, FPSR_UFC, FpState,
 };
 
 /// Rounding modes matching `FPCR.RMode` (plus tie-away `RA` and round-to-odd `RO`).
@@ -49,6 +49,21 @@ pub fn fpcr_dn(fpcr: u32) -> bool {
 #[inline]
 pub fn fpcr_ahp(fpcr: u32) -> bool {
     (fpcr & FPCR_AHP) != 0
+}
+
+#[inline]
+pub fn fpcr_fz16(fpcr: u32) -> bool {
+    (fpcr & FPCR_FZ16) != 0
+}
+
+/// Flush-to-zero applies per format: FZ16 for half, FZ for single/double.
+#[inline]
+fn fz_enabled(fmt: Fmt, fpcr: u32) -> bool {
+    if fmt == Fmt::F16 {
+        fpcr_fz16(fpcr)
+    } else {
+        fpcr_fz(fpcr)
+    }
 }
 
 /// IEEE-754 binary format descriptor (`f16`, `f32`, `f64`).
@@ -206,7 +221,7 @@ enum Class {
 }
 
 #[inline]
-fn unpack(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32, fz_enable: bool) -> Class {
+fn unpack(fmt: Fmt, raw: u64, fpsr: &mut u32, fz_enable: bool) -> Class {
     let bits = fmt.mask(raw);
     let sign = fmt.sign(bits);
     let exp_raw = ((bits & fmt.exp_mask()) >> fmt.frac_bits()) as i32;
@@ -223,9 +238,11 @@ fn unpack(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32, fz_enable: bool) -> Cla
     } else if exp_raw == 0 {
         if frac == 0 {
             Class::Zero(sign)
-        } else if fz_enable && fpcr_fz(fpcr) {
-            // ARMv8-A: FZ flushes input denormals to signed zero and sets FPSR.IDC.
-            *fpsr |= FPSR_IDC;
+        } else if fz_enable {
+            // FZ16 flushes half input denormals without setting IDC; FZ sets IDC.
+            if fmt != Fmt::F16 {
+                *fpsr |= FPSR_IDC;
+            }
             Class::Zero(sign)
         } else {
             let shift = 63 - (64 - frac.leading_zeros());
@@ -276,8 +293,8 @@ fn process_nans2(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> Option<
     } else {
         return None;
     };
-    let fz = fmt != Fmt::F16;
-    if fz && fpcr_fz(fpcr) && (is_subnormal(fmt, a) || is_subnormal(fmt, b)) {
+    // Only FZ reports flushed inputs; FZ16 does not.
+    if fmt != Fmt::F16 && fpcr_fz(fpcr) && (is_subnormal(fmt, a) || is_subnormal(fmt, b)) {
         *fpsr |= FPSR_IDC;
     }
     Some(res)
@@ -328,7 +345,6 @@ fn pack(
     mut exp: i32,
     mut sig: u64,
     mut sticky: bool,
-    fpcr: u32,
     fpsr: &mut u32,
     mode: RMode,
     fz_enable: bool,
@@ -354,7 +370,7 @@ fn pack(
 
     // Subnormal / underflow path.
     if exp < fmt.min_exp() {
-        let fz = fz_enable && fpcr_fz(fpcr);
+        let fz = fz_enable;
         // Check tininess before rounding (ARMv8-A detects tininess before rounding per Arm ARM).
         if fz {
             *fpsr |= FPSR_UFC;
@@ -431,7 +447,6 @@ fn pack_u128(
     mut exp: i32,
     mut sig: u128,
     mut sticky: bool,
-    fpcr: u32,
     fpsr: &mut u32,
     mode: RMode,
     fz_enable: bool,
@@ -453,19 +468,11 @@ fn pack_u128(
     let lo = sig as u64;
     sticky |= lo != 0;
     let sig64 = (sig >> 64) as u64;
-    pack(fmt, sign, exp, sig64, sticky, fpcr, fpsr, mode, fz_enable)
+    pack(fmt, sign, exp, sig64, sticky, fpsr, mode, fz_enable)
 }
 
 #[inline]
-fn pack_f16_ahp(
-    sign: bool,
-    mut exp: i32,
-    mut sig: u64,
-    mut sticky: bool,
-    fpcr: u32,
-    fpsr: &mut u32,
-    mode: RMode,
-) -> u64 {
+fn pack_f16_ahp(sign: bool, mut exp: i32, mut sig: u64, mut sticky: bool, fpsr: &mut u32, mode: RMode) -> u64 {
     // Alternative half-precision (`FPCR.AHP = 1`): exp=31 is normal (max_exp = 16), no Inf/NaN.
     if sig == 0 {
         return Fmt::F16.zero(sign);
@@ -483,10 +490,6 @@ fn pack_f16_ahp(
     let fbits = 10u32;
     let drop = 62 - fbits;
     if exp < -14 {
-        if fpcr_fz(fpcr) {
-            *fpsr |= FPSR_UFC;
-            return Fmt::F16.zero(sign);
-        }
         let total_drop = drop + (-14 - exp) as u32;
         let (mant, rb, st) = if total_drop >= 64 {
             let rb = total_drop == 64 && (sig >> 63) != 0;
@@ -554,7 +557,6 @@ fn add_norm_u128(
     sb: bool,
     eb: i32,
     mb: u128,
-    fpcr: u32,
     fpsr: &mut u32,
     mode: RMode,
     fz_enable: bool,
@@ -570,7 +572,7 @@ fn add_norm_u128(
     if s_big == s_sm {
         let sum = m_big.wrapping_add(m_sm_sh);
         // `m_big` has bit 126 set, so sum fits in u128 (at most bit 127 set).
-        pack_u128(fmt, s_big, e_big, sum, sticky, fpcr, fpsr, mode, fz_enable)
+        pack_u128(fmt, s_big, e_big, sum, sticky, fpsr, mode, fz_enable)
     } else {
         let mut mag = m_big - m_sm_sh;
         if sticky {
@@ -589,24 +591,24 @@ fn add_norm_u128(
                 // Exact value is `(m_big - m_sm_sh - eps) = (mag + (1 - eps))`.
                 // Wait: if we just pass `sticky = true` with `mag`, `mag + (1 - eps)` has all 1s below LSB!
                 let ones = (1u128 << sh) - 1;
-                return pack_u128(fmt, s_big, e_res, m_res | ones, true, fpcr, fpsr, mode, fz_enable);
+                return pack_u128(fmt, s_big, e_res, m_res | ones, true, fpsr, mode, fz_enable);
             }
-            return pack_u128(fmt, s_big, e_big, mag, true, fpcr, fpsr, mode, fz_enable);
+            return pack_u128(fmt, s_big, e_big, mag, true, fpsr, mode, fz_enable);
         }
         if mag == 0 {
             return fmt.zero(mode == RMode::Rm);
         }
-        pack_u128(fmt, s_big, e_big, mag, false, fpcr, fpsr, mode, fz_enable)
+        pack_u128(fmt, s_big, e_big, mag, false, fpsr, mode, fz_enable)
     }
 }
 
 pub fn fadd(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if let Some(nan) = process_nans2(fmt, a, b, fpcr, fpsr) {
         return nan;
     }
-    let ca = unpack(fmt, a, fpcr, fpsr, fz);
-    let cb = unpack(fmt, b, fpcr, fpsr, fz);
+    let ca = unpack(fmt, a, fpsr, fz);
+    let cb = unpack(fmt, b, fpsr, fz);
     let mode = fpcr_rmode(fpcr);
     match (ca, cb) {
         (Class::Inf(sa), Class::Inf(sb)) => {
@@ -627,7 +629,7 @@ pub fn fadd(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
             }
         }
         (Class::Zero(_), Class::Norm { sign, exp, sig }) | (Class::Norm { sign, exp, sig }, Class::Zero(_)) => {
-            pack(fmt, sign, exp, sig, false, fpcr, fpsr, mode, fz)
+            pack(fmt, sign, exp, sig, false, fpsr, mode, fz)
         }
         (
             Class::Norm {
@@ -648,7 +650,6 @@ pub fn fadd(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
             sb,
             eb,
             (mb as u128) << 64,
-            fpcr,
             fpsr,
             mode,
             fz,
@@ -665,12 +666,12 @@ pub fn fsub(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
 }
 
 pub fn fmul(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if let Some(nan) = process_nans2(fmt, a, b, fpcr, fpsr) {
         return nan;
     }
-    let ca = unpack(fmt, a, fpcr, fpsr, fz);
-    let cb = unpack(fmt, b, fpcr, fpsr, fz);
+    let ca = unpack(fmt, a, fpsr, fz);
+    let cb = unpack(fmt, b, fpsr, fz);
     let mode = fpcr_rmode(fpcr);
     match (ca, cb) {
         (Class::Inf(_), Class::Zero(_)) | (Class::Zero(_), Class::Inf(_)) => {
@@ -707,9 +708,9 @@ pub fn fmul(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
                 let st = (prod & 1) != 0;
                 prod >>= 1;
                 exp += 1;
-                return pack_u128(fmt, sa ^ sb, exp, prod, st, fpcr, fpsr, mode, fz);
+                return pack_u128(fmt, sa ^ sb, exp, prod, st, fpsr, mode, fz);
             }
-            pack_u128(fmt, sa ^ sb, exp, prod, false, fpcr, fpsr, mode, fz)
+            pack_u128(fmt, sa ^ sb, exp, prod, false, fpsr, mode, fz)
         }
         _ => unreachable!(),
     }
@@ -717,13 +718,13 @@ pub fn fmul(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
 
 /// Fused multiply-add: `a + b * c` with single rounding (ARMv8-A `FPMulAdd`).
 pub fn ffma(fmt: Fmt, a: u64, b: u64, c: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     let mode = fpcr_rmode(fpcr);
 
     // Check ARMv8-A special `0 * Inf + QNaN`: raises IOC and returns default NaN!
-    let ca_raw = unpack(fmt, a, fpcr, fpsr, fz);
-    let cb_raw = unpack(fmt, b, fpcr, fpsr, fz);
-    let cc_raw = unpack(fmt, c, fpcr, fpsr, fz);
+    let ca_raw = unpack(fmt, a, fpsr, fz);
+    let cb_raw = unpack(fmt, b, fpsr, fz);
+    let cc_raw = unpack(fmt, c, fpsr, fz);
     let mul_invalid = matches!(
         (cb_raw, cc_raw),
         (Class::Inf(_), Class::Zero(_)) | (Class::Zero(_), Class::Inf(_))
@@ -772,7 +773,7 @@ pub fn ffma(fmt: Fmt, a: u64, b: u64, c: u64, fpcr: u32, fpsr: &mut u32) -> u64 
             }
         }
         (Class::Norm { sign, exp, sig }, Class::Zero(_), _) | (Class::Norm { sign, exp, sig }, _, Class::Zero(_)) => {
-            pack(fmt, sign, exp, sig, false, fpcr, fpsr, mode, fz)
+            pack(fmt, sign, exp, sig, false, fpsr, mode, fz)
         }
         (
             Class::Zero(_),
@@ -793,9 +794,9 @@ pub fn ffma(fmt: Fmt, a: u64, b: u64, c: u64, fpcr: u32, fpsr: &mut u32) -> u64 
                 let st = (prod & 1) != 0;
                 prod >>= 1;
                 exp += 1;
-                return pack_u128(fmt, sb ^ sc, exp, prod, st, fpcr, fpsr, mode, fz);
+                return pack_u128(fmt, sb ^ sc, exp, prod, st, fpsr, mode, fz);
             }
-            pack_u128(fmt, sb ^ sc, exp, prod, false, fpcr, fpsr, mode, fz)
+            pack_u128(fmt, sb ^ sc, exp, prod, false, fpsr, mode, fz)
         }
         (
             Class::Norm {
@@ -837,7 +838,7 @@ pub fn ffma(fmt: Fmt, a: u64, b: u64, c: u64, fpcr: u32, fpsr: &mut u32) -> u64 
             let sticky_sm = sm_st || sh_st;
             if s_big == s_sm {
                 let sum = m_big.wrapping_add(m_sm_sh);
-                pack_u128(fmt, s_big, e_big, sum, big_st || sticky_sm, fpcr, fpsr, mode, fz)
+                pack_u128(fmt, s_big, e_big, sum, big_st || sticky_sm, fpsr, mode, fz)
             } else {
                 // Careful when `big_st` and `sticky_sm` are both possible (here `va` is exact so `big_st` is only true if `prod` shifted 1 bit).
                 // Use 256-bit exact difference for complete bit-exactness!
@@ -888,7 +889,7 @@ pub fn ffma(fmt: Fmt, a: u64, b: u64, c: u64, fpcr: u32, fpsr: &mut u32) -> u64 
                 if st && sm_extra && d_hi == 0 {
                     // Shouldn't happen since normalized.
                 }
-                pack_u128(fmt, s_big, res_exp, d_hi, st, fpcr, fpsr, mode, fz)
+                pack_u128(fmt, s_big, res_exp, d_hi, st, fpsr, mode, fz)
             }
         }
         _ => unreachable!(),
@@ -896,12 +897,12 @@ pub fn ffma(fmt: Fmt, a: u64, b: u64, c: u64, fpcr: u32, fpsr: &mut u32) -> u64 
 }
 
 pub fn fdiv(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if let Some(nan) = process_nans2(fmt, a, b, fpcr, fpsr) {
         return nan;
     }
-    let ca = unpack(fmt, a, fpcr, fpsr, fz);
-    let cb = unpack(fmt, b, fpcr, fpsr, fz);
+    let ca = unpack(fmt, a, fpsr, fz);
+    let cb = unpack(fmt, b, fpsr, fz);
     let mode = fpcr_rmode(fpcr);
     match (ca, cb) {
         (Class::Inf(_), Class::Inf(_)) | (Class::Zero(_), Class::Zero(_)) => {
@@ -944,18 +945,18 @@ pub fn fdiv(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
                 rem <<= 1;
             }
             let sticky = rem != 0;
-            pack(fmt, sa ^ sb, exp, q, sticky, fpcr, fpsr, mode, fz)
+            pack(fmt, sa ^ sb, exp, q, sticky, fpsr, mode, fz)
         }
         _ => unreachable!(),
     }
 }
 
 pub fn fsqrt(fmt: Fmt, a: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if fmt.is_nan(a) {
         return process_nan(fmt, a, fpcr, fpsr);
     }
-    let ca = unpack(fmt, a, fpcr, fpsr, fz);
+    let ca = unpack(fmt, a, fpsr, fz);
     let mode = fpcr_rmode(fpcr);
     match ca {
         Class::Zero(s) => fmt.zero(s),
@@ -988,7 +989,7 @@ pub fn fsqrt(fmt: Fmt, a: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
                 bit >>= 2;
             }
             let sticky = rem != 0;
-            pack(fmt, false, res_exp, root as u64, sticky, fpcr, fpsr, mode, fz)
+            pack(fmt, false, res_exp, root as u64, sticky, fpsr, mode, fz)
         }
         _ => unreachable!(),
     }
@@ -996,14 +997,19 @@ pub fn fsqrt(fmt: Fmt, a: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
 
 /// ARMv8-A `FMAX` / `FMIN` (with `is_max`).
 pub fn fminmax(fmt: Fmt, a: u64, b: u64, is_max: bool, fpcr: u32, fpsr: &mut u32) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if let Some(nan) = process_nans2(fmt, a, b, fpcr, fpsr) {
         return nan;
     }
-    let ca = unpack(fmt, a, fpcr, fpsr, fz);
-    let cb = unpack(fmt, b, fpcr, fpsr, fz);
-    let a_val = fmt.mask(a);
-    let b_val = fmt.mask(b);
+    let ca = unpack(fmt, a, fpsr, fz);
+    let cb = unpack(fmt, b, fpsr, fz);
+    // A flushed input yields a zero, not its original bits.
+    let value = |class, raw| match class {
+        Class::Zero(sign) => fmt.zero(sign),
+        _ => fmt.mask(raw),
+    };
+    let a_val = value(ca, a);
+    let b_val = value(cb, b);
     let cmp = cmp_classes(ca, cb);
     if cmp == 0 {
         // Equal: handle +0 vs -0.
@@ -1027,15 +1033,12 @@ pub fn fminmaxnm(fmt: Fmt, a: u64, b: u64, is_max: bool, fpcr: u32, fpsr: &mut u
     if a_snan || b_snan || (a_qnan && b_qnan) {
         return process_nans2(fmt, a, b, fpcr, fpsr).unwrap();
     }
-    if a_qnan {
-        let fz = fmt != Fmt::F16;
-        let _ = unpack(fmt, b, fpcr, fpsr, fz);
-        return fmt.mask(b);
-    }
-    if b_qnan {
-        let fz = fmt != Fmt::F16;
-        let _ = unpack(fmt, a, fpcr, fpsr, fz);
-        return fmt.mask(a);
+    if a_qnan || b_qnan {
+        let number = if a_qnan { b } else { a };
+        return match unpack(fmt, number, fpsr, fz_enabled(fmt, fpcr)) {
+            Class::Zero(sign) => fmt.zero(sign),
+            _ => fmt.mask(number),
+        };
     }
     fminmax(fmt, a, b, is_max, fpcr, fpsr)
 }
@@ -1111,15 +1114,18 @@ fn cmp_classes(a: Class, b: Class) -> i32 {
 
 /// `FCMP`/`FCMPE` returning NZCV nibble (`N=8, Z=4, C=2, V=1`).
 pub fn fcmp(fmt: Fmt, a: u64, b: u64, signal_qnan: bool, fpcr: u32, fpsr: &mut u32) -> u8 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if fmt.is_nan(a) || fmt.is_nan(b) {
         if fmt.is_snan(a) || fmt.is_snan(b) || signal_qnan {
             *fpsr |= FPSR_IOC;
         }
+        if fmt != Fmt::F16 && fz && (is_subnormal(fmt, a) || is_subnormal(fmt, b)) {
+            *fpsr |= FPSR_IDC;
+        }
         return 0b0011; // unordered: N=0, Z=0, C=1, V=1
     }
-    let ca = unpack(fmt, a, fpcr, fpsr, fz);
-    let cb = unpack(fmt, b, fpcr, fpsr, fz);
+    let ca = unpack(fmt, a, fpsr, fz);
+    let cb = unpack(fmt, b, fpsr, fz);
     match cmp_classes(ca, cb) {
         0 => 0b0110,  // equal: Z=1, C=1
         -1 => 0b1000, // less: N=1
@@ -1147,8 +1153,9 @@ pub fn fcvt_float(
     let frac = bits & src_fmt.frac_mask();
     let max_raw_exp = (1i32 << src_fmt.exp_bits()) - 1;
     let mode = mode_override.unwrap_or_else(|| fpcr_rmode(fpcr));
-    let fz_src = src_fmt != Fmt::F16;
-    let fz_dst = dst_fmt != Fmt::F16;
+    // Conversions between formats ignore FZ16 (`FPUnpackCV`, `FPRoundCV`), so they never flush a half value.
+    let fz_src = src_fmt != Fmt::F16 && fpcr_fz(fpcr);
+    let fz_dst = dst_fmt != Fmt::F16 && fpcr_fz(fpcr);
 
     if exp_raw == max_raw_exp && !ahp_src {
         if frac == 0 {
@@ -1181,7 +1188,7 @@ pub fn fcvt_float(
         if frac == 0 {
             return dst_fmt.zero(sign);
         }
-        if fz_src && fpcr_fz(fpcr) {
+        if fz_src {
             *fpsr |= FPSR_IDC;
             return dst_fmt.zero(sign);
         }
@@ -1196,9 +1203,9 @@ pub fn fcvt_float(
     };
 
     if ahp_dst {
-        pack_f16_ahp(sign, exp, sig, false, fpcr, fpsr, mode)
+        pack_f16_ahp(sign, exp, sig, false, fpsr, mode)
     } else {
-        pack(dst_fmt, sign, exp, sig, false, fpcr, fpsr, mode, fz_dst)
+        pack(dst_fmt, sign, exp, sig, false, fpsr, mode, fz_dst)
     }
 }
 
@@ -1209,11 +1216,11 @@ fn fmt_mask_same(fmt: Fmt, v: u64) -> u64 {
 
 /// Round floating-point value to an integral floating-point value (`FRINT*`).
 pub fn frint(fmt: Fmt, a: u64, mode: RMode, exact: bool, fpcr: u32, fpsr: &mut u32) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if fmt.is_nan(a) {
         return process_nan(fmt, a, fpcr, fpsr);
     }
-    let c = unpack(fmt, a, fpcr, fpsr, fz);
+    let c = unpack(fmt, a, fpsr, fz);
     match c {
         Class::Zero(s) => fmt.zero(s),
         Class::Inf(s) => fmt.inf(s),
@@ -1253,7 +1260,7 @@ pub fn frint(fmt: Fmt, a: u64, mode: RMode, exact: bool, fpcr: u32, fpsr: &mut u
                     res >>= 1;
                     rexp += 1;
                 }
-                pack(fmt, sign, rexp, res, false, fpcr, fpsr, mode, fz)
+                pack(fmt, sign, rexp, res, false, fpsr, mode, fz)
             }
         }
         _ => unreachable!(),
@@ -1275,12 +1282,12 @@ pub fn fp_to_int(
     fpcr: u32,
     fpsr: &mut u32,
 ) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if fmt.is_nan(raw) {
         *fpsr |= FPSR_IOC;
         return 0;
     }
-    let c = unpack(fmt, raw, fpcr, fpsr, fz);
+    let c = unpack(fmt, raw, fpsr, fz);
     let max_u: u64 = if int_bits == 64 {
         u64::MAX
     } else {
@@ -1390,7 +1397,7 @@ pub fn fp_to_int(
 
 /// Convert signed/unsigned integer (with `fbits` fractional bits for fixed-point) to float.
 pub fn int_to_fp(fmt: Fmt, raw: u64, int_bits: u32, unsigned: bool, fbits: u32, fpcr: u32, fpsr: &mut u32) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     let mode = fpcr_rmode(fpcr);
     let masked = if int_bits == 64 {
         raw
@@ -1424,7 +1431,7 @@ pub fn int_to_fp(fmt: Fmt, raw: u64, int_bits: u32, unsigned: bool, fbits: u32, 
         // msb == 63
         (mag >> 1, (mag & 1) != 0)
     };
-    pack(fmt, sign, exp, sig, sticky, fpcr, fpsr, mode, fz)
+    pack(fmt, sign, exp, sig, sticky, fpsr, mode, fz)
 }
 
 // ---- ARMv8-A Reciprocal / Reciprocal Square-Root Estimate Tables ----
@@ -1466,11 +1473,11 @@ fn rsqrt_est(a: u32) -> u32 {
 
 pub fn frecpe(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
     let _ = RECIP_EST_TABLE;
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if fmt.is_nan(raw) {
         return process_nan(fmt, raw, fpcr, fpsr);
     }
-    let c = unpack(fmt, raw, fpcr, fpsr, fz);
+    let c = unpack(fmt, raw, fpsr, fz);
     let mode = fpcr_rmode(fpcr);
     match c {
         Class::Inf(s) => fmt.zero(s),
@@ -1483,6 +1490,10 @@ pub fn frecpe(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
             let scaled = (sig >> 54) as u32;
             let result_exp = -exp - 1;
             let min_exp = fmt.min_exp();
+            if fz && result_exp < min_exp {
+                *fpsr |= FPSR_UFC;
+                return fmt.zero(sign);
+            }
             if result_exp < min_exp - 2 {
                 *fpsr |= FPSR_UFC | FPSR_IXC;
                 return match mode {
@@ -1515,11 +1526,11 @@ pub fn frecpe(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
 }
 
 pub fn frsqrte(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if fmt.is_nan(raw) {
         return process_nan(fmt, raw, fpcr, fpsr);
     }
-    let c = unpack(fmt, raw, fpcr, fpsr, fz);
+    let c = unpack(fmt, raw, fpsr, fz);
     match c {
         Class::Zero(s) => {
             *fpsr |= FPSR_DZC;
@@ -1549,13 +1560,13 @@ pub fn frsqrte(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
 pub fn frecps(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
     // 2.0 - a * b (with ARMv8-A special: (Inf, 0) or (0, Inf) -> 2.0, NOT NaN!).
     // Per Arm ARM FPRecipStepFused, negate operand 1 BEFORE NaN processing.
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     let a = a ^ fmt.sign_mask();
     if let Some(nan) = process_nans2(fmt, a, b, fpcr, fpsr) {
         return nan;
     }
-    let ca = unpack(fmt, a, fpcr, fpsr, fz);
-    let cb = unpack(fmt, b, fpcr, fpsr, fz);
+    let ca = unpack(fmt, a, fpsr, fz);
+    let cb = unpack(fmt, b, fpsr, fz);
     if matches!(
         (ca, cb),
         (Class::Inf(_), Class::Zero(_)) | (Class::Zero(_), Class::Inf(_))
@@ -1568,13 +1579,13 @@ pub fn frecps(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
 pub fn frsqrts(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
     // (3.0 - a * b) / 2.0 (with ARMv8-A special: (Inf, 0) or (0, Inf) -> 1.5!).
     // Per Arm ARM FPRSqrtStepFused, negate operand 1 BEFORE NaN processing.
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     let a = a ^ fmt.sign_mask();
     if let Some(nan) = process_nans2(fmt, a, b, fpcr, fpsr) {
         return nan;
     }
-    let ca = unpack(fmt, a, fpcr, fpsr, fz);
-    let cb = unpack(fmt, b, fpcr, fpsr, fz);
+    let ca = unpack(fmt, a, fpsr, fz);
+    let cb = unpack(fmt, b, fpsr, fz);
     if matches!(
         (ca, cb),
         (Class::Inf(_), Class::Zero(_)) | (Class::Zero(_), Class::Inf(_))
@@ -1588,11 +1599,11 @@ pub fn frsqrts(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
 }
 
 pub fn frecpx(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if fmt.is_nan(raw) {
         return process_nan(fmt, raw, fpcr, fpsr);
     }
-    let c = unpack(fmt, raw, fpcr, fpsr, fz);
+    let c = unpack(fmt, raw, fpsr, fz);
     match c {
         Class::Zero(s) => {
             let max_raw = (1u64 << fmt.exp_bits()) - 1;
@@ -1600,7 +1611,7 @@ pub fn frecpx(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
         }
         Class::Inf(s) => fmt.zero(s),
         Class::Norm { sign, exp, .. } => {
-            if exp == fmt.min_exp() - 1 && fpcr_fz(fpcr) {
+            if exp == fmt.min_exp() - 1 && fz_enabled(fmt, fpcr) {
                 let max_raw = (1u64 << fmt.exp_bits()) - 1;
                 (if sign { fmt.sign_mask() } else { 0 }) | ((max_raw - 1) << fmt.frac_bits())
             } else {
@@ -1624,12 +1635,12 @@ pub fn frecpx(fmt: Fmt, raw: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
 }
 
 pub fn fmulx(fmt: Fmt, a: u64, b: u64, fpcr: u32, fpsr: &mut u32) -> u64 {
-    let fz = fmt != Fmt::F16;
+    let fz = fz_enabled(fmt, fpcr);
     if let Some(nan) = process_nans2(fmt, a, b, fpcr, fpsr) {
         return nan;
     }
-    let ca = unpack(fmt, a, fpcr, fpsr, fz);
-    let cb = unpack(fmt, b, fpcr, fpsr, fz);
+    let ca = unpack(fmt, a, fpsr, fz);
+    let cb = unpack(fmt, b, fpsr, fz);
     match (ca, cb) {
         (Class::Inf(sa), Class::Zero(sb)) | (Class::Zero(sa), Class::Inf(sb)) => fmt.two(sa ^ sb),
         _ => fmul(fmt, a, b, fpcr, fpsr),

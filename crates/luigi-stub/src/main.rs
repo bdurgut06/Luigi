@@ -157,15 +157,17 @@ fn lookup_pc(lookup_va: u64, pc: u64) -> Option<u64> {
 /// Looks up `pc`, requesting a translation from the host JIT on miss.
 ///
 /// Returns `Some(code_va)` to execute, or `None` if an Instruction Abort was injected (caller should re-loop).
-fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
-    let lookup_va = if el == 0 { ps.el0_lookup_va } else { ps.el1_lookup_va };
-    if let Some(host) = lookup_pc(lookup_va, pc) {
-        return Some(host);
+fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8, skip_cache: bool, aborted: &mut bool) -> Option<u64> {
+    if !skip_cache {
+        let lookup_va = if el == 0 { ps.el0_lookup_va } else { ps.el1_lookup_va };
+        if let Some(host) = lookup_pc(lookup_va, pc) {
+            return Some(host);
+        }
     }
 
     // Before exiting, try the shared block map. The walk runs on every hit so execute-permission checks
     // (P-1) are still enforced against the current page tables, exactly as the host translate path does.
-    if pc.is_multiple_of(4) {
+    if !skip_cache && pc.is_multiple_of(4) {
         let cfg = MmuConfig {
             sctlr: ps.sctlr_el1,
             tcr: ps.tcr_el1,
@@ -223,8 +225,10 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
     }
 
     // The host stores the block in the lookup table, even if the result is not used below.
-    // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
-    unsafe { shadow::get() }.log_lookup(el, pc);
+    if !skip_cache {
+        // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+        unsafe { shadow::get() }.log_lookup(el, pc);
+    }
     ps.exit_arg[0] = pc;
     ps.exit_arg[1] = el as u64;
     arch::host_exit(ps, ExitCmd::Translate);
@@ -250,6 +254,7 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8) -> Option<u64> {
         TRANSLATE_INSN_ABORT => {
             let fsc = ps.exit_res[1];
             sysreg::take_insn_abort(ps, pc, el, fsc);
+            *aborted = true;
             None
         }
         TRANSLATE_RETRY => None,
@@ -301,11 +306,19 @@ pub extern "C" fn _start() -> ! {
 fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
     let ctx = ps.ctx_va;
     let mut next_code_va: Option<u64> = None;
+    let mut step_report = false;
 
     loop {
         // Clear `pending` before reading any request word. A kick stores its request first and `pending` second, so
         // a kick that is missed below leaves `pending` set and the next block exits straight away.
         ctx_clear_pending(ctx);
+
+        if step_report {
+            step_report = false;
+            ps.exit_arg[0] = ctx_read_u64(ctx, CTX_PC);
+            arch::host_exit(ps, ExitCmd::Debug);
+            continue;
+        }
 
         // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
         if unsafe { shadow::get() }.apply_physmap_changes(ps) {
@@ -356,14 +369,24 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
             unsafe { shadow::get() }.select_user_form(ps);
         }
 
+        let stepping = ps.single_step.load(Ordering::Acquire) != 0;
         let pc = ctx_read_u64(ctx, CTX_PC);
+        let mut aborted = false;
         let code_va = match next_code_va.take() {
             Some(va) => va,
-            None => match resolve_block(ps, pc, el) {
+            None => match resolve_block(ps, pc, el, stepping, &mut aborted) {
                 Some(va) => va,
-                None => continue,
+                None => {
+                    if aborted && stepping {
+                        step_report = true;
+                    }
+                    continue;
+                }
             },
         };
+        if stepping {
+            step_report = true;
+        }
 
         // Switch CR3 and GS.base for the active address-space view.
         // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
@@ -416,7 +439,9 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
             EXIT_CHAIN => {
                 let site = ctx_read_u64(ctx, CTX_CHAIN_SITE);
                 let epoch = shadow::jit_epoch();
-                if let Some(target_va) = resolve_block(ps, exit_pc, el) {
+                if stepping {
+                    next_code_va = None;
+                } else if let Some(target_va) = resolve_block(ps, exit_pc, el, false, &mut aborted) {
                     // Only patch chains when the target stays in the same EL/view, and when translating it did not
                     // reset the code cache (`site` would then point into new code). EL0 code is shared between
                     // processes, so blocks of different forms of the user view must stay apart. Only cross-page chains
@@ -431,7 +456,9 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 }
             }
             EXIT_INDIRECT => {
-                next_code_va = resolve_block(ps, exit_pc, el);
+                if !stepping {
+                    next_code_va = resolve_block(ps, exit_pc, el, false, &mut aborted);
+                }
             }
             EXIT_PENDING => {}
             EXIT_EXCEPTION => match exc_idx {
@@ -466,6 +493,20 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                         ps.exit_arg[0] = imm as u64;
                         ps.exit_arg[1] = exit_pc;
                         arch::host_exit(ps, ExitCmd::Brk);
+                    } else if ps.debug_brk.load(Ordering::Acquire) != 0 {
+                        ps.exit_arg[0] = imm as u64;
+                        ps.exit_arg[1] = exit_pc;
+                        ps.exit_res[0] = 1;
+                        arch::host_exit(ps, ExitCmd::Brk);
+                        if ps.exit_res[0] != 0 {
+                            let esr = (0x3Cu64 << 26) | (1 << 25) | (imm as u64 & 0xFFFF);
+                            let off = sysreg::sync_vec_offset(ps);
+                            sysreg::take_exception(ps, off, esr, exit_pc);
+                        } else {
+                            // The host stopped on the breakpoint, not after a step: do not report a second stop
+                            // when the debugger resumes.
+                            step_report = false;
+                        }
                     } else {
                         let esr = (0x3Cu64 << 26) | (1 << 25) | (imm as u64 & 0xFFFF);
                         let off = sysreg::sync_vec_offset(ps);

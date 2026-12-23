@@ -38,6 +38,10 @@ impl MemMap {
         &self.regions
     }
 
+    pub fn regions_mut(&mut self) -> &mut [MappedRegion] {
+        &mut self.regions
+    }
+
     /// Allocates a non-overlapping `(slot, x86_gpa)` for a new region and inserts it.
     pub fn insert(
         &mut self,
@@ -81,18 +85,6 @@ impl MemMap {
         };
         self.regions.push(region);
         Ok(region)
-    }
-
-    /// Finds the region matching `(guest_pa, size)` exactly.
-    pub fn find(&self, guest_pa: u64, size: u64) -> Option<&MappedRegion> {
-        self.regions.iter().find(|r| r.guest_pa == guest_pa && r.size == size)
-    }
-
-    /// Finds the region matching `(guest_pa, size)` exactly.
-    pub fn find_mut(&mut self, guest_pa: u64, size: u64) -> Option<&mut MappedRegion> {
-        self.regions
-            .iter_mut()
-            .find(|r| r.guest_pa == guest_pa && r.size == size)
     }
 
     /// Removes the region matching `(guest_pa, size)` (or matching `guest_pa` if `size == 0`).

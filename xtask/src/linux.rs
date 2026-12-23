@@ -50,10 +50,12 @@ fn tail(s: &str, max_bytes: usize) -> &str {
     &s[start..]
 }
 
-/// The raw image behind the guest's virtio-blk disk.
+/// The image behind the guest's virtio-blk disk.
 pub enum Disk<'a> {
     ReadWrite(&'a Path),
     ReadOnly(&'a Path),
+    /// A qcow2 overlay, attached read-write.
+    ReadWriteQcow2(&'a Path),
 }
 
 pub const USAGE: &str = "usage: cargo xtask linux-boot [--accel <luigi|tcg>] [--smp N] [--memory MIB]";
@@ -84,14 +86,18 @@ pub fn parse(args: &[String]) -> Result<Args> {
 }
 
 pub struct SpawnOptions<'a> {
-    pub kernel: &'a Path,
-    pub initrd: &'a Path,
+    pub kernel: Option<&'a Path>,
+    pub initrd: Option<&'a Path>,
+    /// UEFI firmware; when set, QEMU exposes any `-kernel` through fw_cfg and boots firmware.
+    pub firmware: Option<&'a crate::firmware::Firmware>,
     pub accel: &'a str,
     pub append: &'a str,
     pub smp: u32,
     pub memory_mib: u64,
     /// Attached in order: the first is /dev/vda, the second /dev/vdb, and so on.
     pub disks: Vec<Disk<'a>>,
+    /// Attach a virtio-rng-pci device.
+    pub rng: bool,
 }
 
 pub struct Console {
@@ -102,8 +108,20 @@ pub struct Console {
     pub transcript: String,
     /// Whether console output is also printed as it arrives.
     pub echo: bool,
+    /// When set, `wait_until` and `wait_exit` print an elapsed-time line this often.
+    pub progress_interval: Option<Duration>,
+    log: Option<File>,
     pub start: Instant,
 }
+
+/// Console output after which an unattended installer waits forever.
+const FATAL_MARKERS: [&str; 5] = [
+    "Kernel panic - not syncing",
+    "ERROR!!!",                               // debian-installer dialog
+    "Installation step failed",               // debian-installer dialog
+    "The installation was stopped",           // Anaconda
+    "Please make a selection from the above", // Anaconda menu: the kickstart is incomplete
+];
 
 impl Console {
     pub fn spawn(qemu: &Path, opts: SpawnOptions) -> Result<Self> {
@@ -112,7 +130,7 @@ impl Console {
         let memory = format!("{}M", opts.memory_mib);
         cmd.args([
             "-M",
-            "virt,gic-version=3,virtualization=off,secure=off",
+            "virt,gic-version=3,virtualization=off",
             "-accel",
             opts.accel,
             "-cpu",
@@ -123,23 +141,36 @@ impl Console {
             &memory,
             "-nographic",
             "-no-reboot",
-            "-kernel",
-        ])
-        .arg(opts.kernel)
-        .arg("-initrd")
-        .arg(opts.initrd)
-        .arg("-append")
-        .arg(opts.append);
+        ]);
+        if let Some(firmware) = opts.firmware {
+            cmd.arg("-drive")
+                .arg(format!(
+                    "if=pflash,format=raw,readonly=on,unit=0,file={}",
+                    firmware.code.display()
+                ))
+                .arg("-drive")
+                .arg(format!("if=pflash,format=raw,unit=1,file={}", firmware.vars.display()));
+        }
+        if let Some(kernel) = opts.kernel {
+            cmd.arg("-kernel").arg(kernel);
+            if let Some(initrd) = opts.initrd {
+                cmd.arg("-initrd").arg(initrd);
+            }
+            if !opts.append.is_empty() {
+                cmd.arg("-append").arg(opts.append);
+            }
+        }
         let has_disks = !opts.disks.is_empty();
         for (i, disk) in opts.disks.into_iter().enumerate() {
-            let (path, read_only) = match disk {
-                Disk::ReadWrite(path) => (path, "off"),
-                Disk::ReadOnly(path) => (path, "on"),
+            let (path, read_only, format) = match disk {
+                Disk::ReadWrite(path) => (path, "off", "raw"),
+                Disk::ReadOnly(path) => (path, "on", "raw"),
+                Disk::ReadWriteQcow2(path) => (path, "off", "qcow2"),
             };
             let id = format!("d{i}");
             cmd.arg("-drive")
                 .arg(format!(
-                    "if=none,id={id},format=raw,readonly={read_only},file={}",
+                    "if=none,id={id},format={format},readonly={read_only},file={}",
                     path.display()
                 ))
                 .arg("-device")
@@ -147,6 +178,9 @@ impl Console {
         }
         if has_disks {
             cmd.args(["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]);
+        }
+        if opts.rng {
+            cmd.args(["-device", "virtio-rng-pci"]);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -177,13 +211,39 @@ impl Console {
             reader: Some(reader),
             transcript: String::new(),
             echo: true,
+            progress_interval: None,
+            log: None,
             start,
         })
+    }
+
+    /// Writes every serial byte received from now on, and the transcript so far, to `path`.
+    pub fn log_to(&mut self, path: &Path) -> Result {
+        crate::create_parent(path)?;
+        let mut file = File::create(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        file.write_all(self.transcript.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        self.log = Some(file);
+        Ok(())
     }
 
     fn join_reader(&mut self) {
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
+        }
+    }
+
+    fn drain_serial(&mut self) {
+        while let Ok(chunk) = self.rx.try_recv() {
+            let s = String::from_utf8_lossy(&chunk);
+            if let Some(log) = &mut self.log {
+                let _ = log.write_all(&chunk);
+            }
+            if self.echo {
+                print!("{s}");
+                let _ = std::io::stdout().flush();
+            }
+            self.transcript.push_str(&s);
         }
     }
 
@@ -201,6 +261,7 @@ impl Console {
         mut check: impl FnMut(&str) -> Option<T>,
     ) -> Result<T> {
         let deadline = Instant::now() + timeout;
+        let mut last_report = Instant::now();
         loop {
             if let Some(value) = check(&self.transcript) {
                 return Ok(value);
@@ -219,15 +280,82 @@ impl Console {
                         print!("{s}");
                         let _ = std::io::stdout().flush();
                     }
+                    if let Some(log) = &mut self.log {
+                        let _ = log.write_all(&chunk);
+                    }
                     self.transcript.push_str(&s);
+                    if let Some(interval) = self.progress_interval
+                        && last_report.elapsed() >= interval
+                    {
+                        eprintln!("  ... waiting for {what} ({:.1?} elapsed)", self.start.elapsed());
+                        last_report = Instant::now();
+                    }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(interval) = self.progress_interval
+                        && last_report.elapsed() >= interval
+                    {
+                        eprintln!("  ... waiting for {what} ({:.1?} elapsed)", self.start.elapsed());
+                        last_report = Instant::now();
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     if let Some(value) = check(&self.transcript) {
                         return Ok(value);
                     }
                     return Err(format!(
                         "QEMU stdout closed before {what} appeared\n--- console tail ---\n{}",
+                        tail(&self.transcript, 2000)
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Waits for QEMU to exit on its own, as `-no-reboot` does after an installer reboots.
+    pub fn wait_exit(&mut self, what: &str, timeout: Duration) -> Result {
+        let deadline = Instant::now() + timeout;
+        let mut last_report = Instant::now();
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.join_reader();
+                    self.drain_serial();
+                    if status.success() {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "QEMU exited with status {status} while waiting for {what}\n--- console tail ---\n{}",
+                        tail(&self.transcript, 2000)
+                    ));
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    self.drain_serial();
+                    return Err(format!(
+                        "timed out waiting for {what} after {timeout:?}\n--- console tail ---\n{}",
+                        tail(&self.transcript, 2000)
+                    ));
+                }
+                Ok(None) => {
+                    if let Some(interval) = self.progress_interval
+                        && last_report.elapsed() >= interval
+                    {
+                        eprintln!("  ... waiting for {what} ({:.1?} elapsed)", self.start.elapsed());
+                        last_report = Instant::now();
+                    }
+                    // Drain serial output so the log and the failure tail stay current.
+                    self.drain_serial();
+                    if let Some(marker) = FATAL_MARKERS.iter().find(|m| self.transcript.contains(**m)) {
+                        return Err(format!(
+                            "the console shows `{marker}` while waiting for {what}\n--- console tail ---\n{}",
+                            tail(&self.transcript, 2000)
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "waiting for QEMU failed while waiting for {what}: {e}\n--- console tail ---\n{}",
                         tail(&self.transcript, 2000)
                     ));
                 }
@@ -276,6 +404,7 @@ impl Console {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
                     self.join_reader();
+                    self.drain_serial();
                     if status.success() {
                         return Ok(());
                     }
@@ -458,13 +587,15 @@ pub fn linux_boot(target_dir: &Path, args: &Args) -> Result {
     let console = Console::spawn(
         &qemu,
         SpawnOptions {
-            kernel: &kernel,
-            initrd: &initrd,
+            kernel: Some(&kernel),
+            initrd: Some(&initrd),
+            firmware: None,
             accel: &args.accel,
             append: FIRST_APPEND,
             smp: args.smp,
             memory_mib: args.memory_mib,
             disks: vec![Disk::ReadWrite(&disk)],
+            rng: false,
         },
     )?;
     first_boot(console, args.smp)?;
@@ -472,13 +603,15 @@ pub fn linux_boot(target_dir: &Path, args: &Args) -> Result {
     let console = Console::spawn(
         &qemu,
         SpawnOptions {
-            kernel: &kernel,
-            initrd: &initrd,
+            kernel: Some(&kernel),
+            initrd: Some(&initrd),
+            firmware: None,
             accel: &args.accel,
             append: INIT_APPEND,
             smp: args.smp,
             memory_mib: args.memory_mib,
             disks: Vec::new(),
+            rng: false,
         },
     )?;
     second_boot(console)?;

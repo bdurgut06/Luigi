@@ -9,10 +9,14 @@ use std::thread;
 
 mod alpine;
 mod coremark;
+mod firmware;
 mod fuzz_decoder;
 mod guest;
+mod install;
+mod libvirt;
 mod linux;
 mod qemu;
+mod uefi;
 mod vectors;
 
 const USAGE: &str = "\
@@ -28,6 +32,11 @@ commands:
   alpine [--accel <luigi|tcg>] [--smp N] [--memory MIB] [-c COMMAND]...
                       boot the full Alpine arm64 system into a shell that times each command, or time the
                       given commands and exit (needs curl, bsdtar)
+  uefi-boot [--accel <luigi|tcg>] [--smp N] [--memory MIB]
+                      boot the Alpine ISO through EDK2 pflash UEFI and check /sys/firmware/efi and dmesg
+  install <alpine|debian|fedora> [--accel <luigi|tcg>] [--smp N] [--memory MIB] [--disk-gb N] [--keep]
+                      unattended UEFI install onto a fresh qcow2 disk, then boot the installed system and
+                      check uname, os-release and systemd/OpenRC (needs curl, sha256sum, bsdtar, qemu-img, UEFI)
   guest-bench [--accel <luigi|tcg|both>] [--smp N] [--only NAME,...]
                       boot Alpine once per accelerator and run the guest benchmark suite three times each
   guest-build [--accel <luigi|tcg>] [--smp N] [--jobs J]
@@ -37,6 +46,8 @@ commands:
   coremark [--iterations N] [-- HARNESS-OPTIONS]
                       fetch, build and run CoreMark hosted in luigi-harness (needs git, clang, ld.lld);
                       N = 0 (default) runs for at least 10 s, as a valid result needs
+  libvirt <xml|define|test> [--name N] [--disk PATH] [--iso PATH] [--memory MIB] [--smp N]
+                      libvirt/virt-manager phase 1 (qemu:///session + LUIGI_REPLACE_TCG=1)
 ";
 
 /// Target the in-VM stub is built for.
@@ -89,6 +100,14 @@ fn main() -> ExitCode {
             let root = workspace_root();
             alpine::alpine(&target_dir(&root), &args)
         }),
+        "uefi-boot" => linux::parse(rest).and_then(|args| {
+            let root = workspace_root();
+            uefi::uefi_boot(&target_dir(&root), &args)
+        }),
+        "install" => install::parse(rest).and_then(|args| {
+            let root = workspace_root();
+            install::install(&target_dir(&root), &args)
+        }),
         "guest-bench" => guest::parse_bench(rest).and_then(|args| {
             let root = workspace_root();
             guest::guest_bench(&root, &target_dir(&root), &args)
@@ -97,6 +116,7 @@ fn main() -> ExitCode {
             let root = workspace_root();
             guest::guest_build(&root, &target_dir(&root), &args)
         }),
+        "libvirt" => libvirt::cli(&target_dir(&workspace_root()), rest),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
             Ok(())
@@ -337,8 +357,10 @@ fn json_string(line: &str, key: &str) -> Option<String> {
     None
 }
 
-fn target_object(line: &str) -> Option<&str> {
-    let start = line.find("\"target\":{")? + "\"target\":".len();
+/// Returns the brace-balanced JSON object value stored under `key`, without its key prefix.
+fn json_object<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":{{");
+    let start = line.find(&needle)? + needle.len() - 1;
     let bytes = line.as_bytes();
     let mut depth = 0usize;
     let mut in_string = false;
@@ -378,10 +400,18 @@ fn parse_test_binaries(json: &str) -> Result<Vec<TestBinary>> {
         let Some(executable) = json_string(line, "executable") else {
             continue;
         };
-        let Some(target) = target_object(line) else {
+        let Some(target) = json_object(line, "target") else {
             continue;
         };
         if !target.contains("\"test\":true") {
+            continue;
+        }
+        // A bin's plain executable is also built (integration tests use it), with target.test=true but
+        // profile.test=false. Only artifacts built as test harnesses should run.
+        let Some(profile) = json_object(line, "profile") else {
+            continue;
+        };
+        if !profile.contains("\"test\":true") {
             continue;
         }
         let manifest = json_string(line, "manifest_path").ok_or("compiler-artifact without manifest_path")?;
@@ -534,21 +564,37 @@ mod tests {
     #[test]
     fn finds_test_binaries_in_cargo_json() {
         let json = concat!(
-            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/luigi-ffi/Cargo.toml","target":{"kind":["test"],"name":"smp_kvm","test":true},"executable":"/w/target/debug/deps/smp_kvm-1"}"#,
+            // Plain bin built so integration tests can invoke it: target.test is true, profile.test false.
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/luigi-harness/Cargo.toml","target":{"kind":["bin"],"name":"luigi-harness","test":true},"profile":{"opt_level":"0","debuginfo":2,"test":false},"executable":"/w/target/debug/luigi-harness"}"#,
             "\n",
-            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/luigi-ffi/Cargo.toml","target":{"kind":["lib"],"name":"luigi","test":true},"executable":null}"#,
+            // The bin's unit-test harness.
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/luigi-harness/Cargo.toml","target":{"kind":["bin"],"name":"luigi-harness","test":true},"profile":{"opt_level":"0","debuginfo":2,"test":true},"executable":"/w/target/debug/deps/luigi_harness-2"}"#,
             "\n",
-            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/luigi-vmm/Cargo.toml","target":{"kind":["test"],"name":"m3_kvm","test":true},"executable":"/w/target/debug/deps/m3_kvm-1"}"#,
+            // A lib's unit-test harness, plus its non-test rlib artifact with no executable.
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/luigi-ir/Cargo.toml","target":{"kind":["lib"],"name":"luigi_ir","test":true},"profile":{"opt_level":"0","debuginfo":2,"test":true},"executable":"/w/target/debug/deps/luigi_ir-3"}"#,
             "\n",
-            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/luigi-vmm/Cargo.toml","target":{"kind":["example"],"name":"demo","test":false},"executable":"/w/target/debug/examples/demo"}"#,
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/luigi-ir/Cargo.toml","target":{"kind":["lib"],"name":"luigi_ir","test":true},"profile":{"opt_level":"0","debuginfo":2,"test":false},"executable":null}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/luigi-ffi/Cargo.toml","target":{"kind":["test"],"name":"smp_kvm","test":true},"profile":{"opt_level":"0","debuginfo":2,"test":true},"executable":"/w/target/debug/deps/smp_kvm-1"}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/luigi-vmm/Cargo.toml","target":{"kind":["test"],"name":"m3_kvm","test":true},"profile":{"opt_level":"0","debuginfo":2,"test":true},"executable":"/w/target/debug/deps/m3_kvm-1"}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/luigi-vmm/Cargo.toml","target":{"kind":["example"],"name":"demo","test":false},"profile":{"opt_level":"0","debuginfo":2,"test":false},"executable":"/w/target/debug/examples/demo"}"#,
         );
         let bins = parse_test_binaries(json).unwrap();
-        assert_eq!(bins.len(), 2);
-        assert_eq!(bins[0].label, "luigi-ffi/smp_kvm");
-        assert!(bins[0].ignored);
-        assert_eq!(bins[0].package_dir, Path::new("/w/crates/luigi-ffi"));
-        assert_eq!(bins[0].path, Path::new("/w/target/debug/deps/smp_kvm-1"));
-        assert_eq!(bins[1].label, "luigi-vmm/m3_kvm");
-        assert!(bins[1].ignored);
+        assert_eq!(bins.len(), 4);
+        assert_eq!(bins[0].label, "luigi-harness/luigi-harness");
+        assert!(!bins[0].ignored);
+        assert_eq!(bins[0].package_dir, Path::new("/w/crates/luigi-harness"));
+        assert_eq!(bins[0].path, Path::new("/w/target/debug/deps/luigi_harness-2"));
+        assert_eq!(bins[1].label, "luigi-ir/luigi_ir");
+        assert!(!bins[1].ignored);
+        assert_eq!(bins[1].path, Path::new("/w/target/debug/deps/luigi_ir-3"));
+        assert_eq!(bins[2].label, "luigi-ffi/smp_kvm");
+        assert!(bins[2].ignored);
+        assert_eq!(bins[2].package_dir, Path::new("/w/crates/luigi-ffi"));
+        assert_eq!(bins[2].path, Path::new("/w/target/debug/deps/smp_kvm-1"));
+        assert_eq!(bins[3].label, "luigi-vmm/m3_kvm");
+        assert!(bins[3].ignored);
     }
 }

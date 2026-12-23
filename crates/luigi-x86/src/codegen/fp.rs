@@ -10,12 +10,25 @@ use luigi_helpers::HelperId;
 use super::*;
 use crate::asm::{Sse, SseImm, SseShift, Xmm};
 
+/// The FP16 vector instructions share a helper with the other element sizes, and their remaining fields read as
+/// integer, single or double instructions. No inline code handles them.
+pub(super) fn is_vector_fp16(id: HelperId, insn: u32) -> bool {
+    match id {
+        HelperId::SimdThreeSame => insn >> 21 & 3 == 0b10,
+        HelperId::SimdTwoRegMisc => insn >> 17 & 31 != 0b10000,
+        _ => false,
+    }
+}
+
 /// True when the helper call may be inlined for the common `FPCR == 0` state. A conservative superset of what
 /// [`Emitter::inline_fp_helper`] accepts is fine; a missing one is not, because the block would skip the FPCR check.
 pub(super) fn can_inline(id: u16, imm: u32) -> bool {
     let Some(id) = HelperId::from_u16(id) else {
         return false;
     };
+    if is_vector_fp16(id, imm) {
+        return false;
+    }
     match id {
         HelperId::FpUnop
         | HelperId::FpBinop
@@ -82,6 +95,9 @@ impl Emitter<'_> {
         let Some(id) = HelperId::from_u16(id) else {
             return false;
         };
+        if is_vector_fp16(id, imm) {
+            return false;
+        }
         match id {
             HelperId::FpUnop => self.fp_unop(v, id as u16, imm, arg0, arg1),
             HelperId::FpBinop => self.fp_binop(v, id as u16, imm, arg0, arg1),

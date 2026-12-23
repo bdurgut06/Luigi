@@ -47,6 +47,9 @@ pub enum ExitCmd {
     /// The stub took `host_stop`. The host may have raised it more often than it was asked to, so it decides whether
     /// this answers a kick.
     Kick = 15,
+    /// GDB single-step completed one guest instruction: `arg[0]` = new guest PC. The host stops the vCPU with
+    /// `EXCP_DEBUG`.
+    Debug = 16,
 }
 
 impl ExitCmd {
@@ -67,6 +70,7 @@ impl ExitCmd {
             13 => Some(ExitCmd::TimerSync),
             14 => Some(ExitCmd::Undeliverable),
             15 => Some(ExitCmd::Kick),
+            16 => Some(ExitCmd::Debug),
             _ => None,
         }
     }
@@ -483,6 +487,11 @@ pub struct VcpuPrivState {
     pub irq_pending: AtomicU32,
     /// Set by host to break out of WFI or interrupt guest execution.
     pub host_stop: AtomicU32,
+    /// Non-zero while the host asks for one guest instruction at a time (GDB single step).
+    pub single_step: AtomicU32,
+    /// Non-zero while software breakpoints are installed: forward `BRK` to the host, which decides whether it is a
+    /// debugger breakpoint or a guest exception.
+    pub debug_brk: AtomicU32,
 
     // ---- Architectural arm64 system registers (see also `PlainSysRegs`) ----
     pub pstate: u64,
@@ -637,6 +646,7 @@ pub mod sysreg {
     pub const DCZID_EL0: u16 = enc(3, 3, 0, 0, 7);
     pub const CLIDR_EL1: u16 = enc(3, 1, 0, 0, 1);
     pub const CCSIDR_EL1: u16 = enc(3, 1, 0, 0, 0);
+    pub const AIDR_EL1: u16 = enc(3, 1, 0, 0, 7);
     pub const CSSELR_EL1: u16 = enc(3, 2, 0, 0, 0);
 
     // Core control & MMU registers.
@@ -701,11 +711,13 @@ pub mod sysreg {
             || (op0 == 3 && (op1 == 0 || op1 == 1) && crn == 12 && (crm == 8 || crm == 9 || crm == 11 || crm == 12))
     }
 
-    /// Synthesised ID register values advertised by Luigi (M5+M6 baseline).
-    /// `ID_AA64PFR0_EL1`: EL0=AArch64(1), EL1=AArch64(1), FP=0, AdvSIMD=0, GIC=1 (bits 27:24), CSV3=1 (bits 63:60).
-    pub const VAL_ID_AA64PFR0: u64 = 0x0000_0000_0100_0011 | (1u64 << 60);
-    /// `ID_AA64ISAR0_EL1`: AES=2 (AES+PMULL), SHA1=1, SHA2=1, CRC32=1, Atomic=2 (LSE).
-    pub const VAL_ID_AA64ISAR0: u64 = 0x0000_0000_0021_1120;
+    /// `ID_AA64PFR0_EL1`: EL0 and EL1 AArch64 only (1), FP and AdvSIMD with FP16 (1), GIC=1 (bits 27:24),
+    /// CSV3=1 (bits 63:60).
+    pub const VAL_ID_AA64PFR0: u64 = 0x0000_0000_0111_0011 | (1u64 << 60);
+    /// `ID_AA64ISAR0_EL1`: AES=2 (AES+PMULL), SHA1=1, SHA2=1, CRC32=1, Atomic=2 (LSE), DP=1 (DotProd).
+    pub const VAL_ID_AA64ISAR0: u64 = 0x0000_1000_0021_1120;
+    /// `ID_AA64ISAR1_EL1`: LRCPC=1 (bits 23:20; FEAT_LRCPC `LDAPR`).
+    pub const VAL_ID_AA64ISAR1: u64 = 1u64 << 20;
     /// `ID_AA64DFR0_EL1`: DebugVer=6 (ARMv8.0 debug), PMUVer=0 (none).
     pub const VAL_ID_AA64DFR0: u64 = 0x0000_0000_0000_0006;
     /// `ID_AA64MMFR0_EL1`: PARange=48bit(5), ASIDBits=8bit(0), TGran64=0xF, TGran16=0x0, TGran4=0 (supported).

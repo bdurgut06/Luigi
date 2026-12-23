@@ -63,6 +63,7 @@ pub struct VcpuState {
     pub cntp_ctl_el0: u64,
     pub cntp_cval_el0: u64,
     pub cntfrq_el0: u64,
+    pub cntvoff_el2: u64,
     pub contextidr_el1: u64,
     pub par_el1: u64,
     pub amair_el1: u64,
@@ -112,6 +113,10 @@ pub enum VmmExit {
         imm: u16,
         pc: u64,
     },
+    /// GDB single step finished: the vCPU is stopped at `pc`.
+    Debug {
+        pc: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +124,7 @@ enum PendingExit {
     Mmio,
     Sysreg,
     Psci,
+    Brk,
 }
 
 struct KickTargets {
@@ -601,19 +607,21 @@ impl VmShared {
     fn set_dirty_log(&self, guest_pa: u64, size: u64, enable: bool) -> Result<(), VmmError> {
         let _edit = self.physmap_edit.lock().unwrap_or_else(|e| e.into_inner());
         let mut memmap = self.memmap.write().unwrap_or_else(|e| e.into_inner());
-        let region = memmap
-            .find_mut(guest_pa, size)
+        let idx = memmap
+            .regions()
+            .iter()
+            .position(|r| r.guest_pa == guest_pa && r.size == size)
             .ok_or_else(|| no_region(guest_pa, size))?;
-        if region.dirty_log == enable {
+        if memmap.regions()[idx].dirty_log == enable {
             return Ok(());
         }
         let updated = MappedRegion {
             dirty_log: enable,
-            ..*region
+            ..memmap.regions()[idx]
         };
         // SAFETY: only the flags of an existing slot change; its host mapping stays the same.
         unsafe { self.vm.set_user_memory_region(&kvm_region(&updated))? };
-        *region = updated;
+        memmap.regions_mut()[idx] = updated;
         Ok(())
     }
 
@@ -621,15 +629,96 @@ impl VmShared {
         let _edit = self.physmap_edit.lock().unwrap_or_else(|e| e.into_inner());
         let region = {
             let memmap = self.memmap.read().unwrap_or_else(|e| e.into_inner());
-            *memmap.find(guest_pa, size).ok_or_else(|| no_region(guest_pa, size))?
+            *memmap
+                .regions()
+                .iter()
+                .find(|r| r.guest_pa == guest_pa && r.size == size)
+                .ok_or_else(|| no_region(guest_pa, size))?
         };
         if !region.dirty_log {
             return Err(VmmError::Invalid(format!(
                 "dirty logging is off for guest_pa={guest_pa:#x} size={size:#x}"
             )));
         }
-        self.vm.get_dirty_log(region.slot, region.size / 4096, bitmap)?;
+        // A mismatch with the mapped region would clear KVM's log for pages the caller does not store.
+        let pages = region.size / 4096;
+        if (bitmap.len() as u64) * 64 < pages {
+            return Err(VmmError::Invalid(format!(
+                "dirty log bitmap holds {} bits, {pages} pages need at least {} words",
+                bitmap.len() * 64,
+                pages.div_ceil(64)
+            )));
+        }
+        self.vm.get_dirty_log(region.slot, pages, bitmap)?;
         Ok(())
+    }
+
+    /// Drops every translation and shadow/TLB state before a loadvm restores guest memory.
+    fn flush_guest_state(&self) -> Result<(), VmmError> {
+        let _edit = self.physmap_edit.lock().unwrap_or_else(|e| e.into_inner());
+        let caller = self.current_vcpu_caller();
+        let _world = self.gate.stop_for_memory(caller);
+        let mut jit = self.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let smem = self.shared_mem();
+        jit.drop_all(smem);
+        let vcpus = self.vcpus.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in vcpus.iter().flatten() {
+            // SAFETY: the registry keeps the vCPU's control memory alive and it is outside the guest.
+            let ps = unsafe { &mut *(slot.ps as *mut VcpuPrivState) };
+            ps.physmap_dirty
+                .fetch_or(PHYSMAP_SYNC | PHYSMAP_FLUSH | CODE_FLUSH, Ordering::AcqRel);
+            // The boundary between vCPUs' control memory: `VcpuPrivState` is at `CTRL_OFF_PRIV`.
+            // SAFETY: `slot.ps` points at `ctrl + CTRL_OFF_PRIV`, and the whole control page is live.
+            let base = unsafe { (slot.ps as *mut u8).sub(CTRL_OFF_PRIV) };
+            // SAFETY: `CTRL_OFF_CTX` is inside that control page, page-aligned.
+            let ctx = unsafe { &mut *base.add(CTRL_OFF_CTX).cast::<Context>() };
+            ctx.excl_addr = u64::MAX;
+            ctx.excl_val_lo = 0;
+            ctx.excl_val_hi = 0;
+            ctx.excl_size = 0;
+        }
+        Ok(())
+    }
+
+    /// Drops translations of one guest physical page and forces every vCPU to forget its lookup tables and chains.
+    fn drop_guest_page(&self, guest_pa: u64) -> Result<(), VmmError> {
+        let _edit = self.physmap_edit.lock().unwrap_or_else(|e| e.into_inner());
+        let caller = self.current_vcpu_caller();
+        let _world = self.gate.stop_for_memory(caller);
+        let mut jit = self.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let smem = self.shared_mem();
+        jit.drop_page(guest_pa & !0xFFF, smem);
+        self.set_code_flush_others(usize::MAX);
+        Ok(())
+    }
+
+    fn current_cntpct(&self) -> u64 {
+        let freq = self.tsc_freq_hz.load(Ordering::Acquire);
+        if freq == 0 {
+            return 0;
+        }
+        let stopped = *self.clock_stopped_at.lock().unwrap_or_else(|e| e.into_inner());
+        let tsc = stopped.unwrap_or_else(host_tsc);
+        let delta = tsc.wrapping_sub(self.tsc_boot.load(Ordering::Acquire)) as u128;
+        ((delta * self.cntfrq_hz as u128) / freq as u128) as u64
+    }
+
+    fn set_cntpct(&self, cntpct: u64) {
+        let freq = self.tsc_freq_hz.load(Ordering::Acquire);
+        if freq == 0 {
+            return;
+        }
+        let stopped = *self.clock_stopped_at.lock().unwrap_or_else(|e| e.into_inner());
+        let tsc = stopped.unwrap_or_else(host_tsc);
+        let ticks = (cntpct as u128 * freq as u128) / self.cntfrq_hz.max(1) as u128;
+        let new_boot = tsc.wrapping_sub(ticks as u64);
+        self.tsc_boot.store(new_boot, Ordering::Release);
+        let vcpus = self.vcpus.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in vcpus.iter().flatten() {
+            // SAFETY: the registry keeps the vCPU's control memory alive; the VM is stopped.
+            let ps = unsafe { &mut *(slot.ps as *mut VcpuPrivState) };
+            ps.tsc_boot = new_boot;
+        }
     }
 }
 
@@ -680,7 +769,7 @@ fn report_at_exit(shared: &Arc<VmShared>) {
         }
     }
     static HOOK: Once = Once::new();
-    if !profile::stats_enabled() {
+    if !profile::stats_enabled() && !profile::persistent_cache_requested() {
         return;
     }
     // SAFETY: the hook only takes locks without waiting and reads memory owned by the VMs that it keeps alive.
@@ -1175,6 +1264,26 @@ impl ExternalVm {
         self.shared.get_dirty_log(guest_pa, size, bitmap)
     }
 
+    /// Drops translations, shadow page tables, TLBs, lookup tables, block map and exclusive monitors.
+    pub fn flush_guest_state(&self) -> Result<(), VmmError> {
+        self.shared.flush_guest_state()
+    }
+
+    /// Drops the translations of the guest physical page containing `guest_pa`.
+    pub fn drop_guest_page(&self, guest_pa: u64) -> Result<(), VmmError> {
+        self.shared.drop_guest_page(guest_pa)
+    }
+
+    /// Current guest physical counter value (`CNTPCT_EL0`), frozen while the clock is stopped.
+    pub fn current_cntpct(&self) -> u64 {
+        self.shared.current_cntpct()
+    }
+
+    /// Sets the guest physical counter value once the VM is loaded and stopped.
+    pub fn set_cntpct(&self, cntpct: u64) {
+        self.shared.set_cntpct(cntpct);
+    }
+
     /// Freezes or resumes the guest counter of every vCPU. Must not be called while a vCPU runs.
     pub fn set_clock_running(&self, running: bool) {
         let shared = &self.shared;
@@ -1436,6 +1545,13 @@ impl ExternalVcpu {
         self.priv_state().irq_pending.store(word, Ordering::Release);
     }
 
+    /// Tells the stub whether to single-step and whether software breakpoints are installed.
+    pub fn set_debug_flags(&self, single_step: bool, breakpoints: bool) {
+        let ps = self.priv_state();
+        ps.single_step.store(single_step as u32, Ordering::Release);
+        ps.debug_brk.store(breakpoints as u32, Ordering::Release);
+    }
+
     pub fn get_vcpu_state(&self) -> VcpuState {
         let ctx = self.context();
         let ps = self.priv_state();
@@ -1476,6 +1592,7 @@ impl ExternalVcpu {
             cntp_ctl_el0: ps.cntp_ctl_el0,
             cntp_cval_el0: ps.cntp_cval_el0,
             cntfrq_el0: ps.cntfrq_el0,
+            cntvoff_el2: ps.cntvoff_el2,
             contextidr_el1: ps.contextidr_el1,
             par_el1: ps.par_el1,
             amair_el1: ps.amair_el1,
@@ -1526,6 +1643,7 @@ impl ExternalVcpu {
         ps.cntv_cval_el0 = state.cntv_cval_el0;
         ps.cntp_ctl_el0 = state.cntp_ctl_el0;
         ps.cntp_cval_el0 = state.cntp_cval_el0;
+        ps.cntvoff_el2 = state.cntvoff_el2;
         if state.cntfrq_el0 != 0 {
             ps.cntfrq_el0 = state.cntfrq_el0;
         }
@@ -1601,6 +1719,7 @@ impl ExternalVcpu {
         ps.cntv_cval_el0 = 0;
         ps.cntp_ctl_el0 = 0;
         ps.cntp_cval_el0 = 0;
+        ps.cntvoff_el2 = 0;
         ps.oslk = 0;
         ps.irq_pending.store(0, Ordering::Release);
         ps.host_stop.store(0, Ordering::Release);
@@ -1682,6 +1801,7 @@ impl ExternalVcpu {
             PendingExit::Mmio => res[1] = 1,
             PendingExit::Sysreg => res[1] = if esr == 0 { ESR_UNDEF } else { esr },
             PendingExit::Psci => res[0] = CALL_UNDEF,
+            PendingExit::Brk => res[0] = 1,
         }
         Ok(())
     }
@@ -1719,7 +1839,15 @@ impl ExternalVcpu {
             // SAFETY: this vCPU is in an exit and its private lookup tables may be written by the host.
             unsafe { PrivateCtrl::new(self.ctrl_ptr()) }
         };
-        let mut result = self.translate_requested(pc, el, &regs, smem, pctrl);
+        let single_step = self.priv_state().single_step.load(Ordering::Acquire) != 0;
+        let translate = |this: &Self, pc, el, regs, smem, pctrl| {
+            if single_step {
+                this.translate_single_requested(pc, el, regs, smem)
+            } else {
+                this.translate_requested(pc, el, regs, smem, pctrl)
+            }
+        };
+        let mut result = translate(self, pc, el, &regs, smem, pctrl);
         if result == Translated::Full {
             let gave_way = match self.shared.gate.stop_for_flush(self.index, || self.is_kicked()) {
                 None => true,
@@ -1730,7 +1858,7 @@ impl ExternalVcpu {
                     }
                     self.shared.set_code_flush_others(self.index);
                     clear_lookups(pctrl);
-                    result = self.translate_requested(pc, el, &regs, smem, pctrl);
+                    result = translate(self, pc, el, &regs, smem, pctrl);
                     drop(world);
                     false
                 }
@@ -1796,6 +1924,14 @@ impl ExternalVcpu {
                 }
             }
         }
+    }
+
+    /// Translates exactly one guest instruction without touching the cache, block map or lookup tables.
+    fn translate_single_requested(&self, pc: u64, el: u8, regs: &TransRegs, smem: SharedMem) -> Translated {
+        let mut jit = self.shared.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let memmap = self.shared.memmap.read().unwrap_or_else(|e| e.into_inner());
+        let mem = LockedMem(&memmap);
+        jit.translate_one(pc, el, regs, smem, &mem)
     }
 
     /// Synchronous lookahead for a VM without background workers. Each target is prepared, compiled and published
@@ -1976,11 +2112,16 @@ impl ExternalVcpu {
                     });
                 }
                 ExitCmd::Brk => {
-                    let ps = self.priv_state();
-                    return Ok(VmmExit::Brk {
-                        imm: ps.exit_arg[0] as u16,
-                        pc: ps.exit_arg[1],
-                    });
+                    let (imm, pc) = {
+                        let ps = self.priv_state();
+                        (ps.exit_arg[0] as u16, ps.exit_arg[1])
+                    };
+                    self.pending_exit = Some(PendingExit::Brk);
+                    return Ok(VmmExit::Brk { imm, pc });
+                }
+                ExitCmd::Debug => {
+                    let pc = self.priv_state().exit_arg[0];
+                    return Ok(VmmExit::Debug { pc });
                 }
                 ExitCmd::Hlt => {
                     let ps = self.priv_state();

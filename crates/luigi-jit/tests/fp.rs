@@ -4,6 +4,7 @@ use luigi_ir::interp;
 use luigi_ir::{ExceptionKind, GuestState};
 use luigi_jit::{Context, Exit, FlatMemory, Jit, Options};
 use luigi_testvec::{CODE_BASE, SLOT};
+use luigi_x86::HostFeatures;
 
 const FPCR_DN: u32 = 1 << 25;
 const FPCR_FZ: u32 = 1 << 24;
@@ -116,12 +117,17 @@ struct Harness {
 
 impl Harness {
     fn new() -> Harness {
+        Harness::with_host(HostFeatures::detect())
+    }
+
+    fn with_host(host: HostFeatures) -> Harness {
+        let mut options = Options {
+            max_insns: 1,
+            ..Options::default()
+        };
+        options.codegen.host = host;
         Harness {
-            jit: Jit::new(Options {
-                max_insns: 1,
-                ..Options::default()
-            })
-            .unwrap(),
+            jit: Jit::new(options).unwrap(),
             mem: FlatMemory::new().unwrap(),
             word: 0,
             region: None,
@@ -784,6 +790,62 @@ fn random_sequences_match_interpreter() {
                 assert_eq!(got.regs, want.regs, "regs: {case}");
                 assert_eq!(got.flags(), want.flags(), "flags: {case}");
                 assert_eq!(got.fpsr, want.fpsr, "fpsr: {case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dotprod_inline_matches_helper() {
+    const WORDS: [u32; 12] = [
+        0x0e82_9420, // sdot v0.2s, v1.8b, v2.8b
+        0x4e82_9420, // sdot v0.4s, v1.16b, v2.16b
+        0x2e82_9420, // udot v0.2s, v1.8b, v2.8b
+        0x6e82_9420, // udot v0.4s, v1.16b, v2.16b
+        0x0fa2_e020, // sdot v0.2s, v1.8b, v2.4b[1]
+        0x6f82_e820, // udot v0.4s, v1.16b, v2.4b[2]
+        0x4e82_9421, // sdot v1.4s, v1.16b, v2.16b
+        0x2e82_9422, // udot v2.2s, v1.8b, v2.8b
+        0x4fa2_e021, // sdot v1.4s, v1.16b, v2.4b[1]
+        0x6f82_e822, // udot v2.4s, v1.16b, v2.4b[2]
+        0x0f82_e820, // sdot v0.2s, v1.8b, v2.4b[2]
+        0x6fa2_e820, // udot v0.4s, v1.16b, v2.4b[3]
+    ];
+    let mut hosts = vec![HostFeatures::v3_host()];
+    if let Ok(v4) = HostFeatures::v4_host() {
+        hosts.push(v4);
+    }
+    let mut seed = 0xD070_9D0D_1234_5678u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for host in hosts {
+        let mut h = Harness::with_host(host);
+        for &word in &WORDS {
+            h.set_insn(word);
+            for _ in 0..64 {
+                let mut input = base_input(0, 0, 0);
+                for v in &mut input.vregs {
+                    for half in v.iter_mut() {
+                        let mut x = 0u64;
+                        for b in 0..8 {
+                            let byte = match next() % 8 {
+                                0 => 0x80,
+                                1 => 0xff,
+                                2 => 0x7f,
+                                3 => 0x00,
+                                4 => 0x01,
+                                _ => (next() & 0xff) as u8,
+                            };
+                            x |= (byte as u64) << (8 * b);
+                        }
+                        *half = x;
+                    }
+                }
+                h.check(&input);
             }
         }
     }

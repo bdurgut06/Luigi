@@ -485,6 +485,8 @@ pub enum Insn {
     LoadLiteral { kind: LiteralKind, rt: u8, offset: i64 },
     /// `LDAR`/`STLR` of `1 << size` bytes. `rn`: 31 = SP; `rt`: 31 = zero.
     LoadStoreOrdered { size: u8, load: bool, rt: u8, rn: u8 },
+    /// `LDAPR` of `1 << size` bytes (FEAT_LRCPC, RCpc acquire). `rn`: 31 = SP; `rt`: 31 = zero.
+    LoadAcquirePc { size: u8, rt: u8, rn: u8 },
     /// Load/store exclusive (`LDXR*`/`LDAXR*`/`STXR*`/`STLXR*`/`LDXP`/`LDAXP`/`STXP`/`STLXP`).
     LoadStoreExclusive {
         size: u8,

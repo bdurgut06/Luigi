@@ -25,6 +25,7 @@ mod jit_service;
 mod kvm;
 mod memmap;
 mod pagetable;
+mod pcache;
 pub mod profile;
 mod shared;
 
@@ -129,6 +130,9 @@ pub enum StopReason {
         pc: u64,
         esr: u64,
         elr: u64,
+    },
+    Debug {
+        pc: u64,
     },
 }
 
@@ -774,6 +778,10 @@ impl Machine {
                                 imm: ps.exit_arg[0] as u16,
                                 pc: ps.exit_arg[1],
                             });
+                        }
+                        ExitCmd::Debug => {
+                            let pc = self.priv_state().exit_arg[0];
+                            return Ok(StopReason::Debug { pc });
                         }
                         ExitCmd::Hlt => {
                             let ps = self.priv_state();

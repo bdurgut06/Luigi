@@ -146,6 +146,7 @@ impl Emitter<'_> {
         self.xmm.tick();
         let host = self.cfg.host;
         let done = match HelperId::from_u16(id) {
+            Some(id) if fp::is_vector_fp16(id, imm) => false,
             Some(HelperId::Crc32) => return self.crc32(v, imm, arg0, arg1),
             Some(HelperId::Aes) if host.aes => self.aes(imm),
             Some(HelperId::Sha1) => self.sha1(imm),
@@ -636,6 +637,9 @@ impl Emitter<'_> {
         let (rd, rn, rm) = (field(insn, 0), field(insn, 5), field(insn, 16));
         let u = insn >> 29 & 1 != 0;
         let size = insn >> 22 & 3;
+        if insn & 0x00E0_FC00 == 0x0080_9400 {
+            return self.dot_vector(insn);
+        }
         let x = match (insn >> 11 & 31, u, size) {
             // ORR of a register with itself is MOV.
             (0b00011, false, 2) if rn == rm => self.vreg_copy(rn),
@@ -758,8 +762,11 @@ impl Emitter<'_> {
         true
     }
 
-    /// The by-element forms of [`Self::three_diff`]'s multiplications.
+    /// The by-element forms of [`Self::three_diff`]'s multiplications, and `SDOT`/`UDOT` by element.
     fn multiply_long_indexed(&mut self, insn: u32) -> bool {
+        if insn >> 12 & 15 == 0b1110 && insn >> 22 & 3 == 2 {
+            return self.dot_indexed(insn);
+        }
         let kind = match insn >> 12 & 15 {
             0b0010 => Accumulate::Add,
             0b0110 => Accumulate::Subtract,
@@ -775,6 +782,56 @@ impl Emitter<'_> {
         self.v_pshufd(y, m, (index * 0b01_01_01_01) as u8);
         self.multiply_long(insn, kind, y);
         true
+    }
+
+    /// `SDOT`/`UDOT` (vector): four bytes per 32-bit lane accumulate with wrap-around.
+    fn dot_vector(&mut self, insn: u32) -> bool {
+        if insn & 0x00E0_FC00 != 0x0080_9400 {
+            return false;
+        }
+        let m = self.vreg(field(insn, 16));
+        self.dot_product(insn, m);
+        true
+    }
+
+    /// `SDOT`/`UDOT` (by element): the indexed 32-bit group of `Vm`, replicated across all lanes.
+    fn dot_indexed(&mut self, insn: u32) -> bool {
+        if insn >> 22 & 3 != 2 || insn >> 12 & 15 != 0b1110 {
+            return false;
+        }
+        let index = ((insn >> 11 & 1) << 1) | (insn >> 21 & 1);
+        let src = self.vreg(field(insn, 16));
+        let m = self.xmm.take();
+        self.v_pshufd(m, src, (index * 0b01_01_01_01) as u8);
+        self.dot_product(insn, m);
+        true
+    }
+
+    /// Widens the bytes to 16 bits and uses `vpmaddwd`: unlike `vpmaddubsw` (which saturates and multiplies
+    /// unsigned by signed), zero- or sign-extended bytes fit without overflow.
+    fn dot_product(&mut self, insn: u32, m: Xmm) {
+        let n = self.vreg(field(insn, 5));
+        let extend = if insn >> 29 & 1 != 0 {
+            Sse::Pmovzxbw
+        } else {
+            Sse::Pmovsxbw
+        };
+        let lo = self.xmm.take();
+        self.v_unary(extend, lo, n);
+        let ml = self.xmm.take();
+        self.v_unary(extend, ml, m);
+        self.v_sse(Sse::Pmaddwd, lo, ml);
+        self.v_sse(Sse::Phaddd, lo, lo);
+        let nhi = self.v_shift_from(SseShift::Psrldq, n, 8);
+        self.v_unary(extend, nhi, nhi);
+        let mh = self.v_shift_from(SseShift::Psrldq, m, 8);
+        self.v_unary(extend, mh, mh);
+        self.v_sse(Sse::Pmaddwd, nhi, mh);
+        self.v_sse(Sse::Phaddd, nhi, nhi);
+        self.v_sse(Sse::Punpcklqdq, lo, nhi);
+        let d = self.vreg(field(insn, 0));
+        self.v_sse(Sse::Paddd, lo, d);
+        self.set_vreg_q(insn, lo);
     }
 
     /// `[SU]MULL`, `[SU]MLAL` and `[SU]MLSL` of 32-bit elements. `y` has the second factors in its even lanes and

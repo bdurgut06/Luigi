@@ -340,7 +340,7 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             sysreg::ID_AA64DFR0_EL1 => sysreg::VAL_ID_AA64DFR0,
             sysreg::ID_AA64DFR1_EL1 => 0,
             sysreg::ID_AA64ISAR0_EL1 => sysreg::VAL_ID_AA64ISAR0,
-            sysreg::ID_AA64ISAR1_EL1 => 0,
+            sysreg::ID_AA64ISAR1_EL1 => sysreg::VAL_ID_AA64ISAR1,
             sysreg::ID_AA64MMFR0_EL1 => sysreg::VAL_ID_AA64MMFR0,
             sysreg::ID_AA64MMFR1_EL1 => sysreg::VAL_ID_AA64MMFR1,
             sysreg::ID_AA64MMFR2_EL1 => 0,
@@ -349,7 +349,7 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             sysreg::MVFR2_EL1 => sysreg::VAL_MVFR2,
             sysreg::CTR_EL0 => sysreg::VAL_CTR_EL0,
             sysreg::DCZID_EL0 => sysreg::VAL_DCZID_EL0,
-            sysreg::CLIDR_EL1 | sysreg::CCSIDR_EL1 => 0,
+            sysreg::CLIDR_EL1 | sysreg::CCSIDR_EL1 | sysreg::AIDR_EL1 => 0,
             sysreg::CSSELR_EL1 => priv_state.csselr_el1,
             sysreg::FPCR => {
                 // SAFETY: `ctx_va + 832` is `ctx::FPCR`.
@@ -495,7 +495,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             }
         }
         sysreg::FPCR => {
-            let masked = (val as u32) & 0x07C0_0000;
+            let masked = (val as u32) & 0x07C8_0000;
             // SAFETY: `ctx_va + 832` is `ctx::FPCR`.
             unsafe { ((priv_state.ctx_va + 832) as *mut u32).write(masked) };
         }

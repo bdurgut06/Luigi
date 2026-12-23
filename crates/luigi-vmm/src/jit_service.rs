@@ -17,6 +17,105 @@ use luigi_mmu::views::{
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, PhysReader, walk};
 use luigi_x86::{Config, HostFeatures, MemMode};
 
+use crate::pcache::{Entry, Store, StoreStats};
+
+const BUILD_ID: [u8; 32] = parse_build_id(env!("LUIGI_BUILD_ID"));
+
+const fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => panic!("LUIGI_BUILD_ID has a non-hex digit"),
+    }
+}
+
+const fn parse_build_id(hex: &str) -> [u8; 32] {
+    let bytes = hex.as_bytes();
+    assert!(bytes.len() == 64, "LUIGI_BUILD_ID must be 64 hex digits");
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = (hex_nibble(bytes[i * 2]) << 4) | hex_nibble(bytes[i * 2 + 1]);
+        i += 1;
+    }
+    out
+}
+
+/// 256-bit FNV-1a digest: four lanes with distinct seeds, matching the build-id digest.
+fn fnv256(data: &[u8]) -> [u8; 32] {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    const SEEDS: [u64; 4] = [
+        0xcbf2_9ce4_8422_2325,
+        0x8422_2325_cbf2_9ce4,
+        0x9e37_79b9_7f4a_7c15,
+        0xd6e8_feb8_6659_fd93,
+    ];
+    let mut out = [0u8; 32];
+    for (i, &seed) in SEEDS.iter().enumerate() {
+        let mut h = seed;
+        for &b in data {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        out[i * 8..i * 8 + 8].copy_from_slice(&h.to_le_bytes());
+    }
+    out
+}
+
+fn cache_key(mode: BlockMode, pc: u64, cfg: &CompileConfig, host: &HostFeatures) -> [u8; 32] {
+    let mut data = Vec::with_capacity(128);
+    data.extend_from_slice(&BUILD_ID);
+    data.push(mode.el);
+    data.push(mode.mmu_on as u8);
+    data.push(mode.tbi as u8);
+    data.push(mode.fp_en as u8);
+    data.push(mode.direct as u8);
+    let pc_key = if mode.el == 0 { pc & 0xFFF } else { pc };
+    data.extend_from_slice(&pc_key.to_le_bytes());
+    data.extend_from_slice(&(cfg.max_insns as u64).to_le_bytes());
+    data.push(cfg.optimize as u8);
+    data.extend_from_slice(&(cfg.max_regs as u64).to_le_bytes());
+    data.push(cfg.smp as u8);
+    data.push((!cfg.smp) as u8); // chain_cross_page
+    for f in [
+        host.avx2,
+        host.bmi,
+        host.avx512,
+        host.gfni,
+        host.vaes,
+        host.vpclmulqdq,
+        host.avx512_vbmi,
+        host.avx512_bitalg,
+        host.aes,
+        host.pclmulqdq,
+        host.sha,
+    ] {
+        data.push(f as u8);
+    }
+    fnv256(&data)
+}
+
+fn open_cache_from_env() -> Option<Arc<Store>> {
+    let dir = std::env::var_os("LUIGI_CACHE_DIR")?;
+    if dir.is_empty() {
+        eprintln!("luigi: persistent cache disabled: LUIGI_CACHE_DIR is empty");
+        return None;
+    }
+    let max_mb = std::env::var("LUIGI_CACHE_MAX_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(256);
+    let max_bytes = max_mb.saturating_mul(1024 * 1024);
+    match Store::open(std::path::Path::new(&dir), BUILD_ID, max_bytes) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(e) => {
+            eprintln!("luigi: persistent cache disabled: {e}");
+            None
+        }
+    }
+}
+
 /// Translation cache key: `(pc, pa, el, mmu_on, tbi, fp_en)`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct CacheKey {
@@ -409,6 +508,7 @@ struct CompileConfig {
     smp: bool,
     stats_on: bool,
     next_slot: Arc<AtomicUsize>,
+    cache: Option<Arc<Store>>,
 }
 
 /// The CPU state that a translation depends on.
@@ -710,6 +810,16 @@ enum BlockError {
 
 impl JitService {
     pub fn new(max_insns: usize, optimize: bool, max_regs: usize, smp: bool) -> JitService {
+        Self::with_cache(max_insns, optimize, max_regs, smp, open_cache_from_env())
+    }
+
+    fn with_cache(
+        max_insns: usize,
+        optimize: bool,
+        max_regs: usize,
+        smp: bool,
+        cache: Option<Arc<Store>>,
+    ) -> JitService {
         let stats_on = crate::profile::stats_enabled();
         JitService {
             compile_cfg: CompileConfig {
@@ -719,6 +829,7 @@ impl JitService {
                 smp,
                 stats_on,
                 next_slot: Arc::new(AtomicUsize::new(0)),
+                cache,
             },
             el1_used: 0,
             el0_used: CODE_EL0_ALLOC_START,
@@ -736,6 +847,20 @@ impl JitService {
             queue: None,
             worker_depth: WORKER_DEPTH,
         }
+    }
+
+    /// Flushes the persistent translation cache at VM shutdown.
+    pub(crate) fn flush_cache(&self) {
+        if let Some(store) = &self.compile_cfg.cache
+            && let Err(e) = store.flush()
+        {
+            eprintln!("luigi: cannot flush persistent cache: {e}");
+        }
+    }
+
+    /// Counters of the persistent translation cache, if it is enabled.
+    pub(crate) fn cache_stats(&self) -> Option<StoreStats> {
+        self.compile_cfg.cache.as_ref().map(|store| store.stats())
     }
 
     /// Capacity flush: resets the code-cache allocators and fault counts, clears the block map and bumps the JIT
@@ -1043,6 +1168,78 @@ impl JitService {
         }
     }
 
+    /// Translates exactly one guest instruction into a fresh code block without caching it or touching the block
+    /// map. GDB single stepping uses this so that a breakpoint or memory change is observed on the next step.
+    pub fn translate_one(
+        &mut self,
+        pc: u64,
+        el: u8,
+        regs: &TransRegs,
+        smem: SharedMem,
+        mem: &dyn PhysMem,
+    ) -> Translated {
+        if !pc.is_multiple_of(4) {
+            return Translated::InsnAbort(0x21);
+        }
+        let cfg = MmuConfig {
+            sctlr: regs.sctlr,
+            tcr: regs.tcr,
+            ttbr0: regs.ttbr0,
+            ttbr1: regs.ttbr1,
+            mair: regs.mair,
+        };
+        let mmu_on = cfg.mmu_enabled();
+        let tbi = cfg.tbi0();
+        let fp_en = fp_enabled(regs.cpacr, el);
+        let pa = if mmu_on {
+            let ctx = AccessCtx {
+                el,
+                unpriv: false,
+                pan: false,
+                kind: AccessKind::Fetch,
+            };
+            match walk(&cfg, pc, ctx, mem) {
+                Ok(w) => w.pa,
+                Err(fault) => return Translated::InsnAbort(fault.fsc() as u64),
+            }
+        } else {
+            pc & 0x0000_FFFF_FFFF_FFFF
+        };
+        let direct = el == 0 && mmu_on && regs.user_direct;
+        let mode = BlockMode {
+            el,
+            mmu_on,
+            tbi,
+            fp_en,
+            direct,
+        };
+        let page = mem.read_page(pa & !0xFFF);
+        let mut cfg = self.compile_cfg.clone();
+        cfg.max_insns = 1;
+        cfg.cache = None;
+        let compiled = match compile_page(&cfg, pc, pa, mode, &page) {
+            Ok(compiled) => compiled,
+            Err(t) => return t,
+        };
+        let half = usize::from(el != 0);
+        let used = smem.state().fault_count[half].load(Ordering::Relaxed) as usize;
+        if used + compiled.fault_sites.len() > MAX_FAULT_ENTRIES {
+            return Translated::Full;
+        }
+        let Some((entry_va, rw_start)) = self.alloc_code(compiled.el, &compiled.code) else {
+            return Translated::Full;
+        };
+        smem.write_code(rw_start, &compiled.code);
+        smem.insert_fault_entries(compiled.el, entry_va, &compiled.fault_sites);
+        self.translations += 1;
+        self.host_bytes += compiled.code.len() as u64;
+        if self.stats_on {
+            self.translation_ns += compiled.elapsed_ns;
+            self.guest_insns += compiled.guest_insns as u64;
+        }
+        Translated::Ok(entry_va)
+    }
+
     /// Synchronous lookahead used when no background worker runs.
     fn lookahead_sync(
         &mut self,
@@ -1122,23 +1319,76 @@ fn compile_page(
     } = mode;
     let (key, pa_key) = mode.keys(pc, pa);
     let stats_t0 = cfg.stats_on.then(std::time::Instant::now);
+    let collect_words = crate::profile::block_profile_enabled();
+    let host = HostFeatures::detect();
+    // The block counter/profile embeds a per-run counter address, so such code is never cached.
+    let cache_key = if collect_words {
+        None
+    } else {
+        cfg.cache.as_ref().map(|_| cache_key(mode, pc, cfg, &host))
+    };
+    let relocatable = el == 0;
+    let page_base_pc = pc & !0xFFF;
+    let relocate_exits = |raw: &[u64]| -> Vec<u64> {
+        raw.iter()
+            .map(|&target| {
+                if relocatable {
+                    page_base_pc.wrapping_add(target)
+                } else {
+                    target
+                }
+            })
+            .collect()
+    };
+    if let (Some(store), Some(cache_key)) = (&cfg.cache, &cache_key)
+        && let Some(entry) = store.lookup(cache_key, |recorded| {
+            recorded
+                .iter()
+                .all(|&(off, word)| page.word(off as usize) == Some(word))
+        })
+    {
+        return Ok(CompiledBlock {
+            key,
+            pa_key,
+            pc,
+            el,
+            pa_page: pa & !0xFFF,
+            code: entry.code,
+            fault_sites: entry.fault_sites,
+            exits: relocate_exits(&entry.exits),
+            guest_insns: entry.guest_insns,
+            words: entry.words.iter().map(|&(_, w)| w).collect(),
+            slot: 0,
+            elapsed_ns: stats_t0.map(|t| t.elapsed().as_nanos() as u64).unwrap_or(0),
+        });
+    }
+
     let slot = cfg.next_slot.fetch_add(1, Ordering::Relaxed);
     let counter = crate::profile::counter_slot(slot);
-    let collect_words = crate::profile::block_profile_enabled();
     let mut guest_insns: u32 = 0;
     let mut words: Vec<u32> = Vec::new();
+    let mut recorded: Vec<(u16, u32)> = Vec::new();
+    let mut saw_absent = false;
 
     let page_off = (pa & 0xFFF) as usize;
     let max_on_page = ((4096 - page_off) / 4).max(1);
     let max_insns = cfg.max_insns.min(max_on_page).max(1);
-    let page_base_pc = pc & !0xFFF;
     let fetch = &mut |virt_pc: u64| -> Option<u32> {
         // Superblocks may branch backwards within the page, so any instruction of the page can be fetched.
         if (virt_pc & !0xFFF) != page_base_pc {
             return None;
         }
-        let word = page.word((virt_pc & 0xFFF) as usize)?;
+        let off = (virt_pc & 0xFFF) as usize;
+        let Some(word) = page.word(off) else {
+            if cache_key.is_some() {
+                saw_absent = true;
+            }
+            return None;
+        };
         guest_insns += 1;
+        if cache_key.is_some() {
+            recorded.push((off as u16, word));
+        }
         if collect_words {
             words.push(word);
         }
@@ -1152,7 +1402,6 @@ fn compile_page(
         el: Some(el),
         smp: cfg.smp,
     };
-    let relocatable = el == 0;
     let mut region = if relocatable {
         luigi_a64::lift_block_relocatable(pc, max_insns, config, fetch)
     } else {
@@ -1177,24 +1426,29 @@ fn compile_page(
         &Config {
             mem_mode,
             max_regs: cfg.max_regs,
-            host: HostFeatures::detect(),
+            host,
             chain_cross_page: !cfg.smp,
             counter,
         },
     )
     .map_err(|_| Translated::Error)?;
 
-    let exits = compiled
-        .chain_sites
-        .iter()
-        .map(|&(_, target)| {
-            if relocatable {
-                (pc & !0xFFF).wrapping_add(target)
-            } else {
-                target
-            }
-        })
-        .collect();
+    let raw_exits: Vec<u64> = compiled.chain_sites.iter().map(|&(_, target)| target).collect();
+    if let (Some(store), Some(key)) = (&cfg.cache, &cache_key)
+        && !saw_absent
+    {
+        recorded.sort_unstable_by_key(|&(off, _)| off);
+        recorded.dedup();
+        store.insert(Entry {
+            key: *key,
+            words: recorded,
+            code: compiled.code.clone(),
+            fault_sites: compiled.fault_sites.clone(),
+            exits: raw_exits.clone(),
+            guest_insns,
+        });
+    }
+    let exits = relocate_exits(&raw_exits);
     let elapsed_ns = stats_t0.map(|t| t.elapsed().as_nanos() as u64).unwrap_or(0);
     Ok(CompiledBlock {
         key,
@@ -2278,6 +2532,7 @@ mod tests {
                 smp: false,
                 stats_on: false,
                 next_slot: Arc::new(AtomicUsize::new(0)),
+                cache: None,
             }
         }
 
@@ -2387,5 +2642,200 @@ mod tests {
             "no blocks were translated during the stress test"
         );
         drop(guard);
+    }
+
+    fn test_store() -> Arc<Store> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "luigi-pcache-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Arc::new(Store::open(&dir, BUILD_ID, 64 << 20).unwrap())
+    }
+
+    fn cache_cfg(cache: Arc<Store>, max_insns: usize) -> CompileConfig {
+        CompileConfig {
+            max_insns,
+            optimize: true,
+            max_regs: luigi_x86::ALLOCATABLE.len(),
+            smp: false,
+            stats_on: false,
+            next_slot: Arc::new(AtomicUsize::new(0)),
+            cache: Some(cache),
+        }
+    }
+
+    #[test]
+    fn persistent_cache_gives_identical_code_fault_table_and_exits_across_services() {
+        let store = test_store();
+        let mut ram = vec![0u8; 4096];
+        ram[0..4].copy_from_slice(&0xf9400020u32.to_le_bytes()); // ldr x0, [x1]
+        let mut ps = zeroed_priv();
+        ps.sctlr_el1 = 0; // MMU off
+        let regs = TransRegs::from_priv(&ps);
+        let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
+        let (smem1, _) = test_mem();
+        let (smem2, _) = test_mem();
+        let mut jit1 = JitService::with_cache(1, false, luigi_x86::ALLOCATABLE.len(), false, Some(Arc::clone(&store)));
+        let mut jit2 = JitService::with_cache(1, false, luigi_x86::ALLOCATABLE.len(), false, Some(Arc::clone(&store)));
+        let compile_one = |jit: &mut JitService, smem| match jit.prepare(0, 1, &regs, smem, &mem) {
+            PreparedResult::Pending(prep) => prep.compile().unwrap(),
+            PreparedResult::Ready(_) => panic!("fresh service cached the block in memory"),
+        };
+        let first = compile_one(&mut jit1, smem1);
+        store.flush().unwrap();
+        let second = compile_one(&mut jit2, smem2);
+
+        assert!(!first.fault_sites.is_empty());
+        assert!(!first.exits.is_empty());
+        assert_eq!(first.code, second.code);
+        assert_eq!(first.fault_sites, second.fault_sites);
+        assert_eq!(first.exits, second.exits);
+        assert_eq!(first.guest_insns, second.guest_insns);
+        let stats = store.stats();
+        assert_eq!(stats.inserted, 1);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.hits, 1);
+    }
+
+    #[test]
+    fn persistent_cache_misses_on_changed_guest_word() {
+        let store = test_store();
+        let cfg = cache_cfg(Arc::clone(&store), 8);
+        let mode = BlockMode {
+            el: 1,
+            mmu_on: false,
+            tbi: false,
+            fp_en: true,
+            direct: false,
+        };
+        let mut ram1 = vec![0u8; 4096];
+        ram1[0..4].copy_from_slice(&0xf9400020u32.to_le_bytes()); // ldr x0, [x1]
+        let mut ram2 = ram1.clone();
+        ram2[0..4].copy_from_slice(&0xf9400040u32.to_le_bytes()); // ldr x0, [x2]
+        let page1 = page_from_bytes(&ram1);
+        let page2 = page_from_bytes(&ram2);
+
+        let first = compile_page(&cfg, 0, 0, mode, &page1).unwrap();
+        let stats = store.stats();
+        assert_eq!((stats.misses, stats.hits, stats.inserted), (1, 0, 1));
+        let changed = compile_page(&cfg, 0, 0, mode, &page2).unwrap();
+        assert_ne!(first.code, changed.code);
+        let stats = store.stats();
+        assert_eq!((stats.misses, stats.hits, stats.inserted), (2, 0, 2));
+        let again = compile_page(&cfg, 0, 0, mode, &page2).unwrap();
+        assert_eq!(changed.code, again.code);
+        assert_eq!(changed.fault_sites, again.fault_sites);
+        assert_eq!(changed.exits, again.exits);
+        let stats = store.stats();
+        assert_eq!((stats.misses, stats.hits, stats.inserted), (2, 1, 2));
+    }
+
+    #[test]
+    fn persistent_cache_hits_el0_at_another_virtual_page() {
+        let store = test_store();
+        let cfg = cache_cfg(Arc::clone(&store), 1);
+        let mode = BlockMode {
+            el: 0,
+            mmu_on: true,
+            tbi: false,
+            fp_en: true,
+            direct: false,
+        };
+        let mut ram = vec![0u8; 4096];
+        ram[0x10..0x14].copy_from_slice(&0x1400_0002u32.to_le_bytes()); // b +8
+        let page = page_from_bytes(&ram);
+        let first = compile_page(&cfg, 0x1000_0010, 0x2000_0010, mode, &page).unwrap();
+        let second = compile_page(&cfg, 0x3000_0010, 0x4000_0010, mode, &page).unwrap();
+        let stats = store.stats();
+        assert_eq!((stats.misses, stats.hits, stats.inserted), (1, 1, 1));
+        assert_eq!(first.code, second.code);
+        assert_eq!(first.fault_sites, second.fault_sites);
+        assert_eq!(
+            first.exits.first().map(|&t| t & !0xFFF),
+            Some(0x1000_0000),
+            "the first translation exits inside its own page"
+        );
+        assert_eq!(
+            second.exits.first().map(|&t| t & !0xFFF),
+            Some(0x3000_0000),
+            "the cached translation is relocated to the hitting page"
+        );
+    }
+
+    #[test]
+    fn persistent_cache_misses_el1_at_another_pc() {
+        let store = test_store();
+        let cfg = cache_cfg(Arc::clone(&store), 1);
+        let mode = BlockMode {
+            el: 1,
+            mmu_on: false,
+            tbi: false,
+            fp_en: true,
+            direct: false,
+        };
+        let mut ram = vec![0u8; 4096];
+        ram[0..4].copy_from_slice(&0xd65f03c0u32.to_le_bytes()); // ret
+        let page = page_from_bytes(&ram);
+        compile_page(&cfg, 0x4000_0000, 0x5000_0000, mode, &page).unwrap();
+        compile_page(&cfg, 0x4000_1000, 0x5000_1000, mode, &page).unwrap();
+        let stats = store.stats();
+        assert_eq!((stats.misses, stats.hits, stats.inserted), (2, 0, 2));
+    }
+
+    #[test]
+    fn persistent_cache_misses_on_different_mode_bits() {
+        let store = test_store();
+        let cfg = cache_cfg(Arc::clone(&store), 8);
+        let mut ram = vec![0u8; 4096];
+        ram[0..4].copy_from_slice(&0xd65f03c0u32.to_le_bytes()); // ret
+        let page = page_from_bytes(&ram);
+        let base = BlockMode {
+            el: 0,
+            mmu_on: true,
+            tbi: false,
+            fp_en: true,
+            direct: false,
+        };
+        let variants = [
+            base,
+            BlockMode { tbi: true, ..base },
+            BlockMode { fp_en: false, ..base },
+            BlockMode { direct: true, ..base },
+            BlockMode { mmu_on: false, ..base },
+        ];
+        for (i, mode) in variants.iter().enumerate() {
+            compile_page(&cfg, 0x1000, 0x2000, *mode, &page).unwrap();
+            let stats = store.stats();
+            assert_eq!(stats.hits, 0, "variant {i} hit");
+            assert_eq!(stats.misses, i as u64 + 1);
+            assert_eq!(stats.inserted, i as u64 + 1);
+        }
+        compile_page(&cfg, 0x1000, 0x2000, base, &page).unwrap();
+        assert_eq!(store.stats().hits, 1);
+    }
+
+    #[test]
+    fn persistent_cache_does_not_store_entries_with_absent_words() {
+        let store = test_store();
+        let cfg = cache_cfg(Arc::clone(&store), 8);
+        let mode = BlockMode {
+            el: 1,
+            mmu_on: false,
+            tbi: false,
+            fp_en: true,
+            direct: false,
+        };
+        let mut page = GuestPage::new();
+        page.set_word(0, 0xf9400020); // ldr x0, [x1]; the next fetch finds no word
+        compile_page(&cfg, 0, 0, mode, &page).unwrap();
+        let stats = store.stats();
+        assert_eq!((stats.misses, stats.hits, stats.inserted), (1, 0, 0));
+        compile_page(&cfg, 0, 0, mode, &page).unwrap();
+        let stats = store.stats();
+        assert_eq!((stats.misses, stats.hits, stats.inserted), (2, 0, 0));
     }
 }

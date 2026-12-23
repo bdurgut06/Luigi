@@ -41,6 +41,10 @@ cargo xtask linux-boot [--accel <luigi|tcg>]
                                   # boots Alpine arm64 Linux on -accel luigi (default) or TCG; checks M6 steps
 cargo xtask alpine [--accel <luigi|tcg>] [-c COMMAND]...
                                   # boots the full Alpine arm64 system and times commands in it
+cargo xtask uefi-boot [--accel <luigi|tcg>] [--smp N] [--memory MIB]
+                                  # boots the Alpine ISO through EDK2 UEFI pflash; checks /sys/firmware/efi and dmesg
+cargo xtask install <alpine|debian|fedora> [--accel <luigi|tcg>] [--smp N] [--memory MIB] [--disk-gb N] [--keep]
+                                  # unattended UEFI install onto a fresh qcow2 disk, then boots the installed disk
 cargo xtask gen-vectors           # regenerate tests/a64/vectors.txt (llvm-mc, clang, qemu-aarch64)
 cargo xtask fuzz-decoder [N]      # compare the decoder with llvm-mc on N random words
 cargo run --release -p luigi-jit --example translate_bench -- IMAGE [BLOCKS]
@@ -72,6 +76,22 @@ downloads into `target/alpine`. Without `-c` it opens a root shell and prints th
 after it; `poweroff` ends the session. With `-c COMMAND` (repeatable) it runs each command in its own subshell,
 prints a table of times and exits. Times are measured on the host. The root filesystem is in RAM, so changes are
 lost at poweroff.
+
+`cargo xtask uefi-boot [--accel <luigi|tcg>] [--smp N] [--memory MIB]` boots the Alpine ISO through EDK2 UEFI
+pflash firmware, unpacking `edk2-aarch64-code.fd` and `edk2-arm-vars.fd` from `target/qemu-src/pc-bios` into
+`target/firmware` and copying a fresh variable store on first use. It waits for `login:`, logs in as root, verifies
+`/sys/firmware/efi` exists and `dmesg` has no `BUG:`/`Oops`/`panic`, powers off and prints PASS with the elapsed time.
+
+`cargo xtask install <alpine|debian|fedora>` performs an unattended arm64 install onto a fresh qcow2 disk under
+`target/install/<distro>/` through UEFI firmware, with a virtio-blk disk, virtio-net user networking, virtio-rng and
+the serial console. Alpine uses `setup-alpine` and `setup-disk`; Debian boots the netinst kernel/initrd with an extra
+cpio preseed appended; Fedora uses a kickstart on an `OEMDRV` disk image. After the installer reboots, the disk is
+booted again without the ISO, the serial console logs in as root (`luigi`) and runs `uname -m`, `/etc/os-release` and
+`systemctl is-system-running || rc-status`, then the command prints PASS with install and boot times. Each boot
+writes `target/install/<distro>/{install,boot}.log`; failures print the last 40 serial lines and the log path.
+`--keep` leaves the installed qcow2 disk and EFI variable store in place. Downloads (Debian SHA256SUMS, Fedora
+release/CHECKSUM, Alpine's pinned ISO) are always verified with SHA-256. Creating the Fedora kickstart image needs
+one of mtools (`mformat`/`mcopy`), `xorriso`, `genisoimage` or `bsdtar`; Debian and Alpine extraction need `bsdtar`.
 
 `.github/workflows/ci.yml` has a `kvm` job that runs `cargo xtask test --kvm`; `cargo xtask qemu` and
 `cargo xtask linux-boot` are not run in CI, only by hand.
@@ -112,7 +132,9 @@ Correctness is the hardest part of an emulator, so testing is layered:
 | Fuzzing | `cargo fuzz` on decoder, IR verifier, optimization passes (optimized ≡ unoptimized) | Interpreter equivalence |
 
 `cargo xtask test --kvm` builds every workspace test binary once (`cargo test --no-run --message-format=json`)
-and runs the binaries in parallel, so the slow KVM suites do not wait for one another. KVM targets are run with
+and runs the binaries in parallel, so the slow KVM suites do not wait for one another. Only artifacts with
+`profile.test=true` are test binaries; a bin's plain executable (built for integration tests) has
+`target.test=true` but must not run. KVM targets are run with
 `--ignored`: `luigi-vmm`'s `m3_kvm`, `luigi-harness`'s `m4_system`, and every test binary of `luigi-ffi` (which
 includes `smp_kvm`). The output of each failed binary is printed in full. `linux-boot` accepts `--smp N` (1–64) and
 `--memory MIB`; with `--smp N` it checks `/sys/devices/system/cpu/online` and `/proc/interrupts` during the first

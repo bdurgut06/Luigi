@@ -14,10 +14,10 @@ index a60f114..4eedb90 100644
      select FSDEV_9P if VIRTFS
 diff --git a/accel/luigi/luigi-accel-ops.c b/accel/luigi/luigi-accel-ops.c
 new file mode 100644
-index 0000000..d6a599c
+index 0000000..fd3e0b7
 --- /dev/null
 +++ b/accel/luigi/luigi-accel-ops.c
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,353 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator - vCPU thread and AccelOpsClass
@@ -31,8 +31,10 @@ index 0000000..d6a599c
 +#include "accel/accel-ops.h"
 +#include "accel/accel-cpu-ops.h"
 +#include "system/cpus.h"
++#include "system/hw_accel.h"
 +#include "system/luigi.h"
 +#include "system/luigi_int.h"
++#include "gdbstub/enums.h"
 +
 +static void do_luigi_cpu_synchronize_state(CPUState *cpu, run_on_cpu_data arg)
 +{
@@ -82,7 +84,167 @@ index 0000000..d6a599c
 +
 +static void luigi_cpu_synchronize_pre_loadvm(CPUState *cpu)
 +{
++    /*
++     * The host is about to rewrite guest RAM. Drop translated code, shadow page tables, TLBs, lookup tables, block
++     * map and exclusive monitors before any vCPU runs again.
++     */
++    if (cpu->cpu_index == 0 && luigi_state && luigi_state->vm) {
++        if (luigi_vm_flush(luigi_state->vm) != 0) {
++            error_report("luigi: flush before loadvm failed: %s", luigi_last_error());
++        }
++    }
 +    run_on_cpu(cpu, do_luigi_cpu_synchronize_set_dirty, RUN_ON_CPU_NULL);
++}
++
++/* ---- GDB stub support (software breakpoints and single step) ---- */
++
++typedef struct LuigiSwBreakpoint {
++    uint64_t pc;
++    uint32_t saved_insn;
++    int use_count;
++} LuigiSwBreakpoint;
++
++static GArray *luigi_sw_breakpoints;
++
++static LuigiSwBreakpoint *luigi_find_sw_breakpoint(uint64_t pc)
++{
++    if (!luigi_sw_breakpoints) {
++        return NULL;
++    }
++    for (guint i = 0; i < luigi_sw_breakpoints->len; i++) {
++        LuigiSwBreakpoint *bp = &g_array_index(luigi_sw_breakpoints, LuigiSwBreakpoint, i);
++        if (bp->pc == pc) {
++            return bp;
++        }
++    }
++    return NULL;
++}
++
++bool luigi_arch_is_sw_breakpoint(uint64_t pc)
++{
++    return luigi_find_sw_breakpoint(pc) != NULL;
++}
++
++bool luigi_arch_sw_breakpoints_active(void)
++{
++    return luigi_sw_breakpoints && luigi_sw_breakpoints->len > 0;
++}
++
++static void luigi_drop_page_for_vaddr(CPUState *cpu, vaddr addr)
++{
++    if (!luigi_state || !luigi_state->vm) {
++        return;
++    }
++    hwaddr pa = cpu_get_phys_page_debug(cpu, addr & ~3ULL);
++    int ret;
++    if (pa == (hwaddr)-1) {
++        /* The current translation regime cannot map it: drop everything rather than risk a stale block. */
++        ret = luigi_vm_flush(luigi_state->vm);
++    } else {
++        ret = luigi_vm_drop_guest_page(luigi_state->vm, (uint64_t)pa);
++    }
++    if (ret != 0) {
++        error_report("luigi: invalidating breakpoint page for 0x%" PRIx64 " failed: %s",
++                     (uint64_t)addr, luigi_last_error());
++    }
++}
++
++static int luigi_insert_breakpoint(CPUState *cpu, int type, vaddr addr, vaddr len)
++{
++    static const uint32_t brk_insn = 0xd4200000; /* BRK #0 */
++    uint32_t saved;
++    LuigiSwBreakpoint bp;
++
++    if (type != GDB_BREAKPOINT_SW) {
++        return -ENOSYS;
++    }
++    (void)len;
++    if (addr & 3) {
++        return -EINVAL;
++    }
++    if (luigi_find_sw_breakpoint(addr)) {
++        luigi_find_sw_breakpoint(addr)->use_count++;
++        return 0;
++    }
++    cpu_synchronize_state(cpu);
++    if (cpu_memory_rw_debug(cpu, addr, (uint8_t *)&saved, 4, 0) != 0 ||
++        cpu_memory_rw_debug(cpu, addr, (uint8_t *)&brk_insn, 4, 1) != 0) {
++        return -EFAULT;
++    }
++    if (!luigi_sw_breakpoints) {
++        luigi_sw_breakpoints = g_array_new(FALSE, FALSE, sizeof(LuigiSwBreakpoint));
++    }
++    bp.pc = addr;
++    bp.saved_insn = saved;
++    bp.use_count = 1;
++    g_array_append_val(luigi_sw_breakpoints, bp);
++    luigi_drop_page_for_vaddr(cpu, addr);
++    return 0;
++}
++
++static int luigi_remove_breakpoint(CPUState *cpu, int type, vaddr addr, vaddr len)
++{
++    if (type != GDB_BREAKPOINT_SW) {
++        return -ENOSYS;
++    }
++    LuigiSwBreakpoint *bp = luigi_find_sw_breakpoint(addr);
++    if (!bp) {
++        return -ENOENT;
++    }
++    if (bp->use_count > 1) {
++        bp->use_count--;
++        return 0;
++    }
++    uint32_t saved = bp->saved_insn;
++    cpu_synchronize_state(cpu);
++    if (cpu_memory_rw_debug(cpu, addr, (uint8_t *)&saved, 4, 1) != 0) {
++        return -EFAULT;
++    }
++    guint idx = (guint)(bp - &g_array_index(luigi_sw_breakpoints, LuigiSwBreakpoint, 0));
++    g_array_remove_index(luigi_sw_breakpoints, idx);
++    luigi_drop_page_for_vaddr(cpu, addr);
++    return 0;
++}
++
++static void luigi_remove_all_breakpoints(CPUState *cpu)
++{
++    if (!luigi_sw_breakpoints) {
++        return;
++    }
++    for (guint i = 0; i < luigi_sw_breakpoints->len; i++) {
++        LuigiSwBreakpoint *bp = &g_array_index(luigi_sw_breakpoints, LuigiSwBreakpoint, i);
++        uint32_t saved = bp->saved_insn;
++        cpu_synchronize_state(cpu);
++        if (cpu_memory_rw_debug(cpu, bp->pc, (uint8_t *)&saved, 4, 1) == 0) {
++            luigi_drop_page_for_vaddr(cpu, bp->pc);
++        }
++    }
++    g_array_set_size(luigi_sw_breakpoints, 0);
++}
++
++static void do_luigi_update_guest_debug(CPUState *cpu, run_on_cpu_data arg)
++{
++    if (cpu->accel && cpu->accel->vcpu) {
++        bool single = cpu->singlestep_enabled != 0;
++        bool brk = luigi_arch_sw_breakpoints_active();
++        if (luigi_vcpu_set_debug(cpu->accel->vcpu, single, brk) != 0) {
++            error_report("luigi: vcpu_set_debug failed: %s", luigi_last_error());
++        }
++        cpu->accel->debug_synced = true;
++        cpu->accel->debug_single = single;
++        cpu->accel->debug_brk = brk;
++    }
++}
++
++static int luigi_update_guest_debug(CPUState *cpu)
++{
++    run_on_cpu(cpu, do_luigi_update_guest_debug, RUN_ON_CPU_NULL);
++    return 0;
++}
++
++static bool luigi_supports_guest_debug(void)
++{
++    return true;
 +}
 +
 +static void luigi_handle_interrupt(CPUState *cpu, int mask)
@@ -151,7 +313,9 @@ index 0000000..d6a599c
 +    do {
 +        qemu_process_cpu_events(cpu);
 +        if (cpu_can_run(cpu)) {
-+            luigi_arch_vcpu_exec(cpu);
++            if (luigi_arch_vcpu_exec(cpu) == EXCP_DEBUG) {
++                cpu_handle_guest_debug(cpu);
++            }
 +        }
 +    } while (!cpu->unplug || cpu_can_run(cpu));
 +
@@ -186,6 +350,12 @@ index 0000000..d6a599c
 +    ops->synchronize_post_init = luigi_cpu_synchronize_post_init;
 +    ops->synchronize_state = luigi_cpu_synchronize_state;
 +    ops->synchronize_pre_loadvm = luigi_cpu_synchronize_pre_loadvm;
++
++    ops->supports_guest_debug = luigi_supports_guest_debug;
++    ops->update_guest_debug = luigi_update_guest_debug;
++    ops->insert_breakpoint = luigi_insert_breakpoint;
++    ops->remove_breakpoint = luigi_remove_breakpoint;
++    ops->remove_all_breakpoints = luigi_remove_all_breakpoints;
 +}
 +
 +static const TypeInfo luigi_accel_ops_type = {
@@ -203,10 +373,10 @@ index 0000000..d6a599c
 +type_init(luigi_accel_ops_register_types);
 diff --git a/accel/luigi/luigi-all.c b/accel/luigi/luigi-all.c
 new file mode 100644
-index 0000000..c836e0b
+index 0000000..6523c2e
 --- /dev/null
 +++ b/accel/luigi/luigi-all.c
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,570 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator - VM lifecycle and memory listener
@@ -225,12 +395,104 @@ index 0000000..c836e0b
 +#include "system/runstate.h"
 +#include "system/luigi.h"
 +#include "system/luigi_int.h"
++#include "migration/vmstate.h"
 +
 +/* Granularity of the dirty log. */
 +#define LUIGI_PAGE_SIZE 4096
 +
 +bool luigi_allowed;
 +LuigiState *luigi_state;
++
++/* The guest physical counter is restored across loadvm so guest time does not jump. */
++typedef struct LuigiVTimer {
++    uint64_t cntpct;
++} LuigiVTimer;
++
++static LuigiVTimer luigi_vtimer;
++
++static int luigi_vtimer_pre_save(void *opaque)
++{
++    LuigiVTimer *t = opaque;
++
++    if (luigi_state && luigi_state->vm) {
++        uint64_t val = 0;
++        if (luigi_vm_get_counter(luigi_state->vm, &val) == 0) {
++            t->cntpct = val;
++        }
++    }
++    return 0;
++}
++
++static int luigi_vtimer_post_load(void *opaque, int version_id)
++{
++    LuigiVTimer *t = opaque;
++
++    if (luigi_state && luigi_state->vm &&
++        luigi_vm_set_counter(luigi_state->vm, t->cntpct) != 0) {
++        error_report("luigi: vcpu counter restore failed: %s", luigi_last_error());
++        return -1;
++    }
++    return 0;
++}
++
++static const VMStateDescription vmstate_luigi_vtimer = {
++    .name = "luigi-vtimer",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .pre_save = luigi_vtimer_pre_save,
++    .post_load = luigi_vtimer_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64(cntpct, LuigiVTimer),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++/*
++ * QEMU models AMAIR_EL1 and AFSR{0,1}_EL1 as constant zero, so its CPU vmstate cannot carry the values Luigi lets
++ * the guest store. Keep them in a separate section, per vCPU.
++ */
++LuigiExtraState luigi_extra;
++bool luigi_extra_loaded[LUIGI_MAX_CPUS];
++
++static int luigi_extra_pre_save(void *opaque)
++{
++    CPUState *cpu;
++
++    CPU_FOREACH(cpu) {
++        if (cpu->cpu_index >= LUIGI_MAX_CPUS || !cpu->accel || !cpu->accel->vcpu) {
++            continue;
++        }
++        LuigiVcpuState st;
++        if (luigi_vcpu_get_state(cpu->accel->vcpu, &st) == 0) {
++            luigi_extra.amair_el1[cpu->cpu_index] = st.amair_el1;
++            luigi_extra.afsr0_el1[cpu->cpu_index] = st.afsr0_el1;
++            luigi_extra.afsr1_el1[cpu->cpu_index] = st.afsr1_el1;
++        }
++    }
++    return 0;
++}
++
++static int luigi_extra_post_load(void *opaque, int version_id)
++{
++    for (int i = 0; i < LUIGI_MAX_CPUS; i++) {
++        luigi_extra_loaded[i] = true;
++    }
++    return 0;
++}
++
++static const VMStateDescription vmstate_luigi_extra = {
++    .name = "luigi-cpu-extra",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .pre_save = luigi_extra_pre_save,
++    .post_load = luigi_extra_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64_ARRAY(amair_el1, LuigiExtraState, LUIGI_MAX_CPUS),
++        VMSTATE_UINT64_ARRAY(afsr0_el1, LuigiExtraState, LUIGI_MAX_CPUS),
++        VMSTATE_UINT64_ARRAY(afsr1_el1, LuigiExtraState, LUIGI_MAX_CPUS),
++        VMSTATE_END_OF_LIST()
++    },
++};
 +
 +static LuigiSlot *luigi_find_overlap_slot(uint64_t start, uint64_t size)
 +{
@@ -523,6 +785,24 @@ index 0000000..c836e0b
 +    if (luigi_vm_set_clock_running(s->vm, running) != 0) {
 +        error_report("luigi: vm_set_clock_running failed: %s", luigi_last_error());
 +    }
++    if (!running && s->vm) {
++        uint64_t val = 0;
++        if (luigi_vm_get_counter(s->vm, &val) == 0) {
++            luigi_vtimer.cntpct = val;
++        }
++    } else if (running) {
++        CPUState *cpu;
++        CPU_FOREACH(cpu) {
++            if (cpu->accel && cpu->accel->vcpu && cpu->accel->timer) {
++                luigi_arch_sync_timers(cpu);
++            }
++        }
++    }
++}
++
++static int luigi_gdbstub_supported_sstep_flags(AccelState *as)
++{
++    return SSTEP_ENABLE;
 +}
 +
 +static int luigi_accel_init(AccelState *as, MachineState *ms)
@@ -556,6 +836,8 @@ index 0000000..c836e0b
 +    luigi_vm_state_change(s, false, RUN_STATE_PRELAUNCH);
 +    qemu_add_vm_change_state_handler(luigi_vm_state_change, s);
 +    memory_listener_register(&luigi_memory_listener, &address_space_memory);
++    vmstate_register(NULL, 0, &vmstate_luigi_vtimer, &luigi_vtimer);
++    vmstate_register(NULL, 1, &vmstate_luigi_extra, &luigi_extra);
 +    return 0;
 +}
 +
@@ -632,6 +914,7 @@ index 0000000..c836e0b
 +    ac->name = "Luigi";
 +    ac->init_machine = luigi_accel_init;
 +    ac->allowed = &luigi_allowed;
++    ac->gdbstub_supported_sstep_flags = luigi_gdbstub_supported_sstep_flags;
 +
 +    object_class_property_add(oc, "max-insns", "uint32",
 +                              luigi_get_max_insns, luigi_set_max_insns,
@@ -721,7 +1004,7 @@ index 48eccd1..1fb9918 100644
  
  specific_ss.add_all(when: ['CONFIG_SYSTEM_ONLY'], if_true: system_stubs_ss)
 diff --git a/hw/arm/virt.c b/hw/arm/virt.c
-index 25fb2ba..89169dc 100644
+index 25fb2ba..52b3bad 100644
 --- a/hw/arm/virt.c
 +++ b/hw/arm/virt.c
 @@ -49,6 +49,7 @@
@@ -732,15 +1015,33 @@ index 25fb2ba..89169dc 100644
  #include "system/qtest.h"
  #include "system/system.h"
  #include "hw/loader.h"
-@@ -2106,7 +2107,7 @@ static void finalize_gic_version(VirtMachineState *vms)
+@@ -2049,7 +2050,8 @@ static VirtGICType finalize_gic_version_do(const char *accel_name,
+     switch (gic_version) {
+     case VIRT_GIC_VERSION_2:
+         if (!(gics_supported & VIRT_GIC_VERSION_2_MASK)) {
+-            error_report("%s does not support GICv2 emulation", accel_name);
++            error_report("%s does not support GICv2 emulation, use gic-version=3",
++                         accel_name);
+             exit(1);
+         }
+         break;
+@@ -2106,6 +2108,16 @@ static void finalize_gic_version(VirtMachineState *vms)
          /* KVM w/o kernel irqchip can only deal with GICv2 */
          gics_supported |= VIRT_GIC_VERSION_2_MASK;
          accel_name = "KVM with kernel-irqchip=off";
--    } else if (tcg_enabled() || hvf_enabled() || qtest_enabled())  {
-+    } else if (tcg_enabled() || hvf_enabled() || luigi_enabled() || qtest_enabled())  {
++    } else if (luigi_enabled()) {
++        /* Luigi forwards only the GICv3 CPU interface (ICC_*_EL1). */
++        if (!module_object_class_by_name("arm-gicv3")) {
++            error_report("luigi requires GICv3 support");
++            exit(1);
++        }
++        gics_supported |= VIRT_GIC_VERSION_3_MASK;
++        if (vms->virt) {
++            gics_supported |= VIRT_GIC_VERSION_4_MASK;
++        }
+     } else if (tcg_enabled() || hvf_enabled() || qtest_enabled())  {
          gics_supported |= VIRT_GIC_VERSION_2_MASK;
          if (module_object_class_by_name("arm-gicv3")) {
-             gics_supported |= VIRT_GIC_VERSION_3_MASK;
 diff --git a/include/system/luigi.h b/include/system/luigi.h
 new file mode 100644
 index 0000000..003ac31
@@ -782,10 +1083,10 @@ index 0000000..003ac31
 +#endif
 diff --git a/include/system/luigi_int.h b/include/system/luigi_int.h
 new file mode 100644
-index 0000000..ccb68a1
+index 0000000..ce4fa0a
 --- /dev/null
 +++ b/include/system/luigi_int.h
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,85 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator support (internal header)
@@ -843,6 +1144,10 @@ index 0000000..ccb68a1
 +    QEMUTimer *timer;
 +    /* The last exit is in the middle of an instruction (see luigi_vcpu_get_state) */
 +    bool mid_insn;
++    /* Debug flags last pushed to the stub. */
++    bool debug_synced;
++    bool debug_single;
++    bool debug_brk;
 +};
 +
 +int luigi_arch_init_vcpu(CPUState *cpu);
@@ -853,6 +1158,18 @@ index 0000000..ccb68a1
 +void luigi_arch_reset_vcpu(CPUState *cpu);
 +void luigi_arch_kick_vcpu_thread(CPUState *cpu);
 +void luigi_arch_handle_interrupt(CPUState *cpu, int mask);
++bool luigi_arch_is_sw_breakpoint(uint64_t pc);
++bool luigi_arch_sw_breakpoints_active(void);
++void luigi_arch_sync_timers(CPUState *cpu);
++
++#define LUIGI_MAX_CPUS 64
++typedef struct LuigiExtraState {
++    uint64_t amair_el1[LUIGI_MAX_CPUS];
++    uint64_t afsr0_el1[LUIGI_MAX_CPUS];
++    uint64_t afsr1_el1[LUIGI_MAX_CPUS];
++} LuigiExtraState;
++extern LuigiExtraState luigi_extra;
++extern bool luigi_extra_loaded[LUIGI_MAX_CPUS];
 +
 +#endif
 diff --git a/meson.build b/meson.build
@@ -930,8 +1247,30 @@ index 2836156..1f695a0 100644
  option('nvmm', type: 'feature', value: 'auto',
         description: 'NVMM acceleration support')
  option('xen', type: 'feature', value: 'auto',
+diff --git a/qapi/accelerator.json b/qapi/accelerator.json
+index 0cf5e0f..8ae77bd 100644
+--- a/qapi/accelerator.json
++++ b/qapi/accelerator.json
+@@ -64,6 +64,8 @@
+ #
+ # @kvm: KVM
+ #
++# @luigi: Luigi (arm64-on-x86-64 JIT)
++#
+ # @mshv: Hyper-V
+ #
+ # @nvmm: NetBSD NVMM
+@@ -78,7 +80,7 @@
+ #
+ # Since: 10.2.0
+ ##
+-{ 'enum': 'Accelerator', 'data': ['hvf', 'kvm', 'mshv', 'nvmm', 'qtest', 'tcg', 'whpx', 'xen'] }
++{ 'enum': 'Accelerator', 'data': ['hvf', 'kvm', 'luigi', 'mshv', 'nvmm', 'qtest', 'tcg', 'whpx', 'xen'] }
+ 
+ ##
+ # @AcceleratorInfo:
 diff --git a/system/vl.c b/system/vl.c
-index 5091fe5..ac51e26 100644
+index 5091fe5..a96066a 100644
 --- a/system/vl.c
 +++ b/system/vl.c
 @@ -95,6 +95,7 @@
@@ -942,7 +1281,7 @@ index 5091fe5..ac51e26 100644
  #include "qapi/qobject-input-visitor.h"
  #include "qemu/option.h"
  #include "qemu/config-file.h"
-@@ -2385,11 +2386,21 @@ static int do_configure_accelerator(void *opaque, QemuOpts *opts, Error **errp)
+@@ -2385,10 +2386,26 @@ static int do_configure_accelerator(void *opaque, QemuOpts *opts, Error **errp)
  {
      bool *p_init_failed = opaque;
      const char *acc = qemu_opt_get(opts, "accel");
@@ -951,20 +1290,41 @@ index 5091fe5..ac51e26 100644
      AccelState *accel;
      int ret;
      bool qtest_with_kvm;
- 
++    bool replaced_tcg = false;
++
 +    if (acc && g_str_equal(acc, "tcg")) {
 +        const char *rep = getenv("LUIGI_REPLACE_TCG");
-+        if (rep && g_str_equal(rep, "1") && accel_find("luigi")) {
++        MachineClass *mc = MACHINE_GET_CLASS(current_machine);
++
++        /* libvirt probes capabilities with -machine none,accel=tcg; leave that to TCG. */
++        if (rep && g_str_equal(rep, "1") && !g_str_equal(mc->name, "none") &&
++            accel_find("luigi")) {
 +            info_report("LUIGI_REPLACE_TCG=1: replacing accelerator 'tcg' with 'luigi'");
 +            acc = "luigi";
++            replaced_tcg = true;
 +        }
 +    }
 +
 +    ac = accel_find(acc);
-+
+ 
      if (!acc) {
          error_setg(errp, QERR_MISSING_PARAMETER, "accel");
-         goto bad;
+@@ -2405,9 +2422,12 @@ static int do_configure_accelerator(void *opaque, QemuOpts *opts, Error **errp)
+     }
+     accel = ACCEL(object_new_with_class(OBJECT_CLASS(ac)));
+     object_apply_compat_props(OBJECT(accel));
+-    qemu_opt_foreach(opts, accelerator_set_property,
+-                     accel,
+-                     &error_fatal);
++    if (!replaced_tcg) {
++        /* TCG properties (thread=, tb-size=) are not Luigi's. */
++        qemu_opt_foreach(opts, accelerator_set_property,
++                         accel,
++                         &error_fatal);
++    }
+ 
+     ret = accel_init_machine(accel, current_machine);
+     if (ret < 0) {
 diff --git a/target/arm/cpu.c b/target/arm/cpu.c
 index 39292fb..e879680 100644
 --- a/target/arm/cpu.c
@@ -1029,10 +1389,10 @@ index ae84d8e..496c364 100644
          aarch64_host_initfn(obj);
 diff --git a/target/arm/luigi/luigi.c b/target/arm/luigi/luigi.c
 new file mode 100644
-index 0000000..afdfc29
+index 0000000..d92f5f2
 --- /dev/null
 +++ b/target/arm/luigi/luigi.c
-@@ -0,0 +1,678 @@
+@@ -0,0 +1,723 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator - AArch64 architecture backend
@@ -1068,12 +1428,12 @@ index 0000000..afdfc29
 +     * arm_cpu_realizefn() rejects every CPU model but "max".
 +     */
 +    cpu->midr = 0x410fd034;
-+    SET_IDREG(isar, ID_AA64PFR0, 0x1000000001000011ULL);
++    SET_IDREG(isar, ID_AA64PFR0, 0x1000000001110011ULL);
 +    SET_IDREG(isar, ID_AA64PFR1, 0);
 +    SET_IDREG(isar, ID_AA64DFR0, 0x0000000000000006ULL);
 +    SET_IDREG(isar, ID_AA64DFR1, 0);
-+    SET_IDREG(isar, ID_AA64ISAR0, 0x0000000000211120ULL);
-+    SET_IDREG(isar, ID_AA64ISAR1, 0);
++    SET_IDREG(isar, ID_AA64ISAR0, 0x0000100000211120ULL);
++    SET_IDREG(isar, ID_AA64ISAR1, 0x0000000000100000ULL);
 +    SET_IDREG(isar, ID_AA64MMFR0, 0x000000000f000005ULL);
 +    SET_IDREG(isar, ID_AA64MMFR1, 1ULL << 20);
 +    cpu->ctr = 0x84448004;
@@ -1155,6 +1515,9 @@ index 0000000..afdfc29
 +
 +void luigi_arch_reset_vcpu(CPUState *cpu)
 +{
++    if (cpu->cpu_index < 64) {
++        luigi_extra_loaded[cpu->cpu_index] = false;
++    }
 +    if (cpu->accel && cpu->accel->vcpu) {
 +        if (cpu->accel->timer) {
 +            timer_del(cpu->accel->timer);
@@ -1230,6 +1593,12 @@ index 0000000..afdfc29
 +    env->cp15.c14_timer[GTIMER_VIRT].cval = st.cntv_cval_el0;
 +    env->cp15.c14_timer[GTIMER_PHYS].ctl = st.cntp_ctl_el0;
 +    env->cp15.c14_timer[GTIMER_PHYS].cval = st.cntp_cval_el0;
++    env->cp15.c14_cntfrq = st.cntfrq_el0;
++    env->cp15.cntvoff_el2 = st.cntvoff_el2;
++    /* The exclusive monitor is cleared on load; Luigi's own state is cleared by luigi_vm_flush(). */
++    env->exclusive_addr = -1;
++    env->exclusive_val = 0;
++    env->exclusive_high = 0;
 +    env->cp15.contextidr_el[1] = st.contextidr_el1;
 +    env->cp15.par_el[1] = st.par_el1;
 +    env->cp15.csselr_el[1] = st.csselr_el1;
@@ -1286,7 +1655,15 @@ index 0000000..afdfc29
 +    st.cntv_cval_el0 = env->cp15.c14_timer[GTIMER_VIRT].cval;
 +    st.cntp_ctl_el0 = env->cp15.c14_timer[GTIMER_PHYS].ctl;
 +    st.cntp_cval_el0 = env->cp15.c14_timer[GTIMER_PHYS].cval;
-+    st.cntfrq_el0 = arm_cpu->gt_cntfrq_hz ? arm_cpu->gt_cntfrq_hz : 62500000ULL;
++    st.cntfrq_el0 = env->cp15.c14_cntfrq ? env->cp15.c14_cntfrq :
++                    (arm_cpu->gt_cntfrq_hz ? arm_cpu->gt_cntfrq_hz : 62500000ULL);
++    st.cntvoff_el2 = env->cp15.cntvoff_el2;
++    if (cpu->cpu_index < 64 && luigi_extra_loaded[cpu->cpu_index]) {
++        st.amair_el1 = luigi_extra.amair_el1[cpu->cpu_index];
++        st.afsr0_el1 = luigi_extra.afsr0_el1[cpu->cpu_index];
++        st.afsr1_el1 = luigi_extra.afsr1_el1[cpu->cpu_index];
++        luigi_extra_loaded[cpu->cpu_index] = false;
++    }
 +    st.contextidr_el1 = env->cp15.contextidr_el[1];
 +    st.par_el1 = env->cp15.par_el[1];
 +    st.csselr_el1 = env->cp15.csselr_el[1];
@@ -1347,6 +1724,11 @@ index 0000000..afdfc29
 +                now_ns / 1000, mask, wait_ns, (int)irq, (int)fiq,
 +                timer_action, timer_delay);
 +    }
++}
++
++void luigi_arch_sync_timers(CPUState *cpu)
++{
++    luigi_sync_timers(cpu);
 +}
 +
 +static void luigi_handle_sysreg(CPUState *cpu, uint16_t reg, uint32_t rt,
@@ -1613,6 +1995,18 @@ index 0000000..afdfc29
 +                       cpu_test_interrupt(cpu, CPU_INTERRUPT_HARD),
 +                       cpu_test_interrupt(cpu, CPU_INTERRUPT_FIQ));
 +
++    bool want_single = cpu->singlestep_enabled != 0;
++    bool want_brk = luigi_arch_sw_breakpoints_active();
++    if (!cpu->accel->debug_synced || cpu->accel->debug_single != want_single ||
++        cpu->accel->debug_brk != want_brk) {
++        if (luigi_vcpu_set_debug(vcpu, want_single, want_brk) != 0) {
++            error_report("luigi: vcpu_set_debug failed: %s", luigi_last_error());
++        }
++        cpu->accel->debug_synced = true;
++        cpu->accel->debug_single = want_single;
++        cpu->accel->debug_brk = want_brk;
++    }
++
 +    cpu->accel->mid_insn = false;
 +    bql_unlock();
 +    if (qatomic_load_acquire(&cpu->exit_request)) {
@@ -1683,6 +2077,17 @@ index 0000000..afdfc29
 +        cpu->halted = 1;
 +        return EXCP_HLT;
 +    case LUIGI_EXIT_KIND_BRK:
++        cpu->accel->mid_insn = false;
++        if (luigi_arch_is_sw_breakpoint(exit.pc)) {
++            luigi_vcpu_complete_exit(vcpu, 0);
++            return EXCP_DEBUG;
++        }
++        /* A guest BRK: let the stub take the Breakpoint exception. */
++        luigi_vcpu_complete_exit(vcpu, 1);
++        return 0;
++    case LUIGI_EXIT_KIND_DEBUG:
++        cpu->accel->mid_insn = false;
++        return EXCP_DEBUG;
 +    case LUIGI_EXIT_KIND_HLT:
 +        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_PANIC);
 +        cpu->halted = 1;

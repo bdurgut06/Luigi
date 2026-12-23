@@ -16,7 +16,7 @@ use crate::{Result, run_tool};
 const ISO: &str = "alpine-virt-3.21.10-aarch64.iso";
 const ISO_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64";
 const ISO_SHA256: &str = "119f78d3e6cb1412dc47acdb05c9b0b75147b4234b2b9d63a000eeb98bea4220";
-const APPEND: &str = "console=ttyAMA0 modules=loop,squashfs,sd-mod,usb-storage quiet";
+pub(crate) const APPEND: &str = "console=ttyAMA0 modules=loop,squashfs,sd-mod,usb-storage quiet";
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -65,8 +65,31 @@ pub fn parse(args: &[String]) -> Result<Args> {
     Ok(out)
 }
 
+fn verify_sha256(path: &Path, expected: &str) -> Result {
+    let output = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("cannot run sha256sum: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "sha256sum failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let actual = stdout.split_whitespace().next().unwrap_or("");
+    if actual != expected {
+        return Err(format!(
+            "{} has SHA-256 `{actual}`, expected {expected}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Downloads the ISO if needed and returns the paths of the ISO, the kernel and the initramfs.
-fn fetch(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
+pub(crate) fn fetch(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
     let iso = dir.join(ISO);
     let files = ["boot/vmlinuz-virt", "boot/initramfs-virt"];
     if !iso.is_file() {
@@ -78,18 +101,7 @@ fn fetch(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
                 .arg(&part)
                 .arg(format!("{ISO_URL}/{ISO}")),
         )?;
-        let output = Command::new("sha256sum")
-            .arg(&part)
-            .output()
-            .map_err(|e| format!("cannot run sha256sum: {e}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let actual = stdout.split_whitespace().next().unwrap_or("");
-        if actual != ISO_SHA256 {
-            return Err(format!(
-                "{} has SHA-256 `{actual}`, expected {ISO_SHA256}",
-                part.display()
-            ));
-        }
+        verify_sha256(&part, ISO_SHA256)?;
         run_tool(
             Command::new("bsdtar")
                 .arg("-C")
@@ -101,6 +113,8 @@ fn fetch(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
         // Last, so that an ISO in place means that everything is.
         std::fs::rename(&part, &iso).map_err(|e| format!("cannot rename {}: {e}", part.display()))?;
     }
+    // An ISO cached by an earlier run must still match the pinned hash.
+    verify_sha256(&iso, ISO_SHA256)?;
     Ok((iso, dir.join(files[0]), dir.join(files[1])))
 }
 
@@ -321,13 +335,15 @@ pub(crate) fn boot(
     let mut console = Console::spawn(
         &qemu,
         SpawnOptions {
-            kernel: &kernel,
-            initrd: &initrd,
+            kernel: Some(&kernel),
+            initrd: Some(&initrd),
+            firmware: None,
             accel,
             append: APPEND,
             smp,
             memory_mib,
             disks,
+            rng: false,
         },
     )?;
     log_in(&mut console)?;

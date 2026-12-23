@@ -792,6 +792,12 @@ impl Lifter {
                     self.b.store(addr, v, Ordering::Release);
                 }
             }
+            Insn::LoadAcquirePc { size, rt, rn } => {
+                let addr = self.x(rn, true);
+                let t = mem_type(size);
+                let v = self.b.load(t, addr, Ordering::AcquirePc);
+                self.set(rt, v, false);
+            }
             Insn::LoadStoreExclusive {
                 size,
                 load,
@@ -1181,6 +1187,16 @@ impl Lifter {
             let exp = if b6 == 0 { 0x80u64 } else { 0x7Cu64 } | b5_4;
             (sign << 31) | (exp << 23) | (b3_0 << 19)
         }
+    }
+
+    /// Expands an 8-bit FP immediate to half-precision bits (`FMOV Hd, #imm8`, `FMOV Vd.4H/8H, #imm8`).
+    fn fp_expand_imm_half(imm8: u8) -> u64 {
+        let sign = ((imm8 >> 7) & 1) as u64;
+        let b6 = ((imm8 >> 6) & 1) as u64;
+        let b5_4 = ((imm8 >> 4) & 3) as u64;
+        let b3_0 = (imm8 & 0xF) as u64;
+        let exp = if b6 == 0 { 0x10u64 } else { 0x0Cu64 } | b5_4;
+        (sign << 15) | (exp << 10) | (b3_0 << 6)
     }
 
     /// Reads an element of width `1 << size` bytes (1, 2, 4, 8) at `idx` from vector reg `r`.
@@ -1613,13 +1629,17 @@ impl Lifter {
                 let rd = (word & 31) as u8;
                 let vn = self.b.get_vreg_half(rn, false);
                 let vm = self.b.get_vreg_half(rm, false);
-                let mask: u64 = if ftype == 0 { 0xFFFF_FFFF } else { u64::MAX };
+                let mask: u64 = match ftype {
+                    0 => 0xFFFF_FFFF,
+                    1 => u64::MAX,
+                    _ => 0xFFFF,
+                };
                 let res = if let Some(c) = self.nzcv_cond(cond) {
                     self.b.select(c, vn, vm)
                 } else {
                     vn
                 };
-                let res = if ftype == 0 {
+                let res = if ftype != 1 {
                     let m = self.b.i64(mask);
                     self.b.and(res, m)
                 } else {
@@ -1632,7 +1652,11 @@ impl Lifter {
                 let ftype = (word >> 22) & 3;
                 let imm8 = ((word >> 13) & 0xFF) as u8;
                 let rd = (word & 31) as u8;
-                let bits = Self::fp_expand_imm(imm8, ftype == 1);
+                let bits = match ftype {
+                    0 => Self::fp_expand_imm(imm8, false),
+                    1 => Self::fp_expand_imm(imm8, true),
+                    _ => Self::fp_expand_imm_half(imm8),
+                };
                 let v = self.b.i64(bits);
                 self.b.set_vreg_half(rd, false, v);
                 self.b.set_vreg_half(rd, true, zero);
@@ -1646,15 +1670,29 @@ impl Lifter {
                 let rd = (word & 31) as u8;
                 match (rmode, opcode) {
                     (0b00, 0b110) => {
-                        // FMOV GP <- FP
+                        // FMOV GP <- FP (half forms zero-extend the 16-bit value)
                         let v = self.b.get_vreg_half(rn, false);
-                        let v = if sf { v } else { self.b.trunc(v, Type::I32) };
+                        let v = if ftype == 3 {
+                            let m = self.b.i64(0xFFFF);
+                            let h = self.b.and(v, m);
+                            self.b.trunc(h, if sf { Type::I64 } else { Type::I32 })
+                        } else if sf {
+                            v
+                        } else {
+                            self.b.trunc(v, Type::I32)
+                        };
                         self.set(rd, v, false);
                     }
                     (0b00, 0b111) => {
-                        // FMOV FP <- GP
+                        // FMOV FP <- GP (half writes keep only bits 15:0 and clear the rest)
                         let v = self.r(sf, rn, false);
                         let v64 = self.b.zext(v, Type::I64);
+                        let v64 = if ftype == 3 {
+                            let m = self.b.i64(0xFFFF);
+                            self.b.and(v64, m)
+                        } else {
+                            v64
+                        };
                         self.b.set_vreg_half(rd, false, v64);
                         self.b.set_vreg_half(rd, true, zero);
                     }
@@ -1856,8 +1894,11 @@ impl Lifter {
                         }
                     }
                     _ => {
-                        // cmode == 1111: FMOV
-                        if !op {
+                        // cmode == 1111: FMOV; bits 11:10 == 11 selects the FP16 form.
+                        if ((word >> 10) & 3) == 3 {
+                            let h = Self::fp_expand_imm_half(imm8);
+                            h | (h << 16) | (h << 32) | (h << 48)
+                        } else if !op {
                             let f = Self::fp_expand_imm(imm8, false);
                             f | (f << 32)
                         } else {

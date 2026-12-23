@@ -215,7 +215,8 @@ arm64 is weakly ordered and x86 is TSO (stronger), so most of the mapping is che
 | arm64 | x86-64 lowering |
 |---|---|
 | Plain `LDR`/`STR` | `mov` (TSO already gives more ordering than needed) |
-| `LDAR` (acquire) | `mov` (x86 loads have acquire semantics). `LDAPR` is not decoded: FEAT_LRCPC is not advertised |
+| `LDAR` (acquire) | `mov` (x86 loads have acquire semantics) |
+| `LDAPR` (RCpc acquire) | `mov`, no fence: an x86 TSO load is already stronger than RCpc. The release fence is emitted after `STLR`, not before the acquire, so an `STLR`; `LDAR`/`LDAPR` sequence keeps that fence. `LDAPR` neither adds nor removes it (RCpc allows `STLR`; `LDAPR` to different addresses to reorder; keeping them ordered is conservative and correct) |
 | `STLR` (release) | `mov`, then a full fence: arm64 release/acquire pairs are sequentially consistent |
 | `DMB ISHLD`, `DMB ISHST` | nothing (x86 TSO already orders loads with loads and stores with stores) |
 | `DMB ISH` / `DSB` (full) | a locked `or dword [rsp + fence_slot], 0` on a reserved stack slot, elided directly after another full barrier with no guest memory access in between |
@@ -291,15 +292,23 @@ FEAT_LS64 single-copy atomicity is not needed (and not advertised).
 FRINTN/P/M/Z/X/I, FMAX/FMIN/FMAXNM/FMINNM, FCMP/FCMPE (including zero), FCSEL, FCVT single↔double, SCVTF/UCVTF
 from 32/64-bit integers, FCVTZS/FCVTZU, and FMADD/FMSUB/FNMADD/FNMSUB; vector FADD/FSUB/FMUL/FDIV/FMLA/FMLS,
 FABS/FNEG, FMAX/FMIN/FMAXNM/FMINNM, FCMEQ/FCMGE/FCMGT/FACGE/FACGT (including compare-with-zero), SCVTF/UCVTF and
-FCVTZS/FCVTZU in the 4S/2S/2D forms. `luigi-helpers` stays the reference; `FRINTA`, half-precision, reciprocal
-estimates, partial fixed-point conversions and the remaining AdvSIMD forms still call the helper.
+FCVTZS/FCVTZU in the 4S/2S/2D forms. FEAT_FP16 is implemented entirely through `luigi-helpers`: scalar H forms
+(arithmetic, fused multiply-add with single rounding, sqrt, rounding, compare, select, immediate and W/X FMOV,
+integer/fixed-point conversions and float conversions), vector 4H/8H three-same (including FMLA/FMLS, FABD,
+comparisons, pairwise), two-register miscellaneous (FABS/FNEG/FSQRT/FRINT/FCVT/SCVTF/FRECPE/FRSQRTE and zero
+compares), across-lanes FMAXV/FMINV/FMAXNMV/FMINNMV, by-element FMLA/FMLS/FMUL/FMULX, scalar-SIMD H forms, and
+vector FMOV immediate. All half arithmetic honours FPCR.FZ16 (bit 19) independently of FZ, default NaN,
+NaN propagation, and rounding modes; FZ16 input flushing does not set IDC, and `FCVT` between formats ignores FZ16. `luigi-helpers` stays the reference;
+`FRINTA`, reciprocal estimates, partial fixed-point conversions and the remaining AdvSIMD forms still call the
+helper.
 `luigi-x86/src/codegen/simd.rs` also emits inline code for crypto/AdvSIMD integer instructions: AES, SHA-1,
 SHA-256, 64-bit `PMULL`, CRC32, bitwise (`AND`/`ORR`/`EOR`, `BIC`/`ORN`, `BSL`/`BIT`/`BIF`; `vpternlogq` on v4),
 `ADD`/`SUB`/`ADDP`, integer compares (`CMEQ`/`CMTST`/`CMGT`/`CMHI`/`CMGE`/`CMHS`), `MUL`/`MLA`/`MLS` for
 8/16/32-bit lanes, shifts (`SHL`/`USHR`/`SSHR`/`SLI`/`SRI`/`SSRA`/`USRA`, `SHRN`, `SSHLL`/`USHLL`, variable
 `SSHL`/`USHL` on v4), `REV`, `EXT`, `ZIP`/`UZP`/`TRN`, one- and two-register `TBL`/`TBX`, `XTN`, across-lanes
 `SMAXV`/`UMAXV`/`SMINV`/`UMINV`/`ADDV`/`UADDLV`, two-register misc `CNT`/`ABS`/`NEG`/`SADDLP`/`UADDLP`/`SADALP`/
-`UADALP`/`SHLL`, and 32×32→64-bit multiply. V registers stay in `xmm1`–`xmm15` on every tier, written through to
+`UADALP`/`SHLL`, 32×32→64-bit multiply, and `SDOT`/`UDOT` vector and by-element (widening bytes with
+`vpmovsx`/`vpmovzx` to words, `vpmaddwd`, and `vphaddd`; `vpmaddubsw` is avoided because it saturates). V registers stay in `xmm1`–`xmm15` on every tier, written through to
 the context block, so faults and exits always find the current values there; `xmm0` is scratch. AVX2 hosts use
 VEX.128 three-operand encodings for all of these; EVEX.128 is used only where no VEX form exists (`vpternlogq`,
 `vpcmp`/`vptestm` + `vpmovm2*`, `vpabsq`, `vpsraq`, byte/word/64-bit variable shifts, `vprold`, `vpermi2b`,
@@ -317,3 +326,20 @@ call the helper. An `AESE`+`AESMC` or `AESD`+`AESIMC` pair becomes one host inst
   be shared across processes that map the same code at the same address. **Lookup entries** map
   `(view, ASID, EL, guest VA)` to a translation and are dropped by `TLBI` (execute permissions are re-checked on
   the next miss, see [memory §4.5](memory-and-mmu.md#45-execute-permissions-checked-by-the-host-jit)).
+
+### 9.1 Persistent translation cache
+
+`LUIGI_CACHE_DIR=<dir>` enables a persistent cache across runs (`LUIGI_CACHE_MAX_MB`, default 256); it is off by
+default. An empty or unusable directory prints one warning and runs without it. At VM shutdown the cache is flushed
+with the `LUIGI_STATS` report, which also prints hit/miss/loaded counters.
+
+Entries are keyed by EL, MMU/TBI/FPEN/direct mode, PC (page offset only for relocatable EL0 code, full PC for EL1),
+the compile configuration (max instructions, optimization, max registers, SMP, cross-page chaining) and the host CPU
+feature flags, in a store partition identified by a build id hashed from the translator crate sources at build time.
+A hit also requires every guest word read by the lifter (including PC-relative literals and any peeks through the
+fetch closure) to match the current page; entries whose lifting saw an absent word are not stored. Caching is skipped
+while the block counter or block profile is enabled, because that code embeds a per-run counter address.
+
+- **KASLR limit:** EL0 translations are relocatable, so the same user code hits at any virtual page. EL1 translations
+  keep the full guest PC in the key and embed kernel addresses, so a kernel booted at a different KASLR base misses
+  every entry. Boot with `nokaslr` (or a fixed seed) to reuse kernel translations across runs.

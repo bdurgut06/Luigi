@@ -33,7 +33,8 @@ pub fn qemu(root: &Path, target_dir: &Path, profile: Profile) -> Result {
                 "--disable-docs",
                 "--disable-gtk",
                 "--disable-sdl",
-                "--disable-vnc",
+                // virt-manager shows the guest display through VNC.
+                "--enable-vnc",
                 "--disable-spice",
                 "--disable-brlapi",
                 "--disable-curses",
@@ -48,7 +49,11 @@ pub fn qemu(root: &Path, target_dir: &Path, profile: Profile) -> Result {
     }
 
     let mut ninja = Command::new("ninja");
-    ninja.args(["-C"]).arg(&qemu_build).arg("qemu-system-aarch64");
+    // The VNC server does not start without the default keymap.
+    ninja
+        .arg("-C")
+        .arg(&qemu_build)
+        .args(["qemu-system-aarch64", "pc-bios/keymaps/en-us"]);
     run_tool(&mut ninja)?;
 
     let bin = qemu_build.join("qemu-system-aarch64");

@@ -382,6 +382,18 @@ fn vex_encodings() {
         }),
         ("vpshufd xmm1, xmm9, 0x1b", &|a| a.vex_pshufd(x1, x9, 0x1b)),
         ("vpalignr xmm1, xmm2, xmm9, 0x4", &|a| a.vex_palignr(x1, Xmm(2), x9, 4)),
+        ("vpmovzxbw xmm1, xmm9", &|a| a.vex_unary(Sse::Pmovzxbw, x1, x9)),
+        ("vpmaddwd xmm1, xmm2, xmm9", &|a| {
+            a.vex_sse(Sse::Pmaddwd, x1, Xmm(2), x9)
+        }),
+        ("vphaddd xmm1, xmm2, xmm9", &|a| a.vex_sse(Sse::Phaddd, x1, Xmm(2), x9)),
+        ("vpaddd xmm1, xmm2, xmm9", &|a| a.vex_sse(Sse::Paddd, x1, Xmm(2), x9)),
+        ("vpunpcklqdq xmm1, xmm2, xmm9", &|a| {
+            a.vex_sse(Sse::Punpcklqdq, x1, Xmm(2), x9)
+        }),
+        ("vpsrldq xmm1, xmm2, 0x8", &|a| {
+            a.vex_shift_imm(SseShift::Psrldq, x1, Xmm(2), 8)
+        }),
     ]);
 }
 

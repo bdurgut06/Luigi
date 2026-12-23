@@ -1101,6 +1101,10 @@ fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenE
         if matches!(sel.kind[v.index()], Kind::Reg | Kind::Alias(_)) {
             let end = &mut ends[sel.root(v).index()];
             for u in sel.users.of(v) {
+                // A flags producer that reuses the preceding arithmetic's EFLAGS does not read its operands.
+                if is_flags_producer(r.inst(*u)) && sel.flags_from[u.index()].is_some() {
+                    continue;
+                }
                 *end = (*end).max(sel.emit_pos[u.index()]);
             }
         }
