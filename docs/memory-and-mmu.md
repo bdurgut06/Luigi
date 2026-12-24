@@ -225,7 +225,8 @@ When the vCPU needs a translation for `(view, ASID, EL, PC)`, the host:
 4. On success, it reuses an existing translation for that PC and **physical** address if one exists, and otherwise
    translates.
 
-Translations are keyed by `(guest PC, guest PA, EL, MMU enabled, TBI0, FPEN)`. For EL0 the key holds only the PC's
+Translations are keyed by `(guest PC, guest PA, EL, MMU enabled, TBI0, FPEN)`, and at EL0 also by `SCTLR_EL1.DZE` and
+`UCI`, because translated code runs `DC` instructions itself. For EL0 the key holds only the PC's
 page offset: user code is **relocatable**, so all virtual addresses that map a physical page share its translations.
 Without this, address randomization makes every new process translate the same libraries again. Relocatable code
 reads its page's address from `ctx.pc_page`, fault entries hold page offsets, and a direct branch to another page
@@ -345,6 +346,7 @@ yielding. `DMB` does not wait, because the architecture does not require it to.
 - x86 tolerates unaligned plain accesses, which matches arm64 Normal memory with `SCTLR_EL1.A = 0` (the Linux
   default). If `A = 1`, alignment checks are emitted.
 - Device-type mappings that point at RAM are treated as Normal memory. Real device memory is MMIO and always traps.
-- `DC ZVA` → eight 8-byte stores in the translated code. Other data cache maintenance is a no-op.
+- `DC ZVA` → eight 8-byte stores in the translated code. Other data cache maintenance is a no-op. At EL0 both trap if
+  `SCTLR_EL1.DZE` or `UCI` is clear.
 - `CTR_EL0.IDC = 1`: the guest need not clean the data cache for instruction fetches. `DIC` stays 0, so it still issues
   the `IC` operations that Luigi needs to find changed code.

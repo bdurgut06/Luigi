@@ -2,6 +2,7 @@
 //! and generic timer calculations.
 
 use luigi_helpers::flags::{pack_nzcv, unpack_nzcv};
+use luigi_mmu::el0::{DcOps, El0Access, el0_access, sysreg_trap_esr};
 use luigi_mmu::proto::{
     CTX_OFF_SYS, ESR_UNDEF, ExitCmd, PSTATE_D, PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H, PSTATE_EL1T, PSTATE_F,
     PSTATE_I, PSTATE_M_MASK, PSTATE_NZCV_MASK, PSTATE_PAN, PlainSysRegs, SHOOTDOWN_ALL, SHOOTDOWN_ASID, SHOOTDOWN_CODE,
@@ -283,16 +284,21 @@ pub fn handle_eret(priv_state: &mut VcpuPrivState, pc: u64) {
     set_pc(priv_state, plain(priv_state).elr_el1);
 }
 
-fn check_el0_sysreg_access(reg: u16) -> bool {
-    let op1 = (reg >> 11) & 7;
-    op1 == 3
-}
-
-fn trap_sysreg_undef(priv_state: &mut VcpuPrivState, pc: u64) {
-    let off = sync_vec_offset(priv_state);
-    // EC = 0x18 (trapped MSR/MRS/SYS).
-    let esr = (0x18u64 << 26) | (1 << 25);
-    take_exception(priv_state, off, esr, pc);
+/// Checks an access to `reg` (see [`el0_access`]) from the current EL. If EL0 may not do it, takes the exception and
+/// returns false.
+fn check_access(priv_state: &mut VcpuPrivState, reg: u16, rt: u8, write: bool, pc: u64) -> bool {
+    if current_el(priv_state) != 0 {
+        return true;
+    }
+    match el0_access(reg, write, priv_state.sctlr_el1, priv_state.cntkctl_el1) {
+        El0Access::Allowed => return true,
+        El0Access::Trapped => {
+            let off = sync_vec_offset(priv_state);
+            take_exception(priv_state, off, sysreg_trap_esr(reg, rt, write), pc);
+        }
+        El0Access::Undefined => take_undef(priv_state, pc),
+    }
+    false
 }
 
 /// Forwards a system register access to the host. Returns the read value (0 for writes), or `None` if the host
@@ -320,8 +326,7 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
     let reg = (imm >> 5) as u16;
     let rt = (imm & 0x1F) as u8;
     let el = current_el(priv_state);
-    if el == 0 && !check_el0_sysreg_access(reg) {
-        trap_sysreg_undef(priv_state, pc);
+    if !check_access(priv_state, reg, rt, false, pc) {
         return;
     }
 
@@ -348,7 +353,10 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             sysreg::MVFR1_EL1 => sysreg::VAL_MVFR1,
             sysreg::MVFR2_EL1 => sysreg::VAL_MVFR2,
             sysreg::CTR_EL0 => sysreg::VAL_CTR_EL0,
-            sysreg::DCZID_EL0 => sysreg::VAL_DCZID_EL0,
+            sysreg::DCZID_EL0 => {
+                let prohibited = !DcOps::new(priv_state.sctlr_el1, el).zva;
+                sysreg::VAL_DCZID_EL0 | (prohibited as u64) << 4 // DZP
+            }
             sysreg::CLIDR_EL1 | sysreg::CCSIDR_EL1 | sysreg::AIDR_EL1 => 0,
             sysreg::CSSELR_EL1 => priv_state.csselr_el1,
             sysreg::FPCR => {
@@ -431,9 +439,8 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             sysreg::OSLSR_EL1 => 0x8 | ((priv_state.oslk as u64 & 1) << 1),
             sysreg::MDSCR_EL1 => priv_state.mdscr_el1,
             sysreg::OSDLR_EL1 => 0,
-            // Debug registers (op0=2, op1=0) and PMU registers (op0=3, crn=9) RAZ at EL1.
+            // Debug registers (op0=2, op1=0) RAZ at EL1. There is no PMU, so its registers are UNDEFINED.
             r if ((r >> 14) & 3) == 2 && ((r >> 11) & 7) == 0 => 0,
-            r if ((r >> 14) & 3) == 3 && ((r >> 7) & 0xF) == 9 => 0,
             _ => {
                 priv_state.trace.push(TraceEvent {
                     tsc: rdtsc(),
@@ -442,7 +449,7 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                     a: 0,
                     b: pc,
                 });
-                trap_sysreg_undef(priv_state, pc);
+                take_undef(priv_state, pc);
                 return;
             }
         }
@@ -456,9 +463,7 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
 pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
     let reg = (imm >> 5) as u16;
     let rt = (imm & 0x1F) as u8;
-    let el = current_el(priv_state);
-    if el == 0 && !check_el0_sysreg_access(reg) {
-        trap_sysreg_undef(priv_state, pc);
+    if !check_access(priv_state, reg, rt, true, pc) {
         return;
     }
 
@@ -474,6 +479,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
         sysreg::SCTLR_EL1 => {
             let old_m = (priv_state.sctlr_el1 & SCTLR_M) != 0;
             let old_wxn = (priv_state.sctlr_el1 & (1 << 19)) != 0;
+            let old_dc = DcOps::new(priv_state.sctlr_el1, 0);
             priv_state.sctlr_el1 = val;
             let new_m = (val & SCTLR_M) != 0;
             let new_wxn = (val & (1 << 19)) != 0;
@@ -482,6 +488,9 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
                 let shadow = unsafe { shadow::get() };
                 shadow.flush_everything(priv_state);
+            } else if old_dc != DcOps::new(val, 0) {
+                // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+                unsafe { shadow::get() }.flush_code();
             }
         }
         sysreg::CPACR_EL1 => {
@@ -550,13 +559,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
         sysreg::CONTEXTIDR_EL1 => priv_state.contextidr_el1 = val,
         sysreg::CSSELR_EL1 => priv_state.csselr_el1 = val,
         sysreg::TPIDR_EL0 => plain(priv_state).tpidr_el0 = val,
-        sysreg::TPIDRRO_EL0 => {
-            if el == 0 {
-                trap_sysreg_undef(priv_state, pc);
-                return;
-            }
-            plain(priv_state).tpidrro_el0 = val;
-        }
+        sysreg::TPIDRRO_EL0 => plain(priv_state).tpidrro_el0 = val,
         sysreg::TPIDR_EL1 => plain(priv_state).tpidr_el1 = val,
         sysreg::SP_EL0 => {
             save_active_sp(priv_state);
@@ -614,9 +617,8 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
         sysreg::MDSCR_EL1 => priv_state.mdscr_el1 = val,
         sysreg::ACTLR_EL1 => {}
         r if ((r >> 14) & 3) == 2 && ((r >> 11) & 7) == 0 => {}
-        r if ((r >> 14) & 3) == 3 && ((r >> 7) & 0xF) == 9 => {}
         _ => {
-            trap_sysreg_undef(priv_state, pc);
+            take_undef(priv_state, pc);
             return;
         }
     }
@@ -628,25 +630,20 @@ pub fn handle_msr_imm(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
     let op1 = (imm >> 7) & 7;
     let crm = (imm >> 3) & 0xF;
     let op2 = imm & 7;
-    let el = current_el(priv_state);
+    let reg = sysreg::enc(0, op1 as u16, 4, crm as u16, op2 as u16);
+    if !check_access(priv_state, reg, 31, true, pc) {
+        return;
+    }
 
     match (op1, op2) {
         (0, 5) => {
             // SPSel
-            if el == 0 {
-                trap_sysreg_undef(priv_state, pc);
-                return;
-            }
             save_active_sp(priv_state);
             priv_state.pstate = (priv_state.pstate & !1) | (crm as u64 & 1);
             load_active_sp(priv_state);
         }
         (0, 4) => {
             // PAN
-            if el == 0 {
-                trap_sysreg_undef(priv_state, pc);
-                return;
-            }
             let old_pan = (priv_state.pstate & PSTATE_PAN) != 0;
             let new_pan = (crm & 1) != 0;
             if new_pan {
@@ -697,7 +694,7 @@ pub fn handle_msr_imm(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             priv_state.pstate &= !bits;
         }
         _ => {
-            trap_sysreg_undef(priv_state, pc);
+            take_undef(priv_state, pc);
             return;
         }
     }
@@ -715,19 +712,19 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
     let el = current_el(priv_state);
     let val = read_x(priv_state, rt);
 
+    let reg = sysreg::enc(1, op1 as u16, crn as u16, crm as u16, op2 as u16);
+    if !check_access(priv_state, reg, rt, !l, pc) {
+        return;
+    }
     if l {
         // SYSL (not needed for M4).
-        trap_sysreg_undef(priv_state, pc);
+        take_undef(priv_state, pc);
         return;
     }
 
     match (crn, crm) {
         // ---- TLBI (CRn = 8) ----
         (8, 1..=7) => {
-            if el == 0 {
-                trap_sysreg_undef(priv_state, pc);
-                return;
-            }
             // CRm 3 (IS), 1 (OS) and the range forms 2/5 (IS/OS) are broadcast; CRm 7 is local and CRm 6 is a
             // local range.
             let broadcast = matches!(crm, 1 | 2 | 3 | 5);
@@ -766,17 +763,13 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
         }
         // ---- AT (CRn = 7, CRm = 8) ----
         (7, 8) if op1 == 0 => {
-            if el == 0 {
-                trap_sysreg_undef(priv_state, pc);
-                return;
-            }
             let (at_el, unpriv, is_write) = match op2 {
                 0 => (1, false, false), // AT S1E1R
                 1 => (1, false, true),  // AT S1E1W
                 2 => (0, true, false),  // AT S1E0R
                 3 => (0, true, true),   // AT S1E0W
                 _ => {
-                    trap_sysreg_undef(priv_state, pc);
+                    take_undef(priv_state, pc);
                     return;
                 }
             };
@@ -877,7 +870,7 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
         // ---- DC cache maintenance (no-op under host coherency) ----
         (7, 6 | 10 | 11 | 12 | 14) => {}
         _ => {
-            trap_sysreg_undef(priv_state, pc);
+            take_undef(priv_state, pc);
             return;
         }
     }

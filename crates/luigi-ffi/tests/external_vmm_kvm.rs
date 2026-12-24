@@ -8,7 +8,12 @@ use std::thread;
 use std::time::Duration;
 
 use luigi::*;
+use luigi_mmu::el0::{
+    CNTKCTL_EL0PCTEN, CNTKCTL_EL0PTEN, CNTKCTL_EL0VCTEN, CNTKCTL_EL0VTEN, SCTLR_DZE, SCTLR_NTWE, SCTLR_NTWI, SCTLR_UCI,
+    SCTLR_UCT, SCTLR_UMA,
+};
 use luigi_mmu::proto::{PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H};
+use luigi_mmu::walk::{SCTLR_M, TCR_EPD1};
 use luigi_testvec::watchdog::Watchdog;
 use luigi_vmm::{ExternalConfig, ExternalMachine, VmmExit};
 
@@ -379,6 +384,179 @@ fn el0_cannot_reach_the_vmm_with_hvc_or_smc() {
         let st = t.run_to_hvc(HANDLER_IMM);
         assert_eq!((st.x[10], st.x[12]), (ESR_IL, RAM));
     }
+}
+
+/// Points `st` at page tables for EL0 code: `RAM` is executable and read-only, `RAM2` writable, both at EL0 and EL1.
+fn map_for_el0(t: &TestVm, st: &mut LuigiVcpuState) {
+    const BLOCK: u64 = 0b01 | 0b11 << 8 | 1 << 10; // 1 GiB block, inner shareable, AF
+    const AP_EL0: u64 = 1 << 6;
+    const AP_RO: u64 = 1 << 7;
+    t.write64(DATA + (RAM >> 30) * 8, RAM | BLOCK | AP_EL0 | AP_RO);
+    t.write64(DATA + (RAM2 >> 30) * 8, RAM2 | BLOCK | AP_EL0);
+    st.ttbr0_el1 = DATA;
+    st.tcr_el1 = 25 | TCR_EPD1; // 39-bit addresses: the walk starts at level 1
+    st.mair_el1 = 0xFF;
+}
+
+/// Runs `insn` at EL0 with the MMU on and `x1 = RAM2`. Returns the `ESR_EL1` of its exception, or `None` if it
+/// completed: the `HVC` behind it is UNDEFINED at EL0.
+fn run_at_el0(t: &TestVm, insn: u32, sctlr: u64, cntkctl: u64) -> Option<u64> {
+    t.reset();
+    t.code(RAM, &[insn, HVC0]);
+    t.start_at(RAM, &[(1, RAM2)]);
+    let mut st = t.state();
+    map_for_el0(t, &mut st);
+    st.pstate = PSTATE_EL0T | PSTATE_DAIF_MASK;
+    st.sctlr_el1 = sctlr | SCTLR_M;
+    st.cntkctl_el1 = cntkctl;
+    t.set_state(&st);
+    let mut exit = t.run();
+    while exit.kind == LuigiExitKind::TimerSync {
+        exit = t.run();
+    }
+    assert_eq!(
+        (exit.kind, exit.addr_or_reg),
+        (LuigiExitKind::Psci, HANDLER_IMM),
+        "{insn:#x}: {exit:?}"
+    );
+    let st = t.state();
+    let (esr, elr) = (st.x[10], st.x[12]);
+    if elr == RAM + 4 {
+        assert_eq!(esr, ESR_IL, "{insn:#x}");
+        return None;
+    }
+    assert_eq!(elr, RAM, "{insn:#x}");
+    Some(esr)
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn el0_needs_permission_for_interrupt_masks_timers_and_caches() {
+    let t = TestVm::new();
+    const VTEN: u64 = CNTKCTL_EL0VTEN;
+    const PTEN: u64 = CNTKCTL_EL0PTEN;
+    // (instruction, ISS of its trap, `SCTLR_EL1` bit, `CNTKCTL_EL1` bit)
+    for (insn, iss, sctlr, cntkctl) in [
+        (0xD53B_4229, 0x32_D125, SCTLR_UMA, 0),        // mrs x9, daif
+        (0xD51B_4229, 0x32_D124, SCTLR_UMA, 0),        // msr daif, x9
+        (0xD503_42DF, 0x0C_D3E4, SCTLR_UMA, 0),        // msr daifset, #2
+        (0xD503_4FFF, 0x0E_D3FE, SCTLR_UMA, 0),        // msr daifclr, #15
+        (0xD53B_E009, 0x30_F921, 0, CNTKCTL_EL0VCTEN), // mrs x9, cntfrq_el0
+        (0xD53B_E029, 0x32_F921, 0, CNTKCTL_EL0PCTEN), // mrs x9, cntpct_el0
+        (0xD53B_E049, 0x34_F921, 0, CNTKCTL_EL0VCTEN), // mrs x9, cntvct_el0
+        (0xD53B_E329, 0x32_F927, 0, VTEN),             // mrs x9, cntv_ctl_el0
+        (0xD51B_E329, 0x32_F926, 0, VTEN),             // msr cntv_ctl_el0, x9
+        (0xD51B_E349, 0x34_F926, 0, VTEN),             // msr cntv_cval_el0, x9
+        (0xD51B_E309, 0x30_F926, 0, VTEN),             // msr cntv_tval_el0, x9
+        (0xD53B_E229, 0x32_F925, 0, PTEN),             // mrs x9, cntp_ctl_el0
+        (0xD51B_E249, 0x34_F924, 0, PTEN),             // msr cntp_cval_el0, x9
+        (0xD53B_0029, 0x32_C121, SCTLR_UCT, 0),        // mrs x9, ctr_el0
+        (0xD50B_7421, 0x12_DC28, SCTLR_DZE, 0),        // dc zva, x1
+        (0xD50B_7A21, 0x12_DC34, SCTLR_UCI, 0),        // dc cvac, x1
+        (0xD50B_7B21, 0x12_DC36, SCTLR_UCI, 0),        // dc cvau, x1
+        (0xD50B_7E21, 0x12_DC3C, SCTLR_UCI, 0),        // dc civac, x1
+        (0xD50B_7521, 0x12_DC2A, SCTLR_UCI, 0),        // ic ivau, x1
+    ] {
+        let trap = 0x18 << 26 | ESR_IL | iss;
+        // Setting every other bit must not help.
+        assert_eq!(
+            run_at_el0(&t, insn, !sctlr, !cntkctl_group(cntkctl)),
+            Some(trap),
+            "{insn:#x}"
+        );
+        assert_eq!(run_at_el0(&t, insn, sctlr, cntkctl), None, "{insn:#x}");
+    }
+}
+
+/// `CNTFRQ_EL0` is readable with either counter bit, so both have to be off for a trap.
+fn cntkctl_group(bit: u64) -> u64 {
+    match bit {
+        CNTKCTL_EL0VCTEN => CNTKCTL_EL0VCTEN | CNTKCTL_EL0PCTEN,
+        bit => bit,
+    }
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn el1_registers_and_the_pmu_are_undefined_at_el0() {
+    let t = TestVm::new();
+    for insn in [
+        0xD538_0009, // mrs x9, midr_el1
+        0xD518_1009, // msr sctlr_el1, x9
+        0xD51B_D069, // msr tpidrro_el0, x9
+        0xD53B_9D09, // mrs x9, pmccntr_el0
+        0xD51B_9E09, // msr pmuserenr_el0, x9
+        0xD500_41BF, // msr spsel, #1
+        0xD508_751F, // ic iallu
+        0xD508_7641, // dc isw, x1
+        0xD508_871F, // tlbi vmalle1
+    ] {
+        assert_eq!(run_at_el0(&t, insn, !0, !0), Some(ESR_IL), "{insn:#x}");
+    }
+    // Without a PMU (`ID_AA64DFR0_EL1.PMUVer` = 0) its registers do not exist at EL1 either.
+    t.reset();
+    t.code(RAM, &[0xD53B_9D09]);
+    t.start_at(RAM, &[]);
+    let st = t.run_to_hvc(HANDLER_IMM);
+    assert_eq!((st.x[10], st.x[12]), (ESR_IL, RAM));
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn wfi_and_wfe_at_el0_trap_unless_allowed() {
+    let t = TestVm::new();
+    for (insn, bit, ti) in [(0xD503_207F, SCTLR_NTWI, 0), (0xD503_205F, SCTLR_NTWE, 1)] {
+        let trap = 0x01 << 26 | ESR_IL | 0x1E0_0000 | ti;
+        assert_eq!(run_at_el0(&t, insn, !bit, 0), Some(trap), "{insn:#x}");
+
+        t.reset();
+        t.code(RAM, &[insn, HVC0]);
+        t.start_at(RAM, &[]);
+        let mut st = t.state();
+        st.pstate = PSTATE_EL0T | PSTATE_DAIF_MASK;
+        st.sctlr_el1 = bit;
+        t.set_state(&st);
+        assert_eq!(t.run().kind, LuigiExitKind::Wfi, "{insn:#x}");
+    }
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn clearing_dze_stops_translated_dc_zva() {
+    let t = TestVm::new();
+    let user = RAM + 0x1000;
+    t.code(RAM, &[0xD518_1002, 0xD69F_03E0]); // msr sctlr_el1, x2; eret
+    t.code(user, &[0xD50B_7421, HVC0]); // dc zva, x1; hvc #0
+    // Runs the user code twice with `DZE` set, since the first store changes the form of the user view and with it the
+    // translation. Then clears `DZE`, runs it again, and reports the last two syndromes.
+    t.code(
+        VBAR + 0x400,
+        &[
+            0xAA04_03E3, // mov x3, x4
+            0xD538_5204, // mrs x4, esr_el1
+            0xB400_00C5, // cbz x5, 2f
+            0xD100_04A5, // sub x5, x5, #1
+            0xB500_0045, // cbnz x5, 1f
+            0xD518_1006, // msr sctlr_el1, x6
+            0xD518_4027, // 1: msr elr_el1, x7
+            0xD69F_03E0, // eret
+            0xD400_00E2, // 2: hvc #7
+        ],
+    );
+    t.start_at(
+        RAM,
+        &[(1, RAM2), (2, SCTLR_M | SCTLR_DZE), (5, 2), (6, SCTLR_M), (7, user)],
+    );
+    let mut st = t.state();
+    map_for_el0(&t, &mut st);
+    st.elr_el1 = user;
+    st.spsr_el1 = PSTATE_EL0T | PSTATE_DAIF_MASK;
+    t.set_state(&st);
+    t.write64(RAM2, 0x1111);
+    let st = t.run_to_hvc(HANDLER_IMM);
+    assert_eq!(t.read64(RAM2), 0);
+    assert_eq!(st.x[3], ESR_IL, "`DC ZVA` was allowed, and `HVC` is UNDEFINED at EL0");
+    assert_eq!(st.x[4], 0x18 << 26 | ESR_IL | 0x12_DC28);
 }
 
 #[test]

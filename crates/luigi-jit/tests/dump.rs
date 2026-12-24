@@ -19,6 +19,8 @@ fn dump() {
         fp_enabled: true,
         el: Some(el),
         smp: false,
+        dc_zva: true,
+        dc_clean: true,
     };
     let fetch = &mut |at: u64| words.get((at.wrapping_sub(pc) / 4) as usize).copied();
     let mut region = if el == 0 {

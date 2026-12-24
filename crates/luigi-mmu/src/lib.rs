@@ -5,11 +5,13 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod el0;
 pub mod proto;
 pub mod shootdown;
 pub mod views;
 pub mod walk;
 
+pub use el0::*;
 pub use proto::*;
 pub use views::*;
 pub use walk::*;

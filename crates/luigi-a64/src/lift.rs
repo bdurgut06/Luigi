@@ -30,6 +30,10 @@ pub struct LiftConfig {
     pub el: Option<u8>,
     /// The VM has several vCPUs, so `DSB` must wait for them ([`FenceKind::Dsb`]).
     pub smp: bool,
+    /// `DC ZVA` is allowed. If not, it becomes an exception exit.
+    pub dc_zva: bool,
+    /// Cleaning the data cache by address is allowed. If not, it becomes an exception exit.
+    pub dc_clean: bool,
 }
 
 impl Default for LiftConfig {
@@ -38,6 +42,8 @@ impl Default for LiftConfig {
             fp_enabled: true,
             el: None,
             smp: false,
+            dc_zva: true,
+            dc_clean: true,
         }
     }
 }
@@ -500,7 +506,7 @@ impl Lifter {
                 crm: 4,
                 op2: 1,
                 rt,
-            } => {
+            } if self.config.dc_zva => {
                 let va = self.x(rt, false);
                 let align = self.b.i64(!(ZVA_SIZE - 1));
                 let line = self.b.and(va, align);
@@ -519,7 +525,7 @@ impl Lifter {
                 crm: 10..=12 | 14,
                 op2: 1,
                 ..
-            } => {}
+            } if self.config.dc_clean => {}
             Insn::Sys {
                 l: false,
                 op1: 0,
