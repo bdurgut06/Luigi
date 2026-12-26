@@ -65,14 +65,16 @@ be relicensed GPL-2.0-or-later. That is easy while there is a single author.
 ### ADR-009: No LA57; two address-space views + reserved window
 **Status:** Accepted (resolves former Q2)
 **Decision:** 4-level x86 paging only. Kernel view: TTBR1 shifted by a GS base (zero-cost accesses). User view:
-TTBR0 with a mask + bit-47 swap + `- 2^47` and `GS.base = W` (four extra µops per access; the `gs:` offset itself
-must be canonical on Zen 4). A 128 GiB window, unreachable from user-view guest accesses, holds the stub, code
+TTBR0 in a direct form (`r14 = -2^48`, no extra instructions, for `[2^47, 2^48)`) and a masked form (mask + bit-47
+swap + `- 2^47` and `GS.base = W`, five extra instructions per access, for processes that need it). The `gs:` offset
+itself must be canonical on Zen 4. A 128 GiB window, unreachable from user-view guest accesses, holds the stub, code
 cache, tables and physmap. Details:
 [memory §2–3](memory-and-mmu.md#2-the-address-space-problem-no-la57).
 **Why:** LA57 is not available on typical home desktops. 48-bit arm64 address space (2^49) does not fit in
 4-level x86 (2^48) unchanged.
-**Consequences:** EL0 memory accesses cost +4 µops; guest RAM is limited to ~120 GiB; EL1↔EL0 cross-half accesses
-use a software TLB or the slow path; fast operation is tuned for Linux ≥ 5.11 layouts (address-space profiles).
+**Consequences:** EL0 memory accesses in the masked form cost five extra instructions; guest RAM is limited to
+~120 GiB; EL1↔EL0 cross-half accesses use a software TLB or the slow path; fast operation is tuned for Linux ≥ 5.11
+layouts (address-space profiles).
 
 ### ADR-010: ABA-tolerant exclusive monitor
 **Status:** Accepted for now (resolves former Q8)
@@ -124,10 +126,10 @@ whole life. Superblocks (M8) stay acyclic; loops inside a region would need phis
 
 ---
 
-## Proposed (needs a prototype before acceptance)
-
-### P-1: Privilege & permission mapping (former Q4)
-Full analysis: [memory §4](memory-and-mmu.md#4-privilege--permission-mapping-detail-for-q4). In short:
+### ADR-014: Privilege and permission mapping (P-1)
+**Status:** Accepted (M4; resolves former Q4, was proposal P-1)
+**Decision:** in short (full description:
+[memory §4](memory-and-mmu.md#4-privilege--permission-mapping-detail-for-adr-014)):
 - Guest pages are only *data* to x86, so all guest mappings are NX and **execute permissions (PXN/UXN, implicit
   PXN, WXN, table XN bits) are checked by the host JIT** when it creates lookup entries. Lookup entries are
   dropped by TLBI.
@@ -137,8 +139,14 @@ Full analysis: [memory §4](memory-and-mmu.md#4-privilege--permission-mapping-de
   the in-VM slow path, which applies PAN, and `LDTR`/`STTR` use an inline software TLB with EL0 permission checks.
 - EL0 runs at **ring 3** and EL1 at ring 0, with SMEP, for defense in depth.
 
-**To validate in M4:** cost of `#GP` slow paths for older-kernel uaccess patterns, SVC/ERET round-trip cost
-(ring 3 vs. an EL0-at-ring-0 option), and the exhaustive tests that the window is unreachable.
+**Why:** x86 has a single NX bit and no "access as user" instruction; checking at translation time and choosing
+view contents needs neither.
+**Consequences:** older kernels' uaccess patterns take the slow path. The cost of those `#GP`s and of ring 3 against
+an EL0-at-ring-0 option (Q9) has not been compared.
+
+---
+
+## Proposed (needs a prototype before acceptance)
 
 ### P-2: libvirt/virt-manager integration (former Q5)
 Research and plan: [QEMU integration §6](qemu-integration.md#6-libvirt-and-virt-manager-research-for-q5).
@@ -156,13 +164,14 @@ Research and plan: [QEMU integration §6](qemu-integration.md#6-libvirt-and-virt
 | # | Question | Notes |
 |---|---|---|
 | Q6 | GIC CPU interface: how much of `ICC_*` to move into the stub? | **Decided: nothing.** In an 8-vCPU kernel build `ICC_*` accesses cause about 500 exits per second and vCPU, and in a boot about 9,000 in total. At a few µs each that is well under 1 % of the time. Look again if a guest with much more interrupt traffic matters. |
-| Q7 | Upstream `accel/luigi` into QEMU, or stay out of tree? | **Linked to P-2:** libvirt/virt-manager support depends on it. Existing accelerators all wrap a platform hypervisor API, while Luigi would bring a large external Rust library, so expect maintainer questions about where that code lives (separate library vs. QEMU's Rust tree, see the ADR-008 note). Revisit after M6, once Linux boots reliably. |
-| Q9 | EL0 at ring 3 (current) or ring 0? | Ring 3 gives defense in depth, and ring 0 saves the `syscall`/`sysret` transitions. Measure in M4. |
+| Q7 | Upstream `accel/luigi` into QEMU, or stay out of tree? | **Linked to P-2:** libvirt/virt-manager support depends on it. Existing accelerators all wrap a platform hypervisor API, while Luigi would bring a large external Rust library, so expect maintainer questions about where that code lives (separate library vs. QEMU's Rust tree, see the ADR-008 note). M6 is done and Linux boots, so this can be decided. Open. |
+| Q9 | EL0 at ring 3 (current) or ring 0? | Ring 3 gives defense in depth, and ring 0 saves the `syscall`/`sysret` transitions. M4 is implemented, but this was not measured. Open. |
 | Q10 | Address-space profiles for non-Linux / older-Linux guests | Which guests matter (FreeBSD? Linux 5.4–5.10)? Their layouts decide hole and window placement. |
 
 ## Assumptions made while writing these docs
 
 - Guest boots at EL1; EL2/EL3, AArch32 and big-endian are out of scope.
-- Initial CPU feature set is ARMv8.0-A + LSE + crypto + CRC32. No SVE, MTE, FEAT_LVA or HAFDBS.
+- The advertised CPU feature set is ARMv8.0-A + LSE + crypto + CRC32 + PAN + FP16 + DotProd + LRCPC
+  ([Arm features](arm-features.md)). No SVE, MTE, FEAT_LVA or HAFDBS.
 - Primary guest OS is Linux ≥ 5.11.
 - Performance targets are relative to QEMU TCG on the same host.

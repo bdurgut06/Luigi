@@ -570,7 +570,7 @@ pub fn table(version: Version) -> String {
             OutOfScope(_) => "out of scope",
         };
         let state = match (f.id, f.advertised()) {
-            (Id::Baseline, _) if f.version == V8_0 => "incomplete, see the known gaps",
+            (Id::Baseline, _) if f.version == V8_0 => "yes",
             (Id::Baseline, _) => "nothing to do",
             (_, true) => "advertised",
             (_, false) => "no",

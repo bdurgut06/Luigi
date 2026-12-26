@@ -127,9 +127,9 @@ linear address, but VAs below 2^47 would then have a non-canonical offset and ta
 | TTBR0 `[0x0000_7FE0_0000_0000, 0x0000_8000_0000_0000)` (128 GiB just below 128 TiB) | non-canonical → slow path (the **user hole**) |
 | Any address with bits 55:48 ≠ 0 (TTBR1 addresses, garbage) | non-canonical → slow path |
 
-**Cost: four extra ALU µops** (`and` with a reserved mask register, `btc 47`, loading `2^47` into `rax`, and
-`sub`) plus a `lea` when the address has an offset. This is still well below a software-TLB lookup (TCG: ~8–10
-instructions including a compare and branch).
+**Cost: five extra instructions** (loading the mask as an immediate, `and`, `btc 47`, loading `2^47` into `rax`, and
+`sub`) plus a `lea` when the address has an offset. The mask takes no reserved register. This is still well below a
+software-TLB lookup (TCG: ~8–10 instructions including a compare and branch).
 
 The `and` doubles as **Top Byte Ignore** handling: Linux always enables TBI0 for user space, so tagged pointers
 work at full speed. For a regime with `TBI0 = 0` the lifter instead emits an explicit "bits 63:48 must be zero"
@@ -148,9 +148,9 @@ optimization: one range check per block, then `gs:[t_base + imm]` for every acce
 - **Kernel-view alias:** addresses `[0xFFFE_FFE0_0000_0000, 0xFFFF_0000_0000_0000)` are architecturally invalid in
   a 48-bit TTBR1 regime (bits 63:48 ≠ all-ones), but `va + Bk` maps them into the window. A buggy or malicious
   **guest kernel** dereferencing such a wild pointer would hit Luigi's in-VM state instead of faulting. Mitigations:
-  the code cache is read-only to the VM (`CR0.WP = 1`), the host treats every VM exit as untrusted input, and an
-  optional **strict mode** adds a one-µop check to EL1 accesses. Impact is limited to the guest itself, because the
-  KVM boundary is unaffected.
+  the code cache is read-only to the VM (`CR0.WP = 1`) and the host treats every VM exit as untrusted input. An
+  optional **strict mode**, with a one-µop check on EL1 accesses, is planned and not implemented. Impact is limited to
+  the guest itself, because the KVM boundary is unaffected.
 
 ### 3.5 Address-space profiles
 
@@ -159,7 +159,7 @@ because hole accesses take the slow path, but they may be slower. Window size, B
 **profile**, selected per VM (default `linux`). Linux 5.4–5.10 and other OSes need their layouts checked before a
 profile is declared fast.
 
-## 4. Privilege & permission mapping (detail for Q4)
+## 4. Privilege & permission mapping (detail for ADR-014)
 
 ### 4.1 What arm64 requires (EL1&0 regime, stage 1)
 
@@ -209,9 +209,9 @@ Luigi never executes guest code pages directly. It executes translations from th
 | Dirty state | FEAT_HAFDBS/DBM not advertised. Linux then tracks dirtiness with RO PTEs + permission faults, which works automatically | — |
 | `AT` instructions | Stub walker, result written to `PAR_EL1`; no shadow change | Slow path |
 
-**Adaptive lowering:** the stub counts slow-path hits per access site. A hot site (for example a futex loop or an
-older kernel's uaccess) is reported to the host, which retranslates the block with the software-TLB form for that
-access.
+**Adaptive lowering (planned, not implemented):** the stub would count slow-path hits per access site. A hot site (for
+example a futex loop or an older kernel's uaccess) would be reported to the host, which would retranslate the block
+with the software-TLB form for that access.
 
 ### 4.5 Execute permissions: checked by the host JIT
 

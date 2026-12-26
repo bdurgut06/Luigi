@@ -42,7 +42,8 @@ Following published work on hardware-accelerated DBT (for example the *Captive* 
 inside a VM gives Luigi:
 
 - **Hardware address translation:** arm64 virtual addresses are mapped with real x86 page tables inside the VM.
-  Kernel-mode guest loads become one x86 `mov`, and user-mode loads add two ALU µops (see
+  Kernel-mode guest loads become one x86 `mov`, and so do most user-mode loads. A process that uses low or tagged
+  addresses gets the masked form, which adds five instructions (see
   [memory](memory-and-mmu.md#3-solution-two-address-space-views--a-reserved-window)). A software TLB lookup is
   where software emulators such as TCG lose most of their time.
 - **Cheap fault handling:** a first touch of a page raises an x86 `#PF` inside the VM and is handled by the stub
@@ -158,9 +159,9 @@ and `SVC`/`ERET`, timer reads (`CNTVCT` from the TSC), and chain patching.
 - One host thread per guest vCPU, driven by QEMU's vCPU thread. The JIT runs on these threads, plus optional
   background workers.
 - **The code cache is per VM and shared** by all vCPUs. The host allocates and writes code; publication is an
-  atomic pointer store into lookup tables. Freed code is reclaimed by epoch, so no vCPU runs code that has been
-  freed. Patching live code (chain slots) uses aligned atomic writes, following the x86 cross-modifying-code
-  rules.
+  atomic pointer store into lookup tables. Code is not freed block by block: a capacity flush stops all vCPUs
+  and drops every translation ([smp §2.2](smp.md#22-dropping-translations)). Patching live code (chain slots) uses
+  aligned atomic writes, following the x86 cross-modifying-code rules.
 - **Cross-vCPU events** (IPIs, TLB shootdown for `TLBI … IS`, code invalidation) set a flag in the target context
   block. If the target is running guest code it sees the flag at its next block entry. If it is blocked in the
   host (WFI), its thread is woken.
