@@ -17,8 +17,7 @@ cargo xtask qemu           # builds target/qemu-build/qemu-system-aarch64 (needs
 
 `target/qemu-build/qemu-system-aarch64` links `libluigi.a` statically (there is no `libluigi.so`).
 It must be built with `CONFIG_LUIGI` (from `qemu/patches/0001-accel-luigi.patch`). The build has VNC but
-not SPICE, so a domain needs `<graphics type='vnc'>`. A `target/qemu-build` configured before VNC was enabled must be
-deleted once, so that `cargo xtask qemu` configures it again.
+not SPICE, so a domain needs `<graphics type='vnc'>`.
 
 The user running `virsh`/`virt-manager` needs read/write access to `/dev/kvm`
 (usually membership in the `kvm` group). Check with `test -r /dev/kvm -a -w /dev/kvm`.
