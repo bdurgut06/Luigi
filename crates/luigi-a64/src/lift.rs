@@ -413,7 +413,11 @@ impl Lifter {
                     ExceptionOp::Hvc => ExceptionKind::Hvc,
                     ExceptionOp::Smc => ExceptionKind::Smc,
                     ExceptionOp::Brk => ExceptionKind::Brk,
-                    ExceptionOp::Hlt => ExceptionKind::Hlt,
+                    // Without halting debug, `HLT` is UNDEFINED.
+                    ExceptionOp::Hlt => {
+                        self.undef(pc, word);
+                        return Flow::End;
+                    }
                 };
                 self.b.exit_exception(kind, pc, imm as u32);
                 return Flow::End;

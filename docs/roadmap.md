@@ -95,7 +95,7 @@ pass before moving on.
   - `savevm`/`loadvm`, live migration on one host, and gdb breakpoints and single step work with a Linux guest.
 
 ## M10: Complete ARMv8.0-A
-- Fix the known gaps of the architecture suite: `HLT`, `PSTATE.IL`, PC, SP and data alignment faults, `ISR_EL1`, EL0 with the
+- Fix the known gaps of the architecture suite: SP and data alignment faults, `ISR_EL1`, EL0 with the
   MMU off, address size faults, `PAR_EL1`, unallocated `SYS` encodings
 - Debug for software inside the guest: software step, breakpoints, watchpoints (#25)
 - Event register and event stream for `WFE` (#26)

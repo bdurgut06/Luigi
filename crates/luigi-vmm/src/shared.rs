@@ -109,10 +109,6 @@ pub enum VmmExit {
         imm: u16,
         pc: u64,
     },
-    Hlt {
-        imm: u16,
-        pc: u64,
-    },
     /// GDB single step finished: the vCPU is stopped at `pc`.
     Debug {
         pc: u64,
@@ -2122,13 +2118,6 @@ impl ExternalVcpu {
                 ExitCmd::Debug => {
                     let pc = self.priv_state().exit_arg[0];
                     return Ok(VmmExit::Debug { pc });
-                }
-                ExitCmd::Hlt => {
-                    let ps = self.priv_state();
-                    return Ok(VmmExit::Hlt {
-                        imm: ps.exit_arg[0] as u16,
-                        pc: ps.exit_arg[1],
-                    });
                 }
                 ExitCmd::Panic => {
                     let ps = self.priv_state();

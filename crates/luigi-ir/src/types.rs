@@ -435,6 +435,7 @@ named_enum! {
         Hvc = "hvc",
         Smc = "smc",
         Brk = "brk",
+        /// Not produced by the A64 lifter (`HLT` is UNDEFINED); kept so that the indices stay the same.
         Hlt = "hlt",
         /// Undefined or unimplemented instruction.
         Undef = "undef",
