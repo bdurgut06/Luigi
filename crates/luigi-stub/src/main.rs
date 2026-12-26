@@ -11,11 +11,12 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use luigi_helpers as _;
 use luigi_helpers::flags::{pack_nzcv, unpack_nzcv};
+use luigi_mmu::debug::{DBG_GUEST_STEP, DBG_HOST_STEP, dbg_breakpoints};
 use luigi_mmu::el0::{CNTKCTL_EVNTEN, DcOps, SCTLR_NTWE, SCTLR_NTWI, wfx_trap_esr};
 use luigi_mmu::proto::{
-    BLOCK_KEY_SP_EL0, BlockMapEntry, CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, SharedState,
-    TRACE_TRANSLATE, TRANSLATE_INSN_ABORT, TRANSLATE_OK, TRANSLATE_RETRY, TraceEvent, VcpuPrivState, block_key_pc,
-    block_map_index, block_pa_key, fp_enabled, unpack_block_host,
+    BLOCK_KEY_DEBUG, BLOCK_KEY_SP_EL0, BlockMapEntry, CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F,
+    PSTATE_I, SharedState, TRACE_TRANSLATE, TRANSLATE_INSN_ABORT, TRANSLATE_OK, TRANSLATE_RETRY, TraceEvent,
+    VcpuPrivState, block_key_pc, block_map_index, block_pa_key, fp_enabled, unpack_block_host,
 };
 use luigi_mmu::views::{
     BLOCK_MAP_VA, EL0_HELPER_VA, KERNEL_GS_BASE, LOOKUP_ENTRIES, PRIV_VA, SHARED_VA, USER_GS_BASE, USER_HIGH_BASE,
@@ -24,6 +25,7 @@ use luigi_mmu::walk::AlignChecks;
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, walk};
 
 mod arch;
+mod debug;
 mod mmu_fault;
 mod shadow;
 mod shootdown;
@@ -220,6 +222,9 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8, skip_cache: bool, abor
             if el != 0 && ps.pstate & 1 == 0 {
                 pa_key |= BLOCK_KEY_SP_EL0;
             }
+            if ps.debug_flags.load(Ordering::Relaxed) & dbg_breakpoints(el) != 0 {
+                pa_key |= BLOCK_KEY_DEBUG;
+            }
             let key_pc = block_key_pc(pc, el);
             let first = block_map_index(key_pc, pa_key);
             for idx in [first, first ^ 1] {
@@ -254,6 +259,8 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8, skip_cache: bool, abor
     }
     ps.exit_arg[0] = pc;
     ps.exit_arg[1] = el as u64;
+    // Without the cache the host translates one instruction.
+    ps.exit_arg[2] = skip_cache as u64;
     arch::host_exit(ps, ExitCmd::Translate);
     // While this vCPU was in the host, another one may have flushed the code cache (the address in `exit_res` would then
     // point into reused memory) or posted an invalidation. Look the block up again; the dispatcher applies the flush.
@@ -364,6 +371,13 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
             continue;
         }
 
+        // What of debugging is on: 0 almost always.
+        let debug = ps.debug_flags.load(Ordering::Acquire);
+        if debug != 0 && debug::take_pending_step(ps, debug, ctx_read_u64(ctx, CTX_PC)) {
+            next_code_va = None;
+            continue;
+        }
+
         // Check pending unmasked IRQ, FIQ, or GIC-enabled timer interrupt.
         let (irq, fiq) = sysreg::pending_interrupts(ps);
         if (ps.pstate & PSTATE_I) == 0 && irq {
@@ -391,12 +405,15 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
             unsafe { shadow::get() }.select_kernel_form(ps);
         }
 
-        let stepping = ps.single_step.load(Ordering::Acquire) != 0;
+        let stepping = debug & DBG_HOST_STEP != 0;
         let pc = ctx_read_u64(ctx, CTX_PC);
+        let one = debug != 0 && debug::one_instruction(ps, debug, el, pc);
+        // Whether this block's exits may lead to the next one, or patch a chain, without coming back to the checks above.
+        let chain_ok = debug & (DBG_HOST_STEP | DBG_GUEST_STEP | dbg_breakpoints(el)) == 0;
         let mut aborted = false;
         let code_va = match next_code_va.take() {
             Some(va) => va,
-            None => match resolve_block(ps, pc, el, stepping, &mut aborted) {
+            None => match resolve_block(ps, pc, el, one, &mut aborted) {
                 Some(va) => va,
                 None => {
                     if aborted && stepping {
@@ -408,6 +425,16 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         };
         if stepping {
             step_report = true;
+        }
+        if one {
+            // After the translation, so that an Instruction Abort has priority over a breakpoint.
+            if debug::take_breakpoint(ps, debug, el, pc) {
+                continue;
+            }
+            debug::before_step(ps, debug, el, pc);
+            // An indirect branch looks its target up in translated code, which must not find one.
+            // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+            unsafe { shadow::get() }.clear_lookup(el);
         }
 
         // Switch CR3 and GS.base for the active address-space view.
@@ -457,11 +484,19 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         let imm = ctx_read_u32(ctx, CTX_EXIT_IMM);
         let exit_pc = ctx_read_u64(ctx, CTX_PC);
 
+        // `EXIT_PENDING` leaves before the first instruction.
+        if one && reason == EXIT_PENDING {
+            step_report = false;
+        }
+        if debug & DBG_GUEST_STEP != 0 && (reason == EXIT_CHAIN || reason == EXIT_INDIRECT) {
+            debug::completed(ps);
+        }
+
         match reason {
             EXIT_CHAIN => {
                 let site = ctx_read_u64(ctx, CTX_CHAIN_SITE);
                 let epoch = shadow::jit_epoch();
-                if stepping {
+                if !chain_ok {
                     next_code_va = None;
                 } else if let Some(target_va) = resolve_block(ps, exit_pc, el, false, &mut aborted) {
                     // Only patch chains when the target stays in the same EL/view, and when translating it did not
@@ -478,7 +513,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 }
             }
             EXIT_INDIRECT => {
-                if !stepping {
+                if chain_ok {
                     next_code_va = resolve_block(ps, exit_pc, el, false, &mut aborted);
                 }
             }
@@ -487,6 +522,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 // `HVC` and `SMC` are always UNDEFINED at EL0, so user code can never reach PSCI.
                 EXC_HVC | EXC_SMC if el == 0 => sysreg::take_undef(ps, exit_pc),
                 EXC_SVC => {
+                    debug::completed(ps);
                     let esr = (0x15u64 << 26) | (1 << 25) | (imm as u64 & 0xFFFF);
                     let off = sysreg::sync_vec_offset(ps);
                     sysreg::take_exception(ps, off, esr, exit_pc.wrapping_add(4));
@@ -499,6 +535,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                         arch::host_exit(ps, ExitCmd::Hvc);
                         finish_call(ps, ctx, exit_pc);
                     } else {
+                        debug::completed(ps);
                         let esr = (0x16u64 << 26) | (1 << 25) | (imm as u64 & 0xFFFF);
                         let off = sysreg::sync_vec_offset(ps);
                         sysreg::take_exception(ps, off, esr, exit_pc.wrapping_add(4));
@@ -547,6 +584,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                         if smp || event || ps.cntkctl_el1 & CNTKCTL_EVNTEN != 0 {
                             ctx_write_u8(ctx, CTX_EVENT, 0);
                             ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
+                            debug::completed(ps);
                             if !event {
                                 arch::pause();
                             }
@@ -557,9 +595,13 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                     // Step over the instruction first: the host may read or replace the state while the vCPU waits.
                     ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
                     let no_trap = if wfe { SCTLR_NTWE } else { SCTLR_NTWI };
+                    let trapped = !(irq || fiq) && el == 0 && ps.sctlr_el1 & no_trap == 0;
+                    if !trapped {
+                        debug::completed(ps);
+                    }
                     if irq || fiq {
                         // There is something to wake up for already.
-                    } else if el == 0 && ps.sctlr_el1 & no_trap == 0 {
+                    } else if trapped {
                         let off = sysreg::sync_vec_offset(ps);
                         sysreg::take_exception(ps, off, wfx_trap_esr(wfe), exit_pc);
                     } else {
@@ -594,7 +636,10 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
 /// Applies the host's response to an `HVC`/`SMC` exit at `pc`.
 fn finish_call(ps: &mut VcpuPrivState, ctx: u64, pc: u64) {
     match ps.exit_res[0] {
-        CALL_RESUME => ctx_write_u64(ctx, CTX_PC, pc.wrapping_add(4)),
+        CALL_RESUME => {
+            debug::completed(ps);
+            ctx_write_u64(ctx, CTX_PC, pc.wrapping_add(4));
+        }
         CALL_UNDEF => sysreg::take_undef(ps, pc),
         _ => arch::host_exit(ps, ExitCmd::Stop),
     }

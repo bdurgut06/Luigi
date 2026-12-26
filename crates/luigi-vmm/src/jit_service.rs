@@ -4,11 +4,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
+use luigi_mmu::debug::dbg_breakpoints;
 use luigi_mmu::el0::DcOps;
 use luigi_mmu::proto::{
-    BLOCK_KEY_SP_EL0, BLOCK_MAP_ENTRIES, BlockMapEntry, FAULT_IMM, FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_SEXT32,
-    FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, FaultEntry, MAX_FAULT_ENTRIES, SharedState, VcpuPrivState,
-    block_key_pc, block_map_index, block_pa_key, fp_enabled, pack_block_host,
+    BLOCK_KEY_DEBUG, BLOCK_KEY_SP_EL0, BLOCK_MAP_ENTRIES, BlockMapEntry, FAULT_IMM, FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT,
+    FAULT_SEXT32, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, FaultEntry, MAX_FAULT_ENTRIES, SharedState,
+    VcpuPrivState, block_key_pc, block_map_index, block_pa_key, fp_enabled, pack_block_host,
 };
 use luigi_mmu::views::{
     CODE_EL0_ALLOC_START, CODE_EL0_SIZE, CODE_EL0_VA_BASE, CODE_EL1_SIZE, CODE_EL1_VA_BASE, CTRL_FAULT_HALF_SIZE,
@@ -137,6 +138,8 @@ struct CacheKey {
     dc: DcOps,
     /// EL1: `PSTATE.SP` is 0 ([`BLOCK_KEY_SP_EL0`]).
     sp_el0: bool,
+    /// The vCPU has breakpoints at this EL, so the block is never chained ([`BLOCK_KEY_DEBUG`]).
+    debug: bool,
     /// The alignment checks that `SCTLR_EL1` asks for.
     align: AlignChecks,
 }
@@ -154,7 +157,9 @@ impl CacheKey {
             self.dc,
             self.align,
         );
-        if self.sp_el0 { key | BLOCK_KEY_SP_EL0 } else { key }
+        let sp = if self.sp_el0 { BLOCK_KEY_SP_EL0 } else { 0 };
+        let debug = if self.debug { BLOCK_KEY_DEBUG } else { 0 };
+        key | sp | debug
     }
 }
 
@@ -361,6 +366,8 @@ pub struct TransRegs {
     pub user_direct: bool,
     /// `PSTATE.SP` is 0. Only matters at EL1.
     pub sp_el0: bool,
+    /// [`VcpuPrivState::debug_flags`].
+    pub debug_flags: u32,
 }
 
 impl TransRegs {
@@ -374,6 +381,7 @@ impl TransRegs {
             cpacr: ps.cpacr_el1,
             user_direct: ps.user_direct != 0,
             sp_el0: ps.pstate & 1 == 0,
+            debug_flags: ps.debug_flags.load(Ordering::Relaxed),
         }
     }
 }
@@ -556,6 +564,8 @@ pub(crate) struct BlockMode {
     dc: DcOps,
     /// EL1: `PSTATE.SP` is 0.
     sp_el0: bool,
+    /// The vCPU has breakpoints at this EL.
+    debug: bool,
     /// The alignment checks that `SCTLR_EL1` asks for.
     align: AlignChecks,
 }
@@ -571,6 +581,7 @@ impl BlockMode {
             direct,
             dc,
             sp_el0,
+            debug,
             align,
         } = self;
         let key = CacheKey {
@@ -583,6 +594,7 @@ impl BlockMode {
             direct,
             dc,
             sp_el0,
+            debug,
             align,
         };
         (key, key.pa_key())
@@ -1024,6 +1036,7 @@ impl JitService {
             direct,
             dc,
             sp_el0: el != 0 && regs.sp_el0,
+            debug: regs.debug_flags & dbg_breakpoints(el) != 0,
             align,
         };
         self.prepare_resolved(pc, pa, mode, smem, mem)
@@ -1265,6 +1278,7 @@ impl JitService {
             direct,
             dc,
             sp_el0: el != 0 && regs.sp_el0,
+            debug: regs.debug_flags & dbg_breakpoints(el) != 0,
             align,
         };
         let page = mem.read_page(pa & !0xFFF);
@@ -1373,6 +1387,7 @@ fn compile_page(
         dc,
         sp_el0,
         align,
+        ..
     } = mode;
     let (key, pa_key) = mode.keys(pc, pa);
     let stats_t0 = cfg.stats_on.then(std::time::Instant::now);
@@ -1828,6 +1843,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            debug: false,
             align: AlignChecks::MMU_OFF,
         };
         let page_a = 0x1000u64;
@@ -1972,6 +1988,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            debug: false,
             align: AlignChecks::MMU_OFF,
         };
         assert!(jit.cache.contains_key(&mode.keys(0x1008, 0x1008).0));
@@ -2004,6 +2021,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            debug: false,
             align: AlignChecks::MMU_OFF,
         };
         assert!(
@@ -2040,6 +2058,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            debug: false,
             align: AlignChecks::MMU_OFF,
         };
         assert!(jit.cache.contains_key(&mode.keys(0xffc, 0xffc).0));
@@ -2560,6 +2579,7 @@ mod tests {
                 direct: false,
                 dc: DcOps::ALL,
                 sp_el0: false,
+                debug: false,
                 align: AlignChecks::MMU_OFF,
             },
             generation: 0,
@@ -2648,6 +2668,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            debug: false,
             align: AlignChecks::MMU_OFF,
         };
         let done = Arc::new(AtomicBool::new(false));
@@ -2807,6 +2828,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            debug: false,
             align: AlignChecks::MMU_OFF,
         };
         let mut ram1 = vec![0u8; 4096];
@@ -2843,6 +2865,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            debug: false,
             align: AlignChecks::MMU_OFF,
         };
         let mut ram = vec![0u8; 4096];
@@ -2878,6 +2901,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            debug: false,
             align: AlignChecks::MMU_OFF,
         };
         let mut ram = vec![0u8; 4096];
@@ -2904,6 +2928,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            debug: false,
             align: AlignChecks::MMU_OFF,
         };
         let variants = [
@@ -2927,10 +2952,12 @@ mod tests {
             },
             BlockMode { mmu_on: false, ..base },
             BlockMode {
+                debug: false,
                 align: AlignChecks::NONE,
                 ..base
             },
             BlockMode {
+                debug: false,
                 align: AlignChecks { data: true, sp: true },
                 ..base
             },
@@ -2958,6 +2985,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            debug: false,
             align: AlignChecks::MMU_OFF,
         };
         let mut page = GuestPage::new();

@@ -219,6 +219,21 @@ uncached instruction with `max_insns=1`, no lookup/chaining, and stops with a pr
 its synchronous exception. Hardware breakpoints/watchpoints return `-ENOSYS`; breakpoints are per virtual address
 in the current translation regime, not per ASID.
 
+**Debuggers inside the guest.** Software step (`MDSCR_EL1.SS`), 6 breakpoints and 4 watchpoints work at EL0, and at
+EL1 with `MDSCR_EL1.KDE` set and `PSTATE.D` clear. The stub keeps one word of flags per vCPU and tests it once per
+dispatch; while it is 0 nothing else changes.
+
+- A step, and every instruction in a page that holds a breakpoint, runs as an uncached one-instruction translation
+  (one host exit each). Other code of a vCPU with breakpoints at its Exception level uses separate translations that
+  are never chained, so it cannot run into such a page.
+- A page with a watched byte gets no shadow PTE and no soft-TLB entry, so every access to it takes the slow path,
+  which compares it with the watchpoints. Pages are matched by virtual address. Translated code makes a pair, a `Q`
+  register or a `DC ZVA` as several accesses, so the ones before the watched one have already happened when the
+  exception is taken, as with a translation fault on the second half; the instruction makes them again on restart.
+- Only unlinked address breakpoints and watchpoints match: linked and context-matching ones never do. `BAS` of a
+  breakpoint is ignored (A64 instructions are 4 bytes).
+- The breakpoint and watchpoint registers are not part of `LuigiVcpuState`, so `savevm` and migration lose them.
+
 **Commands to verify (with `/dev/kvm`):**
 
 ```sh

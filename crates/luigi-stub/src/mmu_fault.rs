@@ -2,6 +2,7 @@
 
 use core::sync::atomic::Ordering;
 
+use luigi_mmu::debug::dbg_watchpoints;
 use luigi_mmu::proto::{
     ExitCmd, FAULT_ATOMIC_CMPXCHG, FAULT_ATOMIC_CMPXCHG_SET_ZF, FAULT_ATOMIC_CMPXCHG8B, FAULT_ATOMIC_CMPXCHG16B,
     FAULT_ATOMIC_LOAD, FAULT_ATOMIC_NONE, FAULT_ATOMIC_XADD, FAULT_ATOMIC_XCHG, FAULT_IMM, FAULT_NO_REG,
@@ -15,6 +16,7 @@ use luigi_mmu::views::{
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, WalkFault, WalkFaultKind, walk};
 
 use crate::arch::{SEL_KERNEL_CS, SEL_KERNEL_DS, host_exit, rdtsc, read_cr2};
+use crate::debug;
 use crate::shadow::{self, PhysmapReader};
 use crate::sysreg;
 use crate::trap::{self, TrapFrame};
@@ -227,6 +229,32 @@ fn abort_unaligned(
     true
 }
 
+/// Raises the Watchpoint exception and returns true if the access touches a watched byte.
+fn abort_watched(
+    priv_state: &mut VcpuPrivState,
+    frame: &mut TrapFrame,
+    entry: &luigi_mmu::proto::FaultEntry,
+    va: u64,
+) -> bool {
+    let (load, store) = match entry.atomic_op {
+        FAULT_ATOMIC_NONE => (entry.flags & FAULT_WRITE == 0, entry.flags & FAULT_WRITE != 0),
+        FAULT_ATOMIC_LOAD => (true, false),
+        _ => (true, true),
+    };
+    let el = if entry.flags & FAULT_UNPRIV != 0 {
+        0
+    } else {
+        priv_state.active_el
+    };
+    if !debug::watch_hit(priv_state, el, va, entry.size as u64, load, store) {
+        return false;
+    }
+    let esr = debug::watch_esr(priv_state, store);
+    sysreg::plain(priv_state).far_el1 = va;
+    inject_exception(priv_state, frame, esr, entry.guest_pc);
+    true
+}
+
 /// Completes a guest memory access byte-by-byte when it crosses a page boundary or hits `#GP`/`int 0x80`.
 fn emulate_slow_access(
     priv_state: &mut VcpuPrivState,
@@ -262,6 +290,11 @@ fn emulate_slow_access(
             }
         };
 
+        // After the walk, so that a fault of the access has priority.
+        if abort_watched(priv_state, frame, entry, va) {
+            return;
+        }
+
         // The memory type is only known after the walk. Accesses that translated code does not check itself
         // (`SCTLR_EL1.A` clear) get here because no mapping or soft-TLB entry is made for Device memory.
         let device = cfg.mmu_enabled() && walk_res.perms.is_device();
@@ -292,7 +325,9 @@ fn emulate_slow_access(
 
         // Cache single-page RAM translations in the software TLB. Whether a privileged access to a page that EL0 can
         // access is allowed depends on PAN, which may change at any time, so those are not cached.
-        let cacheable = !device && (unpriv || !walk_res.perms.el0_accessible);
+        let watch_el = if unpriv { 0 } else { priv_state.active_el };
+        let cacheable =
+            !device && (unpriv || !walk_res.perms.el0_accessible) && !debug::page_watched(priv_state, watch_el, va);
         if fill_soft_tlb && cacheable && (if is_write { is_writable_ram } else { is_any_ram }) {
             let idx = ((va >> 12) & 0xFF) as usize;
             let table = priv_state.soft_tlb_va as *mut SoftTlbEntry;
@@ -331,6 +366,14 @@ fn emulate_slow_access(
 
     // Cross-page access: walk and transfer byte-by-byte.
     debug_assert_eq!(entry.atomic_op, FAULT_ATOMIC_NONE);
+    // A watched access must not happen at all, but a translation fault has priority.
+    let walks = |priv_state: &VcpuPrivState, va| walk(&cfg, va, ctx, &PhysmapReader { priv_state }).is_ok();
+    if walks(priv_state, va)
+        && walks(priv_state, va.wrapping_add(size as u64 - 1))
+        && abort_watched(priv_state, frame, entry, va)
+    {
+        return;
+    }
     let val_out = if is_write {
         store_value_from_frame(frame, entry)
     } else {
@@ -405,7 +448,11 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
         let pa = va & 0x0000_FFFF_FFFF_FFFF;
         let ram_ok = priv_state.is_ram(pa, entry.size as u64);
         let ro = priv_state.is_ram_readonly(pa);
-        if ram_ok && !(is_write && ro) && (va & 0xFFF) + entry.size as u64 <= 4096 {
+        if ram_ok
+            && !(is_write && ro)
+            && (va & 0xFFF) + entry.size as u64 <= 4096
+            && !debug::page_watched(priv_state, el, va)
+        {
             let Some(gpa) = priv_state.ram_gpa(pa) else {
                 panic!("RAM GPA missing for {pa:#x}");
             };
@@ -448,6 +495,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
     if !priv_state.is_ram(walk_res.pa, entry.size as u64)
         || (is_write && ro)
         || walk_res.perms.is_device()
+        || debug::page_watched(priv_state, el, va)
         || (va & 0xFFF) + entry.size as u64 > 4096
     {
         emulate_slow_access(priv_state, frame, &entry, va, el, false);
@@ -479,7 +527,9 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
 
     // Install shadow PTE (always 4 KiB for exact permission tracking & simplicity in M4;
     // 2 MiB optimization only if aligned and completely inside one contiguous RAM region).
+    // A 2 MiB leaf could cover a watched page.
     let use_2m = walk_res.page_size >= (2 << 20)
+        && priv_state.debug_flags.load(Ordering::Relaxed) & dbg_watchpoints(el) == 0
         && priv_state.is_ram(walk_res.pa & !0x1F_FFFF, 2 << 20)
         && (gpa & 0x1F_FFFF) == 0;
 

@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod debug;
 pub mod el0;
 pub mod proto;
 pub mod shootdown;

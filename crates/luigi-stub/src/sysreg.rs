@@ -4,12 +4,13 @@
 use core::sync::atomic::Ordering;
 
 use luigi_helpers::flags::{pack_nzcv, unpack_nzcv};
+use luigi_mmu::debug::{is_point_register, step_active};
 use luigi_mmu::el0::{DcOps, El0Access, el0_access, sysreg_trap_esr};
 use luigi_mmu::proto::{
     CTX_OFF_SYS, ESR_UNDEF, ExitCmd, PSTATE_D, PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H, PSTATE_EL1T, PSTATE_F,
-    PSTATE_I, PSTATE_IL, PSTATE_M_AARCH32, PSTATE_M_MASK, PSTATE_NZCV_MASK, PSTATE_PAN, PlainSysRegs, SHOOTDOWN_ALL,
-    SHOOTDOWN_ASID, SHOOTDOWN_CODE, SHOOTDOWN_VA, TRACE_EXCEPTION, TRACE_SYSREG, TRACE_TLBI, TraceEvent, VcpuPrivState,
-    sysreg,
+    PSTATE_I, PSTATE_IL, PSTATE_M_AARCH32, PSTATE_M_MASK, PSTATE_NZCV_MASK, PSTATE_PAN, PSTATE_SS, PlainSysRegs,
+    SHOOTDOWN_ALL, SHOOTDOWN_ASID, SHOOTDOWN_CODE, SHOOTDOWN_VA, TRACE_EXCEPTION, TRACE_SYSREG, TRACE_TLBI, TraceEvent,
+    VcpuPrivState, sysreg,
 };
 use luigi_mmu::sys::{SysOp, TlbiScope, sys_op};
 use luigi_mmu::views::pa_to_physmap;
@@ -159,6 +160,13 @@ fn set_pc(priv_state: &VcpuPrivState, pc: u64) {
     unsafe { pc_ptr.write(pc) };
 }
 
+/// Moves past an instruction that the stub completed.
+#[inline]
+fn advance(priv_state: &mut VcpuPrivState, pc: u64) {
+    crate::debug::completed(priv_state);
+    set_pc(priv_state, pc.wrapping_add(4));
+}
+
 #[inline]
 fn sync_timer_to_host(priv_state: &mut VcpuPrivState) {
     priv_state.exit_arg[0] = next_timer_wait_ns(priv_state);
@@ -283,6 +291,9 @@ pub fn handle_eret(priv_state: &mut VcpuPrivState, pc: u64) {
         take_exception(priv_state, 0x400, esr, pc);
         return;
     }
+    // Software step: whether it was already active before the return.
+    let oslk = priv_state.oslk != 0;
+    let was_stepping = step_active(current_el(priv_state), priv_state.mdscr_el1, oslk, priv_state.pstate);
     save_active_sp(priv_state);
     clear_excl(priv_state);
     // An exception return is a `WFE` wake-up event.
@@ -296,6 +307,14 @@ pub fn handle_eret(priv_state: &mut VcpuPrivState, pc: u64) {
         _ => (priv_state.pstate & PSTATE_M_MASK) | (spsr & PSTATE_IMPLEMENTED & !PSTATE_M_MASK) | PSTATE_IL,
     };
     priv_state.active_el = current_el(priv_state);
+    // `SPSR_EL1.SS` only counts when the return makes software step active.
+    if !was_stepping
+        && priv_state.pstate & PSTATE_IL == 0
+        && step_active(priv_state.active_el, priv_state.mdscr_el1, oslk, priv_state.pstate)
+    {
+        priv_state.pstate |= spsr & PSTATE_SS;
+        priv_state.stepped_load_excl = 0;
+    }
     let new_pan = (priv_state.pstate & PSTATE_PAN) != 0;
     if old_pan != new_pan {
         // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
@@ -486,7 +505,14 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             sysreg::OSDLR_EL1 => 0,
             // There is no external debugger, so the Debug Comms Channel never holds data.
             sysreg::MDCCSR_EL0 | sysreg::DBGDTR_EL0 | sysreg::DBGDTRRX_EL0 => 0,
-            // Debug registers (op0=2, op1=0) RAZ at EL1. There is no PMU, so its registers are UNDEFINED.
+            r if is_point_register(r) => {
+                let Some((val, _)) = priv_state.debug_regs.register(r) else {
+                    take_undef(priv_state, pc);
+                    return;
+                };
+                *val
+            }
+            // Other debug registers (op0=2, op1=0) RAZ at EL1. There is no PMU, so its registers are UNDEFINED.
             r if ((r >> 14) & 3) == 2 && ((r >> 11) & 7) == 0 => 0,
             _ => {
                 priv_state.trace.push(TraceEvent {
@@ -503,7 +529,24 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
     };
 
     write_x(priv_state, rt, val);
-    set_pc(priv_state, pc.wrapping_add(4));
+    advance(priv_state, pc);
+}
+
+/// Changes a register that software step, the breakpoints or the watchpoints depend on.
+fn write_debug(priv_state: &mut VcpuPrivState, write: impl FnOnce(&mut VcpuPrivState)) {
+    let old = priv_state.active_debug();
+    write(priv_state);
+    priv_state.update_debug_flags();
+    let new = priv_state.active_debug();
+    if old.watchpoints != new.watchpoints {
+        // Watched pages must lose their mappings. This drops the translations too.
+        // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+        unsafe { shadow::get() }.flush_everything(priv_state);
+    } else if old.breakpoints != new.breakpoints {
+        // Chains and lookup entries must not lead into a page with a breakpoint.
+        // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+        unsafe { shadow::get() }.flush_code();
+    }
 }
 
 /// Handles `MSR sysreg, Xt` (non-NZCV).
@@ -517,7 +560,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
     let val = read_x(priv_state, rt);
     if sysreg::is_icc(reg) {
         if forward_sysreg(priv_state, reg, rt, Some(val), pc).is_some() {
-            set_pc(priv_state, pc.wrapping_add(4));
+            advance(priv_state, pc);
         }
         return;
     }
@@ -658,17 +701,28 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             priv_state.cntp_cval_el0 = read_cntpct(priv_state).wrapping_add(tval as u64);
             sync_timer_to_host(priv_state);
         }
-        sysreg::OSLAR_EL1 => priv_state.oslk = (val & 1) as u32,
-        sysreg::MDSCR_EL1 => priv_state.mdscr_el1 = val,
+        sysreg::OSLAR_EL1 => write_debug(priv_state, |ps| ps.oslk = (val & 1) as u32),
+        sysreg::MDSCR_EL1 => write_debug(priv_state, |ps| ps.mdscr_el1 = val),
         sysreg::ACTLR_EL1 => {}
         sysreg::DBGDTR_EL0 | sysreg::DBGDTRRX_EL0 => {}
+        r if is_point_register(r) => {
+            if priv_state.debug_regs.register(r).is_none() {
+                take_undef(priv_state, pc);
+                return;
+            }
+            write_debug(priv_state, |ps| {
+                if let Some((reg, mask)) = ps.debug_regs.register(r) {
+                    *reg = val & mask;
+                }
+            });
+        }
         r if ((r >> 14) & 3) == 2 && ((r >> 11) & 7) == 0 => {}
         _ => {
             take_undef(priv_state, pc);
             return;
         }
     }
-    set_pc(priv_state, pc.wrapping_add(4));
+    advance(priv_state, pc);
 }
 
 /// Handles `MSR (immediate)` (`SPSel`, `DAIFSet`, `DAIFClr`, `PAN`).
@@ -744,7 +798,7 @@ pub fn handle_msr_imm(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             return;
         }
     }
-    set_pc(priv_state, pc.wrapping_add(4));
+    advance(priv_state, pc);
 }
 
 /// Handles `SYS` / `SYSL`: `TLBI`, `AT`, `DC`, `IC`.
@@ -880,6 +934,12 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 walk(&cfg, line_va, ctx, &reader)
             };
             match res {
+                Ok(_) if crate::debug::watch_hit(priv_state, el, line_va, 64, false, true) => {
+                    let esr = crate::debug::watch_esr(priv_state, true);
+                    plain(priv_state).far_el1 = line_va;
+                    take_exception(priv_state, sync_vec_offset(priv_state), esr, pc);
+                    return;
+                }
                 Ok(w) if priv_state.is_ram(w.pa, 64) => {
                     // SAFETY: `is_ram` confirmed 64 bytes of guest RAM are mapped at `pa_to_physmap(w.pa)`.
                     unsafe { core::ptr::write_bytes(pa_to_physmap(w.pa) as *mut u8, 0, 64) };
@@ -897,5 +957,5 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
         // No-ops under host coherency.
         SysOp::DcClean | SysOp::DcPrivileged => {}
     }
-    set_pc(priv_state, pc.wrapping_add(4));
+    advance(priv_state, pc);
 }

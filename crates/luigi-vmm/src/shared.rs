@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, Once, RwLock, TryLockError, Weak};
 
 use luigi_ir::PlainSysReg;
 use luigi_jit::Context;
+use luigi_mmu::debug::DBG_HOST_STEP;
 use luigi_mmu::proto::{
     CALL_UNDEF, CODE_FLUSH, CTX_OFF_SYS, ESR_UNDEF, ExitCmd, FEAT_FSGSBASE, FEAT_INVPCID, FEAT_PCID, FEAT_SMEP,
     LUIGI_EXIT_PORT, MAX_VCPUS, PHYSMAP_FLUSH, PHYSMAP_SYNC, PSTATE_DAIF_MASK, PSTATE_EL1H, PSTATE_NZCV_MASK,
@@ -1544,7 +1545,11 @@ impl ExternalVcpu {
     /// Tells the stub whether to single-step and whether software breakpoints are installed.
     pub fn set_debug_flags(&self, single_step: bool, breakpoints: bool) {
         let ps = self.priv_state();
-        ps.single_step.store(single_step as u32, Ordering::Release);
+        if single_step {
+            ps.debug_flags.fetch_or(DBG_HOST_STEP, Ordering::AcqRel);
+        } else {
+            ps.debug_flags.fetch_and(!DBG_HOST_STEP, Ordering::AcqRel);
+        }
         ps.debug_brk.store(breakpoints as u32, Ordering::Release);
     }
 
@@ -1628,6 +1633,7 @@ impl ExternalVcpu {
             || ps.ttbr1_el1 != state.ttbr1_el1
             || ps.cpacr_el1 != state.cpacr_el1
             || (ps.pstate & 0xF) != (state.pstate & 0xF);
+        let old_debug = ps.active_debug();
         ps.pstate = state.pstate;
         ps.sctlr_el1 = state.sctlr_el1;
         ps.tcr_el1 = state.tcr_el1;
@@ -1654,6 +1660,9 @@ impl ExternalVcpu {
         ps.cntkctl_el1 = state.cntkctl_el1;
         ps.mdscr_el1 = state.mdscr_el1;
         ps.oslk = ((state.oslsr_el1 >> 1) & 1) as u32;
+        ps.update_debug_flags();
+        // Watched pages must not stay mapped, and chains must not lead into a page with a breakpoint.
+        let needs_flush = needs_flush || ps.active_debug() != old_debug;
         if needs_flush {
             // The stub discards its lookup tables, chains and shadow mappings when it sees these bits; the host
             // clears its own lookup table directly below.
@@ -1720,6 +1729,8 @@ impl ExternalVcpu {
         ps.cntp_cval_el0 = 0;
         ps.cntvoff_el2 = 0;
         ps.oslk = 0;
+        ps.debug_regs = Default::default();
+        ps.update_debug_flags();
         ps.irq_pending.store(0, Ordering::Release);
         ps.host_stop.store(0, Ordering::Release);
         ps.pt_pool_used = HOST_PT_POOL_PAGES;
@@ -1838,9 +1849,10 @@ impl ExternalVcpu {
             // SAFETY: this vCPU is in an exit and its private lookup tables may be written by the host.
             unsafe { PrivateCtrl::new(self.ctrl_ptr()) }
         };
-        let single_step = self.priv_state().single_step.load(Ordering::Acquire) != 0;
+        // Single stepping and pages with breakpoints run one instruction at a time.
+        let one = self.priv_state().exit_arg[2] != 0;
         let translate = |this: &Self, pc, el, regs, smem, pctrl| {
-            if single_step {
+            if one {
                 this.translate_single_requested(pc, el, regs, smem)
             } else {
                 this.translate_requested(pc, el, regs, smem, pctrl)

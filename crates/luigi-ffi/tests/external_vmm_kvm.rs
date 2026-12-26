@@ -969,6 +969,87 @@ fn single_step_stops_after_exactly_one_instruction() {
     t.finish_hvc();
 }
 
+// `MDSCR_EL1` values, and `ESR_EL1` of debug exceptions taken from EL1 (`IL` and `IFSC` = 0x22 included).
+const MDSCR_SS: u64 = 1;
+const MDSCR_KDE_MDE: u64 = 1 << 13 | 1 << 15;
+const ESR_BREAKPOINT_EL1: u64 = 0x31 << 26 | ESR_IL | 0x22;
+const ESR_WATCHPOINT_EL1: u64 = 0x35 << 26 | ESR_IL | 0x22;
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn software_step_over_svc_saves_spsr_ss_clear() {
+    let t = TestVm::new();
+    t.code(RAM, &[0xD400_0001, HVC0]); // svc #0; hvc #0
+    t.start_at(RAM, &[]);
+    let mut st = t.state();
+    st.mdscr_el1 = MDSCR_SS;
+    st.pstate = PSTATE_EL0T | 1 << 21; // PSTATE.SS: one instruction may run.
+    t.set_state(&st);
+    // The SVC completes, so the handler sees `SPSR_EL1.SS` = 0 and no step exception comes first.
+    let st = t.run_to_hvc(HANDLER_IMM);
+    assert_eq!(((st.x[10] >> 26) & 0x3F, st.x[12]), (0x15, RAM + 4));
+    assert_eq!(st.spsr_el1 >> 21 & 1, 0);
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn el1_breakpoint_stops_in_code_that_already_ran() {
+    let t = TestVm::new();
+    t.code(
+        RAM,
+        &[
+            0x9400_0400, // bl f
+            0x9400_03FF, // bl f
+            HVC0,
+            0xD510_0081, // msr dbgbvr0_el1, x1
+            0xD510_00A2, // msr dbgbcr0_el1, x2
+            0xD510_0243, // msr mdscr_el1, x3
+            0xD503_48FF, // msr daifclr, #8
+            0x9400_03F9, // bl f
+            HVC0,
+        ],
+    );
+    let f = RAM + 0x1000;
+    t.code(f, &[0x9100_0400, 0x9100_0400, 0xD65F_03C0]); // f: add x0, x0, #1 (twice); ret
+    let bcr = 0xF << 5 | 1 << 1 | 1; // EL1, all bytes, enabled
+    t.start_at(RAM, &[(0, 0), (1, f + 4), (2, bcr), (3, MDSCR_KDE_MDE)]);
+    assert_eq!(t.run_to_hvc(0).x[0], 4);
+    t.complete(0);
+    let st = t.run_to_hvc(HANDLER_IMM);
+    assert_eq!((st.x[10], st.x[12], st.x[0]), (ESR_BREAKPOINT_EL1, f + 4, 5));
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn watchpoint_on_a_mapped_page_stops_only_accesses_to_its_bytes() {
+    let t = TestVm::new();
+    t.code(
+        RAM,
+        &[
+            0xF900_0020, // str x0, [x1]
+            0xF940_0425, // ldr x5, [x1, #8]
+            0xD510_00C4, // msr dbgwvr0_el1, x4
+            0xD510_00E2, // msr dbgwcr0_el1, x2
+            0xD510_0243, // msr mdscr_el1, x3
+            0xD503_48FF, // msr daifclr, #8
+            0xF900_0426, // str x6, [x1, #8]
+            0xF900_0026, // str x6, [x1]
+            HVC0,
+        ],
+    );
+    let wcr = 0xFF << 5 | 2 << 3 | 1 << 1 | 1; // EL1, stores, 8 bytes, enabled
+    t.start_at(
+        RAM,
+        &[(0, 1), (1, DATA), (2, wcr), (3, MDSCR_KDE_MDE), (4, DATA), (6, 2)],
+    );
+    let st = t.run_to_hvc(HANDLER_IMM);
+    assert_eq!(
+        (st.x[10], st.x[11], st.x[12]),
+        (ESR_WATCHPOINT_EL1 | ESR_WNR, DATA, RAM + 0x1C)
+    );
+    assert_eq!((t.read64(DATA), t.read64(DATA + 8)), (1, 2));
+}
+
 #[test]
 #[ignore = "requires /dev/kvm"]
 fn breakpoint_brk_is_debug_and_guest_brk_is_an_exception() {
