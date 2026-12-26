@@ -69,14 +69,7 @@ pub const KNOWN_GAPS: &[KnownGap] = &[];
 
 /// Encodings that are UNDEFINED in every version up to ARMv8.2-A, but that Luigi runs: the opcode bits (31:10, the rest
 /// are registers) and the reason. Same rule as [`KNOWN_GAPS`]; `cargo xtask isa-coverage` found them.
-pub const RUNS_BUT_UNDEFINED: &[(u32, &str)] = &[
-    (0x0e08_0400, "DUP Vd.1D, Vn.D[0]: size D needs Q = 1"),
-    (0x0e18_0400, "DUP Vd.1D, Vn.D[1]: size D needs Q = 1"),
-    (
-        0x5e10_0400,
-        "DUP (scalar) with imm5 = 10000, which selects no element size",
-    ),
-];
+pub const RUNS_BUT_UNDEFINED: &[(u32, &str)] = &[];
 
 /// True if [`RUNS_BUT_UNDEFINED`] lists the encoding of `insn`.
 pub fn known_to_run(insn: u32) -> bool {
