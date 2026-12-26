@@ -224,18 +224,12 @@ in the current translation regime, not per ASID.
 ```sh
 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 nice cargo test -p luigi-ffi --offline --test external_vmm_kvm -- --ignored
 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 nice cargo xtask test --kvm
-# snapshot: boot, savevm s1, run some guest work, loadvm s1, check guest output/time
-target/qemu-build/qemu-system-aarch64 -M virt,gic-version=3,virtualization=off,secure=off \
-  -accel luigi -cpu max -smp 4 -m 1G -kernel target/linux/vmlinuz-virt \
-  -initrd target/linux/initramfs-virt -append "console=ttyAMA0" \
-  -monitor unix:/tmp/luigi-mon,server,nowait -serial mon:stdio
-# in the monitor: savevm s1; (continue guest); loadvm s1; info status
-# gdbstub: break and single-step, then check a guest BRK still traps
-target/qemu-build/qemu-system-aarch64 -M virt,gic-version=3,virtualization=off,secure=off \
-  -accel luigi -cpu max -smp 1 -m 512M -kernel target/linux/vmlinuz-virt \
-  -initrd target/linux/initramfs-virt -append "console=ttyAMA0" -serial none -S -s
-# gdb-multiarch: target remote :1234; b *0x...; c; si; z0 ...
+cargo xtask snapshot-test               # savevm/loadvm, live migration and gdbstub on -accel luigi
+cargo xtask snapshot-test --accel tcg   # the same checks on TCG, to tell a Luigi bug from a test bug
 ```
+
+`snapshot-test` is described in [development.md](development.md) section 2. It does not check that a `BRK` of the
+guest's own still traps while gdb is attached.
 
 ## 8. Compatibility checklist
 

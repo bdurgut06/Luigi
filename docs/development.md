@@ -45,6 +45,8 @@ cargo xtask alpine [--accel <luigi|tcg>] [-c COMMAND]...
                                   # boots the full Alpine arm64 system and times commands in it
 cargo xtask uefi-boot [--accel <luigi|tcg>] [--smp N] [--memory MIB]
                                   # boots the Alpine ISO through EDK2 UEFI pflash; checks /sys/firmware/efi and dmesg
+cargo xtask snapshot-test [--accel <luigi|tcg>] [--only <snapshot|migration|gdb>]
+                                  # savevm/loadvm, live migration between two QEMUs and the gdbstub
 cargo xtask install <alpine|debian|fedora> [--accel <luigi|tcg>] [--smp N] [--memory MIB] [--disk-gb N] [--keep]
                                   # unattended UEFI install onto a fresh qcow2 disk, then boots the installed disk
 cargo xtask gen-vectors           # regenerate the vector files in tests/a64 (llvm-mc, clang, qemu-aarch64)
@@ -88,6 +90,13 @@ lost at poweroff.
 pflash firmware, unpacking `edk2-aarch64-code.fd` and `edk2-arm-vars.fd` from `target/qemu-src/pc-bios` into
 `target/firmware` and copying a fresh variable store on first use. It waits for `login:`, logs in as root, verifies
 `/sys/firmware/efi` exists and `dmesg` has no `BUG:`/`Oops`/`panic`, powers off and prints PASS with the elapsed time.
+
+`cargo xtask snapshot-test` boots the same kernel and initramfs as `linux-boot` and prints one PASS line per check:
+`snapshot` (2 vCPUs, `savevm` to a qcow2 disk and three `loadvm`, checking files, uptime and console), `migration`
+(2 vCPUs, `migrate` between two QEMU processes over a unix socket) and `gdb` (1 vCPU started with `-S`: single steps,
+a software breakpoint and detach, spoken to the gdbstub by a small built-in client, so no gdb is needed). Disks and
+sockets are in `target/snapshot-test/<pid>`, which is kept when a check fails. It needs `qemu-img` from
+`target/qemu-build` or `PATH`.
 
 `cargo xtask install <alpine|debian|fedora>` performs an unattended arm64 install onto a fresh qcow2 disk under
 `target/install/<distro>/` through UEFI firmware, with a virtio-blk disk, virtio-net user networking, virtio-rng and

@@ -12,12 +12,15 @@ mod arch_reference;
 mod coremark;
 mod firmware;
 mod fuzz_decoder;
+mod gdb;
 mod guest;
 mod install;
 mod isa_coverage;
 mod libvirt;
 mod linux;
 mod qemu;
+mod qmp;
+mod snapshot_test;
 mod uefi;
 mod vectors;
 
@@ -39,6 +42,9 @@ commands:
   install <alpine|debian|fedora> [--accel <luigi|tcg>] [--smp N] [--memory MIB] [--disk-gb N] [--keep]
                       unattended UEFI install onto a fresh qcow2 disk, then boot the installed system and
                       check uname, os-release and systemd/OpenRC (needs curl, sha256sum, bsdtar, qemu-img, UEFI)
+  snapshot-test [--accel <luigi|tcg>] [--only <snapshot|migration|gdb>]
+                      check savevm/loadvm, live migration between two QEMUs and the gdbstub with Alpine's
+                      initramfs (needs qemu-img)
   guest-bench [--accel <luigi|tcg|both>] [--smp N] [--only NAME,...]
                       boot Alpine once per accelerator and run the guest benchmark suite three times each
   guest-build [--accel <luigi|tcg>] [--smp N] [--jobs J]
@@ -123,6 +129,10 @@ fn main() -> ExitCode {
         "install" => install::parse(rest).and_then(|args| {
             let root = workspace_root();
             install::install(&target_dir(&root), &args)
+        }),
+        "snapshot-test" => snapshot_test::parse(rest).and_then(|args| {
+            let root = workspace_root();
+            snapshot_test::snapshot_test(&target_dir(&root), &args)
         }),
         "guest-bench" => guest::parse_bench(rest).and_then(|args| {
             let root = workspace_root();

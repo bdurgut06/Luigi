@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::Result;
 
 pub const END_TAG: &str = "LUIGI_END";
-const FIRST_APPEND: &str = "console=ttyAMA0 rdinit=/bin/sh earlycon=pl011,0x09000000";
+pub(crate) const FIRST_APPEND: &str = "console=ttyAMA0 rdinit=/bin/sh earlycon=pl011,0x09000000";
 const INIT_APPEND: &str = "console=ttyAMA0 earlycon=pl011,0x09000000";
 
 /// Finds the first `<LUIGI_END:status>` marker in `text`, returning its start byte and status.
@@ -125,6 +125,11 @@ const FATAL_MARKERS: [&str; 5] = [
 
 impl Console {
     pub fn spawn(qemu: &Path, opts: SpawnOptions) -> Result<Self> {
+        Self::start(Self::command(qemu, opts))
+    }
+
+    /// The QEMU command line for `opts`, for callers that add options before `start`.
+    pub fn command(qemu: &Path, opts: SpawnOptions) -> Command {
         let mut cmd = Command::new(qemu);
         let smp = opts.smp.to_string();
         let memory = format!("{}M", opts.memory_mib);
@@ -182,6 +187,11 @@ impl Console {
         if opts.rng {
             cmd.args(["-device", "virtio-rng-pci"]);
         }
+        cmd
+    }
+
+    /// Runs a QEMU command from `command`, with its serial console on the child's stdin and stdout.
+    pub fn start(mut cmd: Command) -> Result<Self> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -372,8 +382,14 @@ impl Console {
         })
     }
 
+    /// The last console output, including what has arrived since the last wait.
+    pub(crate) fn last_output(&mut self) -> &str {
+        self.drain_serial();
+        tail(&self.transcript, 2000)
+    }
+
     /// Runs a shell step, waits for its end marker and returns the step output.
-    fn run_step(&mut self, step: &str, cmd: &str, timeout: Duration) -> Result<String> {
+    pub(crate) fn run_step(&mut self, step: &str, cmd: &str, timeout: Duration) -> Result<String> {
         let offset = self.transcript.len();
         let line = format!("{cmd}; printf '\\n<%s:%s>\\n' {END_TAG} $?");
         self.send(&line).map_err(|e| format!("step `{step}`: {e}"))?;
@@ -458,23 +474,28 @@ fn online_cpu_list(smp: u32) -> String {
     }
 }
 
-fn first_boot(mut console: Console, smp: u32) -> Result {
-    // Wait for initial BusyBox prompt from rdinit=/bin/sh (`~ #`).
-    console.wait_for(0, "~ #", Duration::from_secs(90))?;
-    println!("first shell prompt after {:.2?}", console.start.elapsed());
-
-    // Install BusyBox applets inside Alpine's raw initramfs (since /init didn't run).
+/// Makes the `rdinit=/bin/sh` shell usable, since Alpine's /init did not run.
+pub(crate) fn set_up_shell(console: &mut Console) -> Result {
+    // Install BusyBox applets inside Alpine's raw initramfs.
     console.run_step(
         "busybox --install",
         "/bin/busybox mkdir -p /usr/bin /usr/sbin /sbin && /bin/busybox --install -s",
         Duration::from_secs(15),
     )?;
-
     console.run_step(
         "mount pseudo-filesystems",
         "mount -t proc proc /proc && mount -t sysfs sys /sys && mount -t devtmpfs dev /dev",
         Duration::from_secs(20),
     )?;
+    Ok(())
+}
+
+fn first_boot(mut console: Console, smp: u32) -> Result {
+    // Wait for initial BusyBox prompt from rdinit=/bin/sh (`~ #`).
+    console.wait_for(0, "~ #", Duration::from_secs(90))?;
+    println!("first shell prompt after {:.2?}", console.start.elapsed());
+
+    set_up_shell(&mut console)?;
 
     check_uname(&mut console, "uname -m")?;
 
