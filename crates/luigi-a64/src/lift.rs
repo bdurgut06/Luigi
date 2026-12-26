@@ -2,8 +2,8 @@
 
 use luigi_helpers::HelperId;
 use luigi_ir::{
-    AtomicOp, BinaryOp, Builder, Cond, ExceptionKind, FenceKind, GuestReg, IntCC, Ordering, PlainSysReg, Region, Type,
-    UnaryOp, Value,
+    AlignCheck, AtomicOp, BinaryOp, Builder, Cond, ExceptionKind, FenceKind, GuestReg, IntCC, Ordering, PlainSysReg,
+    Region, Type, UnaryOp, Value,
 };
 use luigi_mmu::sys::{SysOp, sys_op};
 
@@ -38,6 +38,13 @@ pub struct LiftConfig {
     pub dc_zva: bool,
     /// Cleaning the data cache by address is allowed. If not, it becomes an exception exit.
     pub dc_clean: bool,
+    /// Every load and store must be aligned (`SCTLR_EL1.A`, or the MMU is off). Exclusive and ordered accesses are
+    /// checked without it.
+    pub check_align: bool,
+    /// An SP base must be 16-byte aligned (`SCTLR_EL1.SA` or `SA0`).
+    pub check_sp: bool,
+    /// `DC ZVA` faults, because the MMU is off and all data accesses are to Device memory.
+    pub zva_faults: bool,
 }
 
 impl Default for LiftConfig {
@@ -49,6 +56,9 @@ impl Default for LiftConfig {
             smp: false,
             dc_zva: true,
             dc_clean: true,
+            check_align: false,
+            check_sp: false,
+            zva_faults: false,
         }
     }
 }
@@ -100,6 +110,7 @@ fn lift(builder: Builder, max_insns: usize, config: LiftConfig, fetch: &mut dyn 
         entry_page,
         visited: [0; 16],
         side_exits: 0,
+        sp_checked: false,
     };
     let max_insns = max_insns.max(1);
     let mut count = 0;
@@ -136,6 +147,8 @@ struct Lifter {
     /// One bit per instruction slot in the page, so no guest instruction is lifted twice.
     visited: [u64; 16],
     side_exits: usize,
+    /// SP passed its alignment check and has only moved by multiples of 16 since, so it needs no other check.
+    sp_checked: bool,
 }
 
 /// Returns the plain system register that `reg` encodes, if the CPU state of `config` may access it.
@@ -182,7 +195,10 @@ impl Lifter {
     fn set(&mut self, r: u8, v: Value, sp: bool) {
         let v = self.b.zext(v, Type::I64);
         match (r, sp) {
-            (31, true) => self.b.set_reg(GuestReg::Sp, v),
+            (31, true) => {
+                self.sp_checked = false;
+                self.b.set_reg(GuestReg::Sp, v);
+            }
             (31, false) => {}
             _ => self.b.set_reg(GuestReg::X(r), v),
         }
@@ -195,6 +211,9 @@ impl Lifter {
                 let va = self.x(rt, false);
                 let align = self.b.i64(!(ZVA_SIZE - 1));
                 let line = self.b.and(va, align);
+                if self.config.zva_faults {
+                    self.b.check_align(va, AlignCheck::Zva);
+                }
                 let zero = self.b.i64(0);
                 for offset in (0..ZVA_SIZE).step_by(8) {
                     let offset = self.b.i64(offset);
@@ -207,6 +226,38 @@ impl Lifter {
             Some(SysOp::DcClean) => self.config.dc_clean,
             Some(SysOp::DcPrivileged) => self.config.el == Some(1),
             _ => false,
+        }
+    }
+
+    /// Writes `v`, which is the old value of register `r` plus `delta`, to `Xr|SP`.
+    fn set_moved(&mut self, r: u8, v: Value, delta: u64) {
+        let keep = self.sp_checked && delta.is_multiple_of(16);
+        self.set(r, v, true);
+        if r == 31 {
+            self.sp_checked = keep;
+        }
+    }
+
+    /// Checks SP before an access whose base register is `rn`, with value `base`. It comes before the check of the
+    /// address, which has lower priority.
+    fn check_sp(&mut self, rn: u8, base: Value) {
+        if self.config.check_sp && rn == 31 && !self.sp_checked {
+            self.b.check_align(base, AlignCheck::Sp);
+            self.sp_checked = true;
+        }
+    }
+
+    /// Checks an access that `SCTLR_EL1.A` covers: `size` bytes is its element (of a pair, one register).
+    fn check_align(&mut self, addr: Value, size: u8, write: bool) {
+        if self.config.check_align {
+            self.check_always(addr, size, write);
+        }
+    }
+
+    /// Checks an access that must be aligned whatever `SCTLR_EL1.A` says. `size` bytes is the whole access.
+    fn check_always(&mut self, addr: Value, size: u8, write: bool) {
+        if size > 1 {
+            self.b.check_align(addr, AlignCheck::Data { size, write });
         }
     }
 
@@ -324,7 +375,11 @@ impl Lifter {
             } => {
                 let n = self.r(sf, rn, true);
                 let m = self.konst(sf, imm);
+                let keep = self.sp_checked && rn == 31 && imm.is_multiple_of(16);
                 self.add_sub(sub, set_flags, rd, n, m, !set_flags);
+                if rd == 31 && !set_flags {
+                    self.sp_checked = keep;
+                }
             }
             Insn::LogicalImm { sf, op, rd, rn, imm } => {
                 let n = self.r(sf, rn, false);
@@ -719,6 +774,10 @@ impl Lifter {
                 let off = self.b.i64(offset as u64);
                 let addr = self.b.add(base, off);
                 let t = mem_type(size);
+                if op != MemOp::Prefetch {
+                    self.check_sp(rn, base);
+                    self.check_align(addr, 1 << size, op == MemOp::Store);
+                }
                 match op {
                     MemOp::Prefetch => {}
                     MemOp::Store => {
@@ -759,6 +818,8 @@ impl Lifter {
                 let elem = if kind == PairKind::X { Type::I64 } else { Type::I32 };
                 let step = self.b.i64(bytes);
                 let addr2 = self.b.add(addr, step);
+                self.check_sp(rn, base);
+                self.check_align(addr, bytes as u8, !load);
                 if load {
                     let a = self.b.load(elem, addr, Ordering::Plain);
                     let b = self.b.load(elem, addr2, Ordering::Plain);
@@ -777,11 +838,15 @@ impl Lifter {
                     self.b.store(addr2, b, Ordering::Plain);
                 }
                 if mode != PairMode::Offset {
-                    self.set(rn, moved, true);
+                    self.set_moved(rn, moved, offset as u64);
                 }
             }
             Insn::LoadLiteral { kind, rt, offset } => {
                 let addr = self.b.pc_value(pc.wrapping_add(offset as u64));
+                if kind == LiteralKind::X {
+                    // The other literals are 4 bytes, at an address that is a multiple of 4.
+                    self.check_align(addr, 8, false);
+                }
                 let v = match kind {
                     LiteralKind::Prefetch => return Flow::Next,
                     LiteralKind::W => self.b.load(Type::I32, addr, Ordering::Plain),
@@ -796,6 +861,8 @@ impl Lifter {
             Insn::LoadStoreOrdered { size, load, rt, rn } => {
                 let addr = self.x(rn, true);
                 let t = mem_type(size);
+                self.check_sp(rn, addr);
+                self.check_always(addr, 1 << size, !load);
                 if load {
                     let v = self.b.load(t, addr, Ordering::Acquire);
                     self.set(rt, v, false);
@@ -808,6 +875,8 @@ impl Lifter {
             Insn::LoadAcquirePc { size, rt, rn } => {
                 let addr = self.x(rn, true);
                 let t = mem_type(size);
+                self.check_sp(rn, addr);
+                self.check_always(addr, 1 << size, false);
                 let v = self.b.load(t, addr, Ordering::AcquirePc);
                 self.set(rt, v, false);
             }
@@ -832,6 +901,11 @@ impl Lifter {
                 } else {
                     Ordering::Plain
                 };
+                self.check_sp(rn, addr);
+                if load {
+                    let bytes = if pair { 2u8 << size } else { 1u8 << size };
+                    self.check_always(addr, bytes, false);
+                }
                 if pair {
                     let sf = size == 3;
                     let elem = if sf { Type::I64 } else { Type::I32 };
@@ -896,6 +970,7 @@ impl Lifter {
                 rn,
             } => {
                 let addr = self.x(rn, true);
+                self.check_sp(rn, addr);
                 let t = mem_type(size);
                 let exp_x = self.x(rs, false);
                 let des_x = self.x(rt, false);
@@ -914,6 +989,7 @@ impl Lifter {
                 rn,
             } => {
                 let addr = self.x(rn, true);
+                self.check_sp(rn, addr);
                 let exp_lo = self.x(rs, false);
                 let exp_hi = self.x((rs + 1).min(31), false);
                 let des_lo = self.x(rt, false);
@@ -941,6 +1017,7 @@ impl Lifter {
                 rn,
             } => {
                 let addr = self.x(rn, true);
+                self.check_sp(rn, addr);
                 let t = mem_type(size);
                 let val_x = self.x(rs, false);
                 let val = self.b.trunc(val_x, t);
@@ -991,6 +1068,10 @@ impl Lifter {
             } => self.load_store_pair_fp(size, load, rt, rt2, rn, mode, offset),
             Insn::LoadLiteralFp { size, rt, offset } => {
                 let addr = self.b.pc_value(pc.wrapping_add(offset as u64));
+                // `size` is 0 to 2 for 4 to 16 bytes, and the address is a multiple of 4.
+                if size > 0 {
+                    self.check_align(addr, 4 << size, false);
+                }
                 self.load_fp_at(size, rt, addr);
             }
             Insn::SimdLoadStoreStruct { word } => self.lift_simd_struct_ls(word),
@@ -1144,15 +1225,15 @@ impl Lifter {
                 let off = self.b.i64(off as u64);
                 (self.b.add(base, off), None)
             }
-            AddrMode::PreIndex(off) => {
-                let off = self.b.i64(off as u64);
+            AddrMode::PreIndex(imm) => {
+                let off = self.b.i64(imm as u64);
                 let a = self.b.add(base, off);
-                (a, Some(a))
+                (a, Some((a, imm as u64)))
             }
-            AddrMode::PostIndex(off) => {
-                let off = self.b.i64(off as u64);
+            AddrMode::PostIndex(imm) => {
+                let off = self.b.i64(imm as u64);
                 let a = self.b.add(base, off);
-                (base, Some(a))
+                (base, Some((a, imm as u64)))
             }
             AddrMode::Register { rm, extend, shift } => {
                 let off = self.extended(true, rm, extend, shift);
@@ -1160,6 +1241,10 @@ impl Lifter {
             }
         };
         let t = mem_type(size);
+        if op != MemOp::Prefetch {
+            self.check_sp(rn, base);
+            self.check_align(addr, 1 << size, op == MemOp::Store);
+        }
         match op {
             MemOp::Prefetch => {}
             MemOp::Store => {
@@ -1182,8 +1267,8 @@ impl Lifter {
                 self.set(rt, v, false);
             }
         }
-        if let Some(a) = writeback {
-            self.set(rn, a, true);
+        if let Some((a, delta)) = writeback {
+            self.set_moved(rn, a, delta);
         }
     }
 
@@ -1278,21 +1363,24 @@ impl Lifter {
                 let off = self.b.i64(off as u64);
                 (self.b.add(base, off), None)
             }
-            AddrMode::PreIndex(off) => {
-                let off = self.b.i64(off as u64);
+            AddrMode::PreIndex(imm) => {
+                let off = self.b.i64(imm as u64);
                 let a = self.b.add(base, off);
-                (a, Some(a))
+                (a, Some((a, imm as u64)))
             }
-            AddrMode::PostIndex(off) => {
-                let off = self.b.i64(off as u64);
+            AddrMode::PostIndex(imm) => {
+                let off = self.b.i64(imm as u64);
                 let a = self.b.add(base, off);
-                (base, Some(a))
+                (base, Some((a, imm as u64)))
             }
             AddrMode::Register { rm, extend, shift } => {
                 let off = self.extended(true, rm, extend, shift);
                 (self.b.add(base, off), None)
             }
         };
+        self.check_sp(rn, base);
+        // `size` is 0 to 4 for 1 to 16 bytes.
+        self.check_align(addr, 1 << size, !load);
         if load {
             if size == 4 {
                 self.load_fp_at(2, rt, addr);
@@ -1317,8 +1405,8 @@ impl Lifter {
             let v = self.b.trunc(lo, t);
             self.b.store(addr, v, Ordering::Plain);
         }
-        if let Some(a) = writeback {
-            self.set(rn, a, true);
+        if let Some((a, delta)) = writeback {
+            self.set_moved(rn, a, delta);
         }
     }
 
@@ -1333,13 +1421,15 @@ impl Lifter {
             PairMode::Offset => (self.b.add(base, off), None),
             PairMode::PreIndex => {
                 let a = self.b.add(base, off);
-                (a, Some(a))
+                (a, Some((a, offset as u64)))
             }
-            PairMode::PostIndex => (base, Some(self.b.add(base, off))),
+            PairMode::PostIndex => (base, Some((self.b.add(base, off), offset as u64))),
         };
         let step = 4u64 << size;
         let step_v = self.b.i64(step);
         let addr2 = self.b.add(addr, step_v);
+        self.check_sp(rn, base);
+        self.check_align(addr, step as u8, !load);
         if load {
             self.load_fp_at(size, rt, addr);
             self.load_fp_at(size, rt2, addr2);
@@ -1374,8 +1464,8 @@ impl Lifter {
                 }
             }
         }
-        if let Some(a) = writeback {
-            self.set(rn, a, true);
+        if let Some((a, delta)) = writeback {
+            self.set_moved(rn, a, delta);
         }
     }
 
@@ -1393,6 +1483,7 @@ impl Lifter {
         let base = self.x(rn, true);
         let mut cur_addr = base;
         let mut total_bytes = 0u64;
+        self.check_sp(rn, base);
 
         if !is_single {
             // Multiple structures (`LD1..4`/`ST1..4`).
@@ -1407,6 +1498,7 @@ impl Lifter {
                 0b1010 => (2, 1), // LD1/ST1 (2 regs)
                 _ => (1, 1),
             };
+            self.check_align(base, 1 << size, !load);
             // LD1/ST1 copy whole registers. The guest is little-endian, so the element size makes no difference,
             // and 64-bit elements need the fewest accesses.
             let size = if selem == 1 { 3 } else { size };
@@ -1456,6 +1548,7 @@ impl Lifter {
                 // LD1R..4R: load and replicate
                 let ebytes = 1usize << size;
                 let t = mem_type(size);
+                self.check_align(base, 1 << size, false);
                 for k in 0..selem {
                     let tt = (rt + k as u8) & 31;
                     let v = self.b.load(t, cur_addr, Ordering::Plain);
@@ -1491,6 +1584,7 @@ impl Lifter {
                 };
                 let ebytes = 1u64 << esize;
                 let t = mem_type(esize);
+                self.check_align(base, 1 << esize, !load);
                 for k in 0..selem {
                     let tt = (rt + k as u8) & 31;
                     if load {
@@ -1509,14 +1603,15 @@ impl Lifter {
         }
 
         if post {
-            let new_base = if rm == 31 {
+            if rm == 31 {
                 let inc = self.b.i64(total_bytes);
-                self.b.add(base, inc)
+                let new_base = self.b.add(base, inc);
+                self.set_moved(rn, new_base, total_bytes);
             } else {
                 let inc = self.x(rm, false);
-                self.b.add(base, inc)
-            };
-            self.set(rn, new_base, true);
+                let new_base = self.b.add(base, inc);
+                self.set(rn, new_base, true);
+            }
         }
     }
 
@@ -2204,5 +2299,68 @@ mod tests {
             )),
             "BL writes the link register"
         );
+    }
+
+    /// The checks and accesses of `words` in order, as they appear in the text format.
+    fn checks(words: &[u32], config: LiftConfig) -> Vec<String> {
+        let pc = 0x1000;
+        let region = lift_block_with(pc, words.len(), config, &mut |at| {
+            words.get((at.wrapping_sub(pc) / 4) as usize).copied()
+        });
+        verify(&region).unwrap_or_else(|e| panic!("{e}\n{}", luigi_ir::text::print(&region)));
+        region
+            .blocks()
+            .flat_map(|b| region.block_insts(b))
+            .filter_map(|&v| match region.inst(v) {
+                Inst::CheckAlign { check, .. } => Some(check.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const LDR_X0_X1: u32 = 0xf940_0020;
+    const LDR_Q0_X1: u32 = 0x3dc0_0020;
+    const LDP_X0_X2_X1: u32 = 0xa940_0820;
+    const LD1_V0_4S_X1: u32 = 0x4c40_7820;
+    const LDXR_X0_X1: u32 = 0xc85f_7c20;
+    const LDAXP_X0_X2_X1: u32 = 0xc87f_8820;
+    const LDAR_X0_X1: u32 = 0xc8df_fc20;
+    const STLRB_W0_X1: u32 = 0x089f_fc20;
+    const STP_X29_X30_SP_PRE: u32 = 0xa9bf_7bfd;
+    const LDR_X0_SP: u32 = 0xf940_03e0;
+    const ADD_SP_SP_16: u32 = 0x9100_43ff;
+    const ADD_SP_SP_8: u32 = 0x9100_23ff;
+
+    #[test]
+    fn only_exclusive_and_ordered_accesses_are_always_checked() {
+        let config = LiftConfig::default();
+        let plain = [LDR_X0_X1, LDR_Q0_X1, LDP_X0_X2_X1, LD1_V0_4S_X1, LDR_X0_SP, STLRB_W0_X1];
+        assert_eq!(checks(&plain, config), [""; 0]);
+        assert_eq!(
+            checks(&[LDXR_X0_X1, LDAXP_X0_X2_X1, LDAR_X0_X1], config),
+            ["r8", "r16", "r8"]
+        );
+    }
+
+    #[test]
+    fn sctlr_a_checks_the_element_of_every_access() {
+        let config = LiftConfig {
+            check_align: true,
+            ..LiftConfig::default()
+        };
+        let words = [LDR_X0_X1, LDR_Q0_X1, LDP_X0_X2_X1, LD1_V0_4S_X1];
+        assert_eq!(checks(&words, config), ["r8", "r16", "r8", "r4"]);
+    }
+
+    #[test]
+    fn sp_is_checked_again_only_after_it_may_have_become_unaligned() {
+        let config = LiftConfig {
+            check_sp: true,
+            ..LiftConfig::default()
+        };
+        let words = [STP_X29_X30_SP_PRE, LDR_X0_SP, ADD_SP_SP_16, LDR_X0_SP];
+        assert_eq!(checks(&words, config), ["sp"]);
+        let words = [LDR_X0_SP, ADD_SP_SP_8, LDR_X0_SP, LDR_X0_X1];
+        assert_eq!(checks(&words, config), ["sp", "sp"]);
     }
 }

@@ -171,7 +171,7 @@ fn aligned_atomics_check_alignment_before_lock() {
     assert!(
         sites
             .iter()
-            .any(|s| s.va_in_rdx && s.atomic_op == 1 && s.size == 8 && s.is_write),
+            .any(|s| s.va_in_rdx && s.atomic_op == 8 && s.size == 8 && s.is_write),
         "cold alignment fault site"
     );
     // Hosted mode has no fault handler, so it does not emit the check.

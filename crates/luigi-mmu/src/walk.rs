@@ -24,9 +24,36 @@ pub struct MmuConfig {
 pub const SCTLR_M: u64 = 1 << 0;
 pub const SCTLR_A: u64 = 1 << 1;
 pub const SCTLR_C: u64 = 1 << 2;
+/// An SP base must be 16-byte aligned at EL1.
+pub const SCTLR_SA: u64 = 1 << 3;
+/// An SP base must be 16-byte aligned at EL0.
+pub const SCTLR_SA0: u64 = 1 << 4;
 pub const SCTLR_I: u64 = 1 << 12;
 pub const SCTLR_WXN: u64 = 1 << 19;
 pub const SCTLR_SPAN: u64 = 1 << 23;
+
+/// The alignment checks that translated code makes. Part of the translation key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct AlignChecks {
+    /// Every load and store: `SCTLR_EL1.A`, or the MMU is off, which makes all data accesses Device accesses.
+    pub data: bool,
+    /// SP as a base register: `SCTLR_EL1.SA` at EL1, `SA0` at EL0.
+    pub sp: bool,
+}
+
+impl AlignChecks {
+    pub const NONE: AlignChecks = AlignChecks { data: false, sp: false };
+    /// With the MMU off and `SA`/`SA0` clear.
+    pub const MMU_OFF: AlignChecks = AlignChecks { data: true, sp: false };
+
+    #[inline]
+    pub const fn new(sctlr: u64, el: u8) -> AlignChecks {
+        AlignChecks {
+            data: sctlr & SCTLR_A != 0 || sctlr & SCTLR_M == 0,
+            sp: sctlr & if el == 0 { SCTLR_SA0 } else { SCTLR_SA } != 0,
+        }
+    }
+}
 
 // `TCR_EL1` fields.
 pub const TCR_EPD0: u64 = 1 << 7;
@@ -163,6 +190,11 @@ pub struct Permissions {
 }
 
 impl Permissions {
+    /// Device memory, where unaligned accesses fault. Only meaningful with the MMU on.
+    pub const fn is_device(&self) -> bool {
+        self.mair_attr & 0xF0 == 0
+    }
+
     pub const fn allows(&self, ctx: AccessCtx) -> bool {
         let effective_el = if ctx.unpriv { 0 } else { ctx.el };
         match (effective_el, ctx.kind) {
@@ -882,6 +914,21 @@ mod tests {
             setup_4k_page(&mut mem, 0x1000_0000, 0, 0x5000_0000, 0, leaf);
             let par = par_el1(walk(&cfg, 0, READ_EL1, &mem));
             assert_eq!((par >> 7) & 3, par_sh, "attr {attr_idx}, SH {desc_sh}");
+        }
+    }
+
+    #[test]
+    fn align_checks_follow_sctlr() {
+        assert_eq!(AlignChecks::new(0, 0), AlignChecks::MMU_OFF);
+        assert_eq!(AlignChecks::new(SCTLR_M, 1), AlignChecks::NONE);
+        assert!(AlignChecks::new(SCTLR_M | SCTLR_A, 0).data);
+        for (sctlr, el, sp) in [
+            (SCTLR_SA, 1, true),
+            (SCTLR_SA, 0, false),
+            (SCTLR_SA0, 0, true),
+            (SCTLR_SA0, 1, false),
+        ] {
+            assert_eq!(AlignChecks::new(sctlr | SCTLR_M, el), AlignChecks { data: false, sp });
         }
     }
 }

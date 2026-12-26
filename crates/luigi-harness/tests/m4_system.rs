@@ -34,6 +34,8 @@ fn build_kernel(name: &str) -> PathBuf {
             "--target=aarch64-none-elf",
             "-march=armv8.1-a",
             "-mgeneral-regs-only",
+            // The programs start with the MMU off, where unaligned accesses fault.
+            "-mstrict-align",
             "-ffreestanding",
             "-fno-builtin",
             "-nostdlib",

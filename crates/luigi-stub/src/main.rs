@@ -20,6 +20,7 @@ use luigi_mmu::proto::{
 use luigi_mmu::views::{
     BLOCK_MAP_VA, EL0_HELPER_VA, KERNEL_GS_BASE, LOOKUP_ENTRIES, PRIV_VA, SHARED_VA, USER_GS_BASE, USER_HIGH_BASE,
 };
+use luigi_mmu::walk::AlignChecks;
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, walk};
 
 mod arch;
@@ -206,7 +207,16 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8, skip_cache: bool, abor
         if let Some(pa) = pa {
             let fp_en = fp_enabled(ps.cpacr_el1, el);
             let direct = el == 0 && mmu_on && ps.user_direct != 0;
-            let mut pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en, direct, DcOps::new(ps.sctlr_el1, el));
+            let mut pa_key = block_pa_key(
+                pa,
+                el,
+                mmu_on,
+                tbi,
+                fp_en,
+                direct,
+                DcOps::new(ps.sctlr_el1, el),
+                AlignChecks::new(ps.sctlr_el1, el),
+            );
             if el != 0 && ps.pstate & 1 == 0 {
                 pa_key |= BLOCK_KEY_SP_EL0;
             }

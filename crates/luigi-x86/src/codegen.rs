@@ -14,8 +14,8 @@
 //! Registers holding a value narrower than 64 bits keep it zero-extended.
 
 use luigi_ir::{
-    AtomicOp, BinaryOp, Block, Cond, ExceptionKind, ExtOp, FenceKind, Inst, IntCC, Ordering, Region, Type, UnaryOp,
-    Value, mask,
+    AlignCheck, AtomicOp, BinaryOp, Block, Cond, ExceptionKind, ExtOp, FenceKind, Inst, IntCC, Ordering, Region, Type,
+    UnaryOp, Value, mask,
 };
 
 use crate::abi::{self, PACKED_FLAGS, PACKED_N, PACKED_NOT_C, PACKED_Z, ctx, exit, pack_nzcv};
@@ -198,6 +198,11 @@ impl Default for Config {
         }
     }
 }
+
+// `FaultSite::atomic_op` of the trapping instructions of failed checks (`luigi_mmu::proto::FAULT_*_CHECK`).
+const FAULT_ALIGN_CHECK: u8 = 8;
+const FAULT_SP_CHECK: u8 = 9;
+const FAULT_ZVA_CHECK: u8 = 10;
 
 /// Recovery metadata for one guest memory access instruction in [`Compiled::code`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1242,6 +1247,8 @@ enum Stub {
         guest_pc: u64,
         size: u8,
         is_write: bool,
+        /// `FAULT_*_CHECK`.
+        kind: u8,
     },
     SoftTlbMiss {
         guest_pc: u64,
@@ -1809,8 +1816,52 @@ impl<'a> Emitter<'a> {
                 guest_pc,
                 size,
                 is_write,
+                kind: FAULT_ALIGN_CHECK,
             },
         ));
+    }
+
+    /// The checks that the lifter puts in front of an access ([`Inst::CheckAlign`]).
+    fn emit_check_align(&mut self, v: Value, addr: Value, check: AlignCheck) {
+        if self.cfg.mem_mode == MemMode::Hosted32 {
+            return;
+        }
+        let guest_pc = self.r.inst_pc(v);
+        match check {
+            AlignCheck::Data { size, write } => {
+                self.move_into(Reg::RDX, addr);
+                self.alignment_check(size, guest_pc, write);
+            }
+            AlignCheck::Sp => {
+                let sp = self.reg(addr, Reg::RAX);
+                let fault = self.a.new_label();
+                self.a.test_ri(Size::D, sp, 15);
+                self.a.jcc(Cc::Ne, fault);
+                self.stubs.push((
+                    fault,
+                    Stub::AlignFault {
+                        guest_pc,
+                        size: 16,
+                        is_write: false,
+                        kind: FAULT_SP_CHECK,
+                    },
+                ));
+            }
+            AlignCheck::Zva => {
+                self.move_into(Reg::RDX, addr);
+                let fault = self.a.new_label();
+                self.a.jmp(fault);
+                self.stubs.push((
+                    fault,
+                    Stub::AlignFault {
+                        guest_pc,
+                        size: 1,
+                        is_write: true,
+                        kind: FAULT_ZVA_CHECK,
+                    },
+                ));
+            }
+        }
     }
 
     /// Computes guest memory pointer into `RCX` (preserving raw VA in `RDX`) and returns `Mem`.
@@ -2426,9 +2477,10 @@ impl<'a> Emitter<'a> {
                     guest_pc,
                     size,
                     is_write,
+                    kind,
                 } => {
                     // A non-canonical load raises #GP. The handler decodes this entry, takes the VA from RDX
-                    // (which still holds the original guest address), and raises the alignment fault.
+                    // (which still holds the original guest address), and raises the exception of `kind`.
                     self.a.mov_imm(Reg::RCX, 0x0000_8000_0000_0000, false);
                     let rip_offset = self.a.pos();
                     self.a.load(Size::Q, Reg::RAX, Mem::base(Reg::RCX, 0));
@@ -2452,7 +2504,7 @@ impl<'a> Emitter<'a> {
                         pair_va_in_slot: false,
                         unpriv: false,
                         is_imm: false,
-                        atomic_op: 1,
+                        atomic_op: kind,
                         aux_reg: 0xFF,
                     });
                 }
@@ -2635,6 +2687,7 @@ impl<'a> Emitter<'a> {
             Inst::Sev => {
                 self.a.store_imm(Size::B, ctx_mem(ctx::EVENT), 1);
             }
+            Inst::CheckAlign { addr, check } => self.emit_check_align(v, addr, check),
             Inst::Clrex => {
                 self.a.store_imm(Size::Q, ctx_mem(ctx::EXCL_ADDR), -1);
             }

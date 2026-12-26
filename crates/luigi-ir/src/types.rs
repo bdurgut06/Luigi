@@ -459,3 +459,43 @@ named_enum! {
         FpTrap = "fp_trap",
     }
 }
+
+/// What [`crate::Inst::CheckAlign`] requires, and which exception it raises otherwise.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AlignCheck {
+    /// The address of a `size`-byte (2, 4, 8, 16) load or store is a multiple of `size`, or Data Abort.
+    Data { size: u8, write: bool },
+    /// `DC ZVA` to Device memory: always a Data Abort.
+    Zva,
+    /// The stack pointer is a multiple of 16, or SP alignment fault.
+    Sp,
+}
+
+impl AlignCheck {
+    /// Parses the name that [`fmt::Display`] writes: `r8` (read), `w16` (write), `zva` or `sp`.
+    pub fn from_name(name: &str) -> Option<AlignCheck> {
+        match name {
+            "zva" => Some(AlignCheck::Zva),
+            "sp" => Some(AlignCheck::Sp),
+            _ => {
+                let write = match name.get(..1)? {
+                    "r" => false,
+                    "w" => true,
+                    _ => return None,
+                };
+                let size = name.get(1..)?.parse().ok()?;
+                Some(AlignCheck::Data { size, write })
+            }
+        }
+    }
+}
+
+impl fmt::Display for AlignCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            AlignCheck::Data { size, write } => write!(f, "{}{size}", if write { 'w' } else { 'r' }),
+            AlignCheck::Zva => f.write_str("zva"),
+            AlignCheck::Sp => f.write_str("sp"),
+        }
+    }
+}
