@@ -23,7 +23,7 @@ become mandatory later. The tables are generated, and a unit test compares them 
 
 | Feature | Needed | Luigi | Adds |
 |---|---|---|---|
-| Base A64 | yes | incomplete, see the known gaps | Integer, branch, load/store, exclusive and system instructions |
+| Base A64 | yes | yes | Integer, branch, load/store, exclusive and system instructions |
 | FEAT_FP | yes | advertised | Scalar floating point |
 | FEAT_AdvSIMD | yes | advertised | Advanced SIMD |
 | FEAT_CRC32 | optional | advertised | CRC32 and CRC32C; mandatory from ARMv8.1 |
@@ -105,14 +105,19 @@ starts to work, so an entry disappears together with the bug.
 
 | List | Contents |
 |---|---|
-| `KNOWN_GAPS` in `crates/luigi-harness/tests/arch_kvm.rs` | Exceptions, system registers, debug, translation, alignment, events |
+| `KNOWN_GAPS` in `crates/luigi-harness/tests/arch_kvm.rs` | Tests of the architecture suite that fail |
 | `KNOWN_GAPS` in `crates/luigi-testvec/src/features.rs` | Instructions with wrong results; empty |
 | `RUNS_BUT_UNDEFINED` in the same file | Encodings that Luigi runs but must not; empty |
 
-On 2026-12-26, 26 of the 113 tests in the architecture suite are gaps. The ones that matter most:
+All three are empty. The tests of the architecture suite for features that the ID registers do not advertise yet
+(ARMv8.1-A and ARMv8.2-A) are skipped, and start to count when they are.
 
-- EL0 code with the MMU off hangs at its first load or store.
-- Unaligned exclusives, `LDAR` and `STLR` do not fault.
+Differences that no test covers:
+
+- RAM mapped as Device memory: some accesses need less alignment than they should
+  ([Memory and MMU](memory-and-mmu.md) §9).
+- With `PSTATE.IL` set and an unmapped PC, Luigi reports the illegal state, not the Instruction Abort.
+- `RVBAR_EL1` reads as 0.
 
 ## 4. Tests
 

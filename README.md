@@ -19,8 +19,10 @@ virt-manager ──► libvirt ──► qemu-system-aarch64 -M virt -accel luig
                            (QEMU, unchanged)    (Luigi: arm64 → x86-64 JIT inside KVM)
 ```
 
-> **Status:** M1–M7 code exists. Unmodified arm64 Linux boots under `-accel luigi` with up to 64 vCPUs (tested with 8,
-> including a parallel kernel build). M8 (performance) is implemented, but not all of its targets are met. See the [roadmap](docs/roadmap.md).
+> **Status:** M1–M10 are implemented: Luigi has a complete ARMv8.0-A CPU for EL0 and EL1. Unmodified arm64 Linux boots
+> under `-accel luigi` with up to 64 vCPUs (tested with 8, including a parallel kernel build). Still open: not all
+> performance targets are met (M8, M11), and no distro has been installed through libvirt or virt-manager (M9, issue
+> #14). See the [roadmap](docs/roadmap.md).
 
 ## Goals
 

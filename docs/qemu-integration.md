@@ -177,8 +177,8 @@ In practice, libvirt only merges support for accelerators that exist in **upstre
 follows libvirt. **Phase 2 upstream therefore depends on Q7** (upstreaming `accel/luigi` to QEMU). Until then,
 phase 2 can live as out-of-tree patches, which are larger to maintain than phase 1's single environment check.
 
-**Recommendation:** ship phase 1 with M6/M9. Decide on QEMU upstreaming (Q7) once Luigi boots Linux reliably, and
-only then start phase 2.
+**Recommendation:** phase 1 is in place. Luigi boots Linux, so QEMU upstreaming (Q7, still open) can be decided;
+start phase 2 only after that.
 
 ### 6.4 Sources
 
@@ -255,8 +255,11 @@ guest's own still traps while gdb is attached.
 ## 8. Compatibility checklist
 
 - [x] Boots UEFI (EDK2 `edk2-aarch64-code.fd`/`edk2-arm-vars.fd` pflash) and direct `-kernel` Linux
-- [ ] virtio-blk, virtio-net, virtio-gpu, virtio-rng, virtio-console over PCIe and MMIO
-- [ ] `-smp N`, CPU hotplug (later)
+- [x] virtio-blk, virtio-net and virtio-rng over PCIe
+- [ ] virtio-gpu and virtio-console (not tested)
+- [ ] virtio over MMIO (not tested)
+- [x] `-smp N`
+- [ ] CPU hotplug (later, not tested)
 - [x] `savevm`/`loadvm` and live migration between two Luigi processes on one host (2 vCPUs under load; not tested between hosts)
 - [x] QEMU gdbstub (`-s`): software and hardware breakpoints, watchpoints and single step (1 vCPU)
 - [x] libvirt via phase 1 (`LUIGI_REPLACE_TCG`): `cargo xtask libvirt test`; the virt-manager GUI itself is not tested

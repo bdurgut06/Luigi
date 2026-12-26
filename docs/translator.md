@@ -143,9 +143,11 @@ before a possibly faulting access, so guest state stays precise at faults. Pass 
 ## 5. Register allocation
 
 - arm64 has 31 GPRs + SP, but x86-64 has 16 GPRs, so guest registers cannot be pinned 1:1.
-- **Fixed reservations:** `r15` holds the vCPU context pointer. In EL0 code, `r14` holds the user-view address mask
-  `0x00FF_FFFF_FFFF_FFFF`, and EL1 code can allocate it normally. `rsp` stays the stub's stack and is never a
-  guest register. Guest-to-x86 address relocation lives in `GS.base`, so it costs no register.
+- **Fixed reservations:** `r15` holds the vCPU context pointer. In the VM with the MMU on, `r14` holds the address
+  offset of the view (`Bk` at EL1, `-2^48` at EL0,
+  [memory §3](memory-and-mmu.md#3-solution-two-address-space-views--a-reserved-window)) and is never allocated, also in
+  the masked EL0 form, because blocks of both EL0 forms can be linked. Hosted mode and MMU-off code allocate it
+  normally. `rsp` stays the stub's stack and is never a guest register.
 - **Linear-scan allocator** over the SSA region in reverse postorder. Regions are acyclic with a linear main path
   and side-exit blocks; every use is dominated by its definition, so each value's interval runs from its definition
   to its last use (conservatively through any side-exit blocks emitted in between) and it keeps one location
@@ -156,8 +158,8 @@ before a possibly faulting access, so guest state stays precise at faults. Pass 
   are plain `mov`/loads, so they never disturb fused EFLAGS.
 - **Status (M2):** allocatable registers are `rbx, rsi, rdi, r8, r9, r10, r12, r13, r14, rbp`; `rax, rcx, rdx,
   r11` are scratch for instruction sequences (division, shifts by `cl`, spilled operands), `r15` is the context
-  pointer and `rsp` points at a frame of 256 spill slots. The test suites also run with 1–3 registers to exercise
-  spilling. The `r14` user-mask reservation arrives with EL0 support (M4).
+  pointer and `rsp` points at a frame of 256 spill slots. With the MMU on, `r14` drops out of the list. The test suites
+  also run with 1–3 registers to exercise spilling.
 - Vector registers: 16 `xmm` registers on every tier; the cache holds guest V registers in `xmm1`–`xmm15` and
   `xmm0` is scratch and the implicit `sha256rnds2` operand. VEX.128 is used when AVX2 is present; EVEX.128 only
   where no VEX form exists.
@@ -194,9 +196,9 @@ before a possibly faulting access, so guest state stays precise at faults. Pass 
   |---|---|
   | EL1 (kernel view) | `mov reg, [base + r14 + disp]`: no extra instructions; an address with an index needs one `lea` |
   | EL0 (direct form) | `mov reg, gs:[base + r14 + disp]`: the same, if the CPU faults on non-canonical `gs:` offsets |
-  | EL0 (masked form) | `lea t, [ea]` · `and t, r_mask56` · `btc t, 47` · `sub t, 2^47` · `mov reg, gs:[t]` |
+  | EL0 (masked form) | `lea rdx, [ea]` · `mov rcx, mask56` · `and rcx, rdx` · `btc rcx, 47` · `mov rax, 2^47` · `sub rcx, rax` · `mov reg, gs:[rcx]` |
   | `LDTR`/`STTR` at EL1 | Inline software-TLB lookup → physmap access; miss → stub call |
-  | Strict mode (optional) | EL1 accesses also check bits 63:48 |
+  | Strict mode (planned) | EL1 accesses would also check bits 63:48 |
 
 - **Conditional exits:** when a conditional branch only leaves the region, the branch itself is the chain site: a
   `jcc rel32` that the stub patches, instead of a `jcc` around a `jmp`. A block with no other content than its exit

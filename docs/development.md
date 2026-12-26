@@ -159,11 +159,11 @@ Correctness is the hardest part of an emulator, so testing is layered:
 | Encoder | Round-trip encode → disassemble | `iced-x86` |
 | Differential | Random instruction streams, compare full register state after each block | QEMU TCG (`qemu-aarch64`), arm64 hardware |
 | Architecture | `tests/baremetal/arch` in KVM (`arch_kvm`), one VM per test, with exact lists of known gaps | The same image on QEMU's `cortex-a57`, `cortex-a76` and `max` |
-| System | `kvm-unit-tests` (arm), custom bare-metal tests via `luigi-harness` | Expected output |
+| System | Custom bare-metal tests via `luigi-harness`; `cargo xtask kvm-unit-tests` | Expected output; the same tests on TCG |
 | SMP | `cargo xtask linux-boot --smp N` CPU online/`/proc/interrupts` checks; `cargo xtask guest-build --smp N --jobs J` parallel kernel build in the guest | Expected CPUs online, `arch/arm64/boot/Image` built, guest `dmesg` clean |
-| Integration | Boot Linux (buildroot, Debian, Alpine) on `-M virt`, run LTP subsets | Boot to shell, test pass rates |
-| Tiers (planned) | Whole suite with `LUIGI_HOST_TIER=v3` and `v4` | Bit-identical results |
-| Fuzzing | `cargo fuzz` on decoder, IR verifier, optimization passes (optimized ≡ unoptimized) | Interpreter equivalence |
+| Integration | Boot and install Linux (Alpine, Debian, Fedora) on `-M virt`; LTP subsets (planned) | Boot to shell, test pass rates |
+| Tiers | The hosted vector and differential tests run v3 and, if the host has it, v4; `LUIGI_HOST_TIER=v3` forces v3 elsewhere, including the KVM suites | Bit-identical results |
+| Fuzzing | `cargo fuzz` targets for decoder, IR verifier and optimization passes (planned; today `cargo xtask fuzz-decoder` and the differential tests) | `llvm-mc`, interpreter equivalence |
 
 `cargo xtask test --kvm` builds every workspace test binary once (`cargo test --no-run --message-format=json`)
 and runs the binaries in parallel, so the slow KVM suites do not wait for one another. Only artifacts with
@@ -245,7 +245,7 @@ second), sqlite3 (300k rows in one transaction, index and aggregates, in memory)
 `zstd -3` of a 32 MiB tar of `/usr`, `sha256sum`, `awk` floating point, 1000 fork+exec of `/bin/true`, and a shell
 loop. A failed workload appears as `failed: ...` in its row and the remaining workloads still run.
 `cargo xtask guest-build [--accel <luigi|tcg>] [--smp N] [--jobs J]` boots the same guest with 6 GiB and runs the
-M7 parallel arm64 kernel build (`linux-6.12.13`, pinned by `KERNEL_SHA256` in `xtask/src/guest.rs`), checking the
+M7 parallel arm64 kernel build (`linux-6.12.123`, pinned by `KERNEL_SHA256` in `xtask/src/guest.rs`), checking the
 resulting `Image` and that `dmesg` has no `BUG`/`Oops`/RCU stall/soft lockup/`WARNING` lines. The first run
 downloads the kernel tarball into `target/kernel/`; if the pinned hash is empty the command prints the actual hash
 and refuses to continue.
