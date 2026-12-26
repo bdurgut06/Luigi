@@ -656,7 +656,7 @@ fn iso_volume_label(iso: &Path) -> Result<String> {
     parse_iso_volume_id(&sector).ok_or_else(|| format!("no ISO9660 primary volume descriptor in {}", iso.display()))
 }
 
-fn qemu_img(target_dir: &Path) -> PathBuf {
+pub(crate) fn qemu_img(target_dir: &Path) -> PathBuf {
     let built = target_dir.join("qemu-build/qemu-img");
     if built.is_file() {
         built
@@ -665,7 +665,7 @@ fn qemu_img(target_dir: &Path) -> PathBuf {
     }
 }
 
-fn create_qcow2(qemu_img: &Path, disk: &Path, gb: u32) -> Result {
+pub(crate) fn create_qcow2(qemu_img: &Path, disk: &Path, gb: u32) -> Result {
     create_parent(disk)?;
     let mut cmd = Command::new(qemu_img);
     cmd.arg("create").arg("-f").arg("qcow2").arg(disk).arg(format!("{gb}G"));
