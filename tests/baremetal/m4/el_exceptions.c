@@ -11,7 +11,7 @@ static volatile uint64_t last_spsr;
 static volatile uint64_t trap_count;
 static volatile uint64_t el0_result;
 static uint64_t g_return_pc;
-static volatile uint64_t g_mrs_trapped;
+static volatile uint64_t g_mrs_undefined;
 
 void trap_handler(uint64_t vec_off, uint64_t *regs)
 {
@@ -25,13 +25,10 @@ void trap_handler(uint64_t vec_off, uint64_t *regs)
     last_spsr = spsr;
     trap_count++;
 
-    if (ec == 0x18) {
-        g_mrs_trapped = 1;
-        write_sysreg("elr_el1", elr + 4);
-        return;
-    }
     if (ec == 0x3C || ec == 0x00) {
-        /* Skip BRK / UDF instruction. */
+        /* Skip BRK / UNDEFINED instruction. */
+        if (vec_off == 0x400 && esr == 1UL << 25)
+            g_mrs_undefined = 1;
         write_sysreg("elr_el1", elr + 4);
         return;
     }
@@ -49,9 +46,9 @@ static void el0_entry(void)
 {
     uint64_t a = 19, b = 23;
     uint64_t sum = a + b;
-    /* Allowed EL0 sysreg read. */
+    /* EL0 sysreg read allowed by SCTLR_EL1.UCT. */
     uint64_t ctr = read_sysreg("ctr_el0");
-    /* Trapped EL1-only sysreg read -> EC = 0x18 at vec 0x400. */
+    /* EL1-only sysreg read is UNDEFINED -> EC = 0 at vec 0x400. */
     uint64_t forbidden = 0;
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(forbidden));
     /* Write user TLS register. */
@@ -111,13 +108,14 @@ int main(void)
     CHECK_EQ("EL1t BRK vec", last_vec, 0x000, 16);
     CHECK_EQ("EL1t BRK ISS", last_esr & 0xFFFF, 0x7, 17);
 
-    /* Drop to EL0 (ring 3) via ERET, execute EL0 code, trap on MRS SCTLR_EL1, then SVC #0x42. */
+    /* Drop to EL0 (ring 3) via ERET, execute EL0 code with an UNDEFINED MRS SCTLR_EL1, then SVC #0x42. */
     trap_count = 0;
-    g_mrs_trapped = 0;
+    g_mrs_undefined = 0;
     el0_result = 0;
+    write_sysreg("sctlr_el1", read_sysreg("sctlr_el1") | 1UL << 15); /* UCT */
     drop_to_el0((uint64_t)el0_entry, sp0_val, &g_return_pc);
 
-    CHECK_EQ("EL0 MRS trapped", g_mrs_trapped, 1, 18);
+    CHECK_EQ("EL0 MRS undefined", g_mrs_undefined, 1, 18);
     CHECK_EQ("EL0 SVC vec", last_vec, 0x400, 19);
     CHECK_EQ("EL0 SVC EC", (last_esr >> 26) & 0x3F, 0x15, 20);
     CHECK_EQ("EL0 SVC ISS", last_esr & 0xFFFF, 0x42, 21);

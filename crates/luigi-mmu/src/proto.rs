@@ -2,6 +2,8 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
+use crate::el0::DcOps;
+
 /// I/O port used by `luigi-stub` for synchronous hypercalls (`out dx, al`).
 ///
 /// Works identically on Intel VT-x and AMD SVM without kernel interception or extra `KVM_GET_REGS` ioctls.
@@ -320,13 +322,15 @@ pub fn unpack_block_host(word: u64, pc: u64, pa_key: u64) -> Option<u64> {
 
 /// Packs the full guest physical address (`pa < 2^48`) with the translation view fields in the free high bits.
 #[inline]
-pub const fn block_pa_key(pa: u64, el: u8, mmu_on: bool, tbi: bool, fp_en: bool, direct: bool) -> u64 {
+pub const fn block_pa_key(pa: u64, el: u8, mmu_on: bool, tbi: bool, fp_en: bool, direct: bool, dc: DcOps) -> u64 {
     (pa & 0x0000_FFFF_FFFF_FFFF)
         | ((el as u64) << 48)
         | ((mmu_on as u64) << 56)
         | ((tbi as u64) << 57)
         | ((fp_en as u64) << 58)
         | ((direct as u64) << 59)
+        | ((dc.zva as u64) << 60)
+        | ((dc.clean as u64) << 61)
 }
 
 /// The PC that identifies a translation next to its [`block_pa_key`]. EL0 translations are relocatable: every

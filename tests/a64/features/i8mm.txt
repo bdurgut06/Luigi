@@ -1,0 +1,21 @@
+# FEAT_I8MM. Until the ID registers advertise it, the tests check that these instructions are UNDEFINED.
+# One template at least for each instruction form of `cargo xtask isa-coverage`. The syntax is that of templates.txt.
+
+smmla v0.4s, v1.16b, v2.16b ; n=4
+smmla v24.4s, v1.16b, v2.16b ; n=4
+sudot v0.4s, v1.16b, v2.4b[0] ; n=4
+sudot v24.4s, v1.16b, v2.4b[0] ; n=4
+sudot v0.2s, v1.8b, v2.4b[1] ; n=4
+sudot v24.2s, v1.8b, v2.4b[1] ; n=4
+ummla v0.4s, v1.16b, v2.16b ; n=4
+ummla v24.4s, v1.16b, v2.16b ; n=4
+usdot v0.4s, v1.16b, v2.4b[0] ; n=4
+usdot v24.4s, v1.16b, v2.4b[1] ; n=4
+usdot v0.2s, v1.8b, v2.4b[1] ; n=4
+usdot v24.2s, v1.8b, v2.4b[1] ; n=4
+usdot v0.4s, v1.16b, v2.16b ; n=4
+usdot v24.4s, v1.16b, v2.16b ; n=4
+usdot v0.2s, v1.8b, v2.8b ; n=4
+usdot v24.2s, v1.8b, v2.8b ; n=4
+usmmla v0.4s, v1.16b, v2.16b ; n=4
+usmmla v24.4s, v1.16b, v2.16b ; n=4

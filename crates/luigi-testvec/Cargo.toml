@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 luigi-ir.workspace = true
+luigi-mmu.workspace = true
 
 [lints]
 workspace = true

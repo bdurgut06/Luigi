@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use luigi_helpers as _;
 use luigi_helpers::flags::{pack_nzcv, unpack_nzcv};
+use luigi_mmu::el0::{DcOps, SCTLR_NTWE, SCTLR_NTWI, wfx_trap_esr};
 use luigi_mmu::proto::{
     BlockMapEntry, CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, SharedState, TRACE_TRANSLATE,
     TRANSLATE_INSN_ABORT, TRANSLATE_OK, TRANSLATE_RETRY, TraceEvent, VcpuPrivState, block_key_pc, block_map_index,
@@ -196,7 +197,8 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8, skip_cache: bool, abor
         };
         if let Some(pa) = pa {
             let fp_en = fp_enabled(ps.cpacr_el1, el);
-            let pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en, el == 0 && mmu_on && ps.user_direct != 0);
+            let direct = el == 0 && mmu_on && ps.user_direct != 0;
+            let pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en, direct, DcOps::new(ps.sctlr_el1, el));
             let key_pc = block_key_pc(pc, el);
             let first = block_map_index(key_pc, pa_key);
             for idx in [first, first ^ 1] {
@@ -532,7 +534,14 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                     let timer_pending = (sysreg::timer_ppi_mask(ps) & timer_en) != 0;
                     // Step over the instruction first: the host may read or replace the state while the vCPU waits.
                     ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
-                    if !external && !timer_pending {
+                    let wfe = imm == 2;
+                    let no_trap = if wfe { SCTLR_NTWE } else { SCTLR_NTWI };
+                    if external || timer_pending {
+                        // There is something to wake up for already.
+                    } else if el == 0 && ps.sctlr_el1 & no_trap == 0 {
+                        let off = sysreg::sync_vec_offset(ps);
+                        sysreg::take_exception(ps, off, wfx_trap_esr(wfe), exit_pc);
+                    } else {
                         let wait_ns = sysreg::next_timer_wait_ns(ps);
                         ps.exit_arg[0] = wait_ns;
                         ps.exit_arg[1] = exit_pc;

@@ -15,6 +15,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod arch;
+pub mod arch_suite;
+pub mod features;
 pub mod watchdog;
 
 use std::fmt::Write as _;

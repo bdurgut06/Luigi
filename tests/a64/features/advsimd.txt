@@ -1,0 +1,2765 @@
+# Advanced SIMD forms of ARMv8.0-A, that `tests/a64/templates.txt` does not cover.
+# One template at least for each instruction form of `cargo xtask isa-coverage`. The syntax is that of templates.txt.
+
+abs v0.16b, v1.16b ; n=4
+abs v24.16b, v1.16b ; n=4
+abs d0, d1 ; n=4
+abs d24, d1 ; n=4
+abs v0.2s, v1.2s ; n=4
+abs v24.2s, v1.2s ; n=4
+abs v0.2d, v1.2d ; n=4
+abs v24.2d, v1.2d ; n=4
+abs v0.4h, v1.4h ; n=4
+abs v24.4h, v1.4h ; n=4
+abs v0.8h, v1.8h ; n=4
+abs v24.8h, v1.8h ; n=4
+abs v0.8b, v1.8b ; n=4
+abs v24.8b, v1.8b ; n=4
+addhn v0.2s, v1.2d, v2.2d ; n=4
+addhn v24.2s, v1.2d, v2.2d ; n=4
+addhn2 v0.4s, v1.2d, v2.2d ; n=4
+addhn2 v24.4s, v1.2d, v2.2d ; n=4
+addhn2 v0.8h, v1.4s, v2.4s ; n=4
+addhn2 v24.8h, v1.4s, v2.4s ; n=4
+addhn2 v0.16b, v1.8h, v2.8h ; n=4
+addhn2 v24.16b, v1.8h, v2.8h ; n=4
+addhn v0.8b, v1.8h, v2.8h ; n=4
+addhn v24.8b, v1.8h, v2.8h ; n=4
+addp v0.16b, v1.16b, v2.16b ; n=4
+addp v24.16b, v1.16b, v2.16b ; n=4
+addp v0.2s, v1.2s, v2.2s ; n=4
+addp v24.2s, v1.2s, v2.2s ; n=4
+addp v0.2d, v1.2d, v2.2d ; n=4
+addp v24.2d, v1.2d, v2.2d ; n=4
+addp v0.4h, v1.4h, v2.4h ; n=4
+addp v24.4h, v1.4h, v2.4h ; n=4
+addp v0.8h, v1.8h, v2.8h ; n=4
+addp v24.8h, v1.8h, v2.8h ; n=4
+addp v0.8b, v1.8b, v2.8b ; n=4
+addp v24.8b, v1.8b, v2.8b ; n=4
+addv b0, v1.16b ; n=4
+addv b24, v1.16b ; n=4
+addv h0, v1.4h ; n=4
+addv h24, v1.4h ; n=4
+addv b0, v1.8b ; n=4
+addv b24, v1.8b ; n=4
+add v0.2s, v1.2s, v2.2s ; n=4
+add v24.2s, v1.2s, v2.2s ; n=4
+add v0.4h, v1.4h, v2.4h ; n=4
+add v24.4h, v1.4h, v2.4h ; n=4
+add v0.4s, v1.4s, v2.4s ; n=4
+add v24.4s, v1.4s, v2.4s ; n=4
+add v0.8h, v1.8h, v2.8h ; n=4
+add v24.8h, v1.8h, v2.8h ; n=4
+add v0.8b, v1.8b, v2.8b ; n=4
+add v24.8b, v1.8b, v2.8b ; n=4
+and v0.8b, v1.8b, v2.8b ; n=4
+and v24.8b, v1.8b, v2.8b ; n=4
+bic v0.2s, #65, lsl #16 ; n=4
+bic v24.2s, #65 ; n=4
+bic v0.4h, #65 ; n=4
+bic v24.4h, #65 ; n=4
+bic v0.8h, #65 ; n=4
+bic v24.8h, #65, lsl #8 ; n=4
+bic v0.8b, v1.8b, v2.8b ; n=4
+bic v24.8b, v1.8b, v2.8b ; n=4
+bif v0.8b, v1.8b, v2.8b ; n=4
+bif v24.8b, v1.8b, v2.8b ; n=4
+bit v0.8b, v1.8b, v2.8b ; n=4
+bit v24.8b, v1.8b, v2.8b ; n=4
+bsl v0.8b, v1.8b, v2.8b ; n=4
+bsl v24.8b, v1.8b, v2.8b ; n=4
+cls v0.16b, v1.16b ; n=4
+cls v24.16b, v1.16b ; n=4
+cls v0.2s, v1.2s ; n=4
+cls v24.2s, v1.2s ; n=4
+cls v0.4h, v1.4h ; n=4
+cls v24.4h, v1.4h ; n=4
+cls v0.8h, v1.8h ; n=4
+cls v24.8h, v1.8h ; n=4
+cls v0.8b, v1.8b ; n=4
+cls v24.8b, v1.8b ; n=4
+clz v0.16b, v1.16b ; n=4
+clz v24.16b, v1.16b ; n=4
+clz v0.2s, v1.2s ; n=4
+clz v24.2s, v1.2s ; n=4
+clz v0.4h, v1.4h ; n=4
+clz v24.4h, v1.4h ; n=4
+clz v0.8h, v1.8h ; n=4
+clz v24.8h, v1.8h ; n=4
+clz v0.8b, v1.8b ; n=4
+clz v24.8b, v1.8b ; n=4
+cmeq v0.16b, v1.16b, v2.16b ; n=4
+cmeq v24.16b, v1.16b, v2.16b ; n=4
+cmeq v0.16b, v1.16b, #0 ; n=4
+cmeq v24.16b, v1.16b, #0 ; n=4
+cmeq d0, d1, #0 ; n=4
+cmeq d24, d1, #0 ; n=4
+cmeq v0.2s, v1.2s, v2.2s ; n=4
+cmeq v24.2s, v1.2s, v2.2s ; n=4
+cmeq v0.2s, v1.2s, #0 ; n=4
+cmeq v24.2s, v1.2s, #0 ; n=4
+cmeq v0.2d, v1.2d, v2.2d ; n=4
+cmeq v24.2d, v1.2d, v2.2d ; n=4
+cmeq v0.2d, v1.2d, #0 ; n=4
+cmeq v24.2d, v1.2d, #0 ; n=4
+cmeq v0.4h, v1.4h, v2.4h ; n=4
+cmeq v24.4h, v1.4h, v2.4h ; n=4
+cmeq v0.4h, v1.4h, #0 ; n=4
+cmeq v24.4h, v1.4h, #0 ; n=4
+cmeq v0.4s, v1.4s, #0 ; n=4
+cmeq v24.4s, v1.4s, #0 ; n=4
+cmeq v0.8h, v1.8h, v2.8h ; n=4
+cmeq v24.8h, v1.8h, v2.8h ; n=4
+cmeq v0.8h, v1.8h, #0 ; n=4
+cmeq v24.8h, v1.8h, #0 ; n=4
+cmeq v0.8b, v1.8b, v2.8b ; n=4
+cmeq v24.8b, v1.8b, v2.8b ; n=4
+cmeq v0.8b, v1.8b, #0 ; n=4
+cmeq v24.8b, v1.8b, #0 ; n=4
+cmge v0.16b, v1.16b, v2.16b ; n=4
+cmge v24.16b, v1.16b, v2.16b ; n=4
+cmge v0.16b, v1.16b, #0 ; n=4
+cmge v24.16b, v1.16b, #0 ; n=4
+cmge d0, d1, d2 ; n=4
+cmge d24, d1, d2 ; n=4
+cmge d0, d1, #0 ; n=4
+cmge d24, d1, #0 ; n=4
+cmge v0.2s, v1.2s, v2.2s ; n=4
+cmge v24.2s, v1.2s, v2.2s ; n=4
+cmge v0.2s, v1.2s, #0 ; n=4
+cmge v24.2s, v1.2s, #0 ; n=4
+cmge v0.2d, v1.2d, v2.2d ; n=4
+cmge v24.2d, v1.2d, v2.2d ; n=4
+cmge v0.2d, v1.2d, #0 ; n=4
+cmge v24.2d, v1.2d, #0 ; n=4
+cmge v0.4h, v1.4h, v2.4h ; n=4
+cmge v24.4h, v1.4h, v2.4h ; n=4
+cmge v0.4h, v1.4h, #0 ; n=4
+cmge v24.4h, v1.4h, #0 ; n=4
+cmge v0.4s, v1.4s, v2.4s ; n=4
+cmge v24.4s, v1.4s, v2.4s ; n=4
+cmge v0.4s, v1.4s, #0 ; n=4
+cmge v24.4s, v1.4s, #0 ; n=4
+cmge v0.8h, v1.8h, v2.8h ; n=4
+cmge v24.8h, v1.8h, v2.8h ; n=4
+cmge v0.8h, v1.8h, #0 ; n=4
+cmge v24.8h, v1.8h, #0 ; n=4
+cmge v0.8b, v1.8b, v2.8b ; n=4
+cmge v24.8b, v1.8b, v2.8b ; n=4
+cmge v0.8b, v1.8b, #0 ; n=4
+cmge v24.8b, v1.8b, #0 ; n=4
+cmgt v0.16b, v1.16b, v2.16b ; n=4
+cmgt v24.16b, v1.16b, v2.16b ; n=4
+cmgt v0.16b, v1.16b, #0 ; n=4
+cmgt v24.16b, v1.16b, #0 ; n=4
+cmgt d0, d1, #0 ; n=4
+cmgt d24, d1, #0 ; n=4
+cmgt v0.2s, v1.2s, v2.2s ; n=4
+cmgt v24.2s, v1.2s, v2.2s ; n=4
+cmgt v0.2s, v1.2s, #0 ; n=4
+cmgt v24.2s, v1.2s, #0 ; n=4
+cmgt v0.2d, v1.2d, v2.2d ; n=4
+cmgt v24.2d, v1.2d, v2.2d ; n=4
+cmgt v0.2d, v1.2d, #0 ; n=4
+cmgt v24.2d, v1.2d, #0 ; n=4
+cmgt v0.4h, v1.4h, v2.4h ; n=4
+cmgt v24.4h, v1.4h, v2.4h ; n=4
+cmgt v0.4h, v1.4h, #0 ; n=4
+cmgt v24.4h, v1.4h, #0 ; n=4
+cmgt v0.4s, v1.4s, v2.4s ; n=4
+cmgt v24.4s, v1.4s, v2.4s ; n=4
+cmgt v0.4s, v1.4s, #0 ; n=4
+cmgt v24.4s, v1.4s, #0 ; n=4
+cmgt v0.8h, v1.8h, #0 ; n=4
+cmgt v24.8h, v1.8h, #0 ; n=4
+cmgt v0.8b, v1.8b, v2.8b ; n=4
+cmgt v24.8b, v1.8b, v2.8b ; n=4
+cmgt v0.8b, v1.8b, #0 ; n=4
+cmgt v24.8b, v1.8b, #0 ; n=4
+cmhi d0, d1, d2 ; n=4
+cmhi d24, d1, d2 ; n=4
+cmhi v0.2s, v1.2s, v2.2s ; n=4
+cmhi v24.2s, v1.2s, v2.2s ; n=4
+cmhi v0.2d, v1.2d, v2.2d ; n=4
+cmhi v24.2d, v1.2d, v2.2d ; n=4
+cmhi v0.4h, v1.4h, v2.4h ; n=4
+cmhi v24.4h, v1.4h, v2.4h ; n=4
+cmhi v0.4s, v1.4s, v2.4s ; n=4
+cmhi v24.4s, v1.4s, v2.4s ; n=4
+cmhi v0.8h, v1.8h, v2.8h ; n=4
+cmhi v24.8h, v1.8h, v2.8h ; n=4
+cmhi v0.8b, v1.8b, v2.8b ; n=4
+cmhi v24.8b, v1.8b, v2.8b ; n=4
+cmhs v0.16b, v1.16b, v2.16b ; n=4
+cmhs v24.16b, v1.16b, v2.16b ; n=4
+cmhs d0, d1, d2 ; n=4
+cmhs d24, d1, d2 ; n=4
+cmhs v0.2s, v1.2s, v2.2s ; n=4
+cmhs v24.2s, v1.2s, v2.2s ; n=4
+cmhs v0.2d, v1.2d, v2.2d ; n=4
+cmhs v24.2d, v1.2d, v2.2d ; n=4
+cmhs v0.4h, v1.4h, v2.4h ; n=4
+cmhs v24.4h, v1.4h, v2.4h ; n=4
+cmhs v0.4s, v1.4s, v2.4s ; n=4
+cmhs v24.4s, v1.4s, v2.4s ; n=4
+cmhs v0.8h, v1.8h, v2.8h ; n=4
+cmhs v24.8h, v1.8h, v2.8h ; n=4
+cmhs v0.8b, v1.8b, v2.8b ; n=4
+cmhs v24.8b, v1.8b, v2.8b ; n=4
+cmle v0.16b, v1.16b, #0 ; n=4
+cmle v24.16b, v1.16b, #0 ; n=4
+cmle v0.2s, v1.2s, #0 ; n=4
+cmle v24.2s, v1.2s, #0 ; n=4
+cmle v0.2d, v1.2d, #0 ; n=4
+cmle v24.2d, v1.2d, #0 ; n=4
+cmle v0.4h, v1.4h, #0 ; n=4
+cmle v24.4h, v1.4h, #0 ; n=4
+cmle v0.4s, v1.4s, #0 ; n=4
+cmle v24.4s, v1.4s, #0 ; n=4
+cmle v0.8h, v1.8h, #0 ; n=4
+cmle v24.8h, v1.8h, #0 ; n=4
+cmle v0.8b, v1.8b, #0 ; n=4
+cmle v24.8b, v1.8b, #0 ; n=4
+cmlt v0.16b, v1.16b, #0 ; n=4
+cmlt v24.16b, v1.16b, #0 ; n=4
+cmlt d0, d1, #0 ; n=4
+cmlt d24, d1, #0 ; n=4
+cmlt v0.2s, v1.2s, #0 ; n=4
+cmlt v24.2s, v1.2s, #0 ; n=4
+cmlt v0.2d, v1.2d, #0 ; n=4
+cmlt v24.2d, v1.2d, #0 ; n=4
+cmlt v0.4h, v1.4h, #0 ; n=4
+cmlt v24.4h, v1.4h, #0 ; n=4
+cmlt v0.4s, v1.4s, #0 ; n=4
+cmlt v24.4s, v1.4s, #0 ; n=4
+cmlt v0.8h, v1.8h, #0 ; n=4
+cmlt v24.8h, v1.8h, #0 ; n=4
+cmlt v0.8b, v1.8b, #0 ; n=4
+cmlt v24.8b, v1.8b, #0 ; n=4
+cmtst v0.16b, v1.16b, v2.16b ; n=4
+cmtst v24.16b, v1.16b, v2.16b ; n=4
+cmtst d0, d1, d2 ; n=4
+cmtst d24, d1, d2 ; n=4
+cmtst v0.2s, v1.2s, v2.2s ; n=4
+cmtst v24.2s, v1.2s, v2.2s ; n=4
+cmtst v0.2d, v1.2d, v2.2d ; n=4
+cmtst v24.2d, v1.2d, v2.2d ; n=4
+cmtst v0.4h, v1.4h, v2.4h ; n=4
+cmtst v24.4h, v1.4h, v2.4h ; n=4
+cmtst v0.8h, v1.8h, v2.8h ; n=4
+cmtst v24.8h, v1.8h, v2.8h ; n=4
+cmtst v0.8b, v1.8b, v2.8b ; n=4
+cmtst v24.8b, v1.8b, v2.8b ; n=4
+cnt v0.8b, v1.8b ; n=4
+cnt v24.8b, v1.8b ; n=4
+mov h0, v1.h[0] ; n=4
+mov h24, v1.h[0] ; n=4
+mov s0, v1.s[0] ; n=4
+mov s24, v1.s[3] ; n=4
+dup v0.16b, w1 ; n=4
+dup v24.16b, w1 ; n=4
+dup v0.2s, w1 ; n=4
+dup v24.2s, w1 ; n=4
+dup v0.2s, v1.s[0] ; n=4
+dup v24.2s, v1.s[3] ; n=4
+dup v0.2d, v1.d[0] ; n=4
+dup v24.2d, v1.d[0] ; n=4
+dup v0.4h, w1 ; n=4
+dup v24.4h, w1 ; n=4
+dup v0.4h, v1.h[0] ; n=4
+dup v24.4h, v1.h[0] ; n=4
+dup v0.4s, v1.s[1] ; n=4
+dup v24.4s, v1.s[0] ; n=4
+dup v0.8h, w1 ; n=4
+dup v24.8h, w1 ; n=4
+dup v0.8h, v1.h[0] ; n=4
+dup v24.8h, v1.h[0] ; n=4
+dup v0.8b, w1 ; n=4
+dup v24.8b, w1 ; n=4
+dup v0.8b, v1.b[6] ; n=4
+dup v24.8b, v1.b[2] ; n=4
+eor v0.8b, v1.8b, v2.8b ; n=4
+eor v24.8b, v1.8b, v2.8b ; n=4
+fabs v0.2s, v1.2s ; n=4
+fabs v24.2s, v1.2s ; n=4 fpcr=03c00000
+fabs v0.2d, v1.2d ; n=4
+fabs v24.2d, v1.2d ; n=4 fpcr=03c00000
+fcmeq v0.2s, v1.2s, #0.0 ; n=4
+fcmeq v24.2s, v1.2s, #0.0 ; n=4 fpcr=03c00000
+fcmeq v0.4s, v1.4s, #0.0 ; n=4
+fcmeq v24.4s, v1.4s, #0.0 ; n=4 fpcr=03c00000
+fcmge v0.2s, v1.2s, #0.0 ; n=4
+fcmge v24.2s, v1.2s, #0.0 ; n=4 fpcr=03c00000
+fcmle v0.2s, v1.2s, #0.0 ; n=4
+fcmle v24.2s, v1.2s, #0.0 ; n=4 fpcr=03c00000
+fcmle v0.4s, v1.4s, #0.0 ; n=4
+fcmle v24.4s, v1.4s, #0.0 ; n=4 fpcr=03c00000
+fcmlt v0.2s, v1.2s, #0.0 ; n=4
+fcmlt v24.2s, v1.2s, #0.0 ; n=4 fpcr=03c00000
+fcvtau v0.2s, v1.2s ; n=4
+fcvtau v24.2s, v1.2s ; n=4 fpcr=03c00000
+fcvtau v0.2d, v1.2d ; n=4
+fcvtau v24.2d, v1.2d ; n=4 fpcr=03c00000
+fcvtau v0.4s, v1.4s ; n=4
+fcvtau v24.4s, v1.4s ; n=4 fpcr=03c00000
+fcvtl v0.4s, v1.4h ; n=4
+fcvtl v24.4s, v1.4h ; n=4 fpcr=03c00000
+fcvtms v0.2d, v1.2d ; n=4
+fcvtms v24.2d, v1.2d ; n=4 fpcr=03c00000
+fcvtns v0.2d, v1.2d ; n=4
+fcvtns v24.2d, v1.2d ; n=4 fpcr=03c00000
+fcvtns v0.4s, v1.4s ; n=4
+fcvtns v24.4s, v1.4s ; n=4 fpcr=03c00000
+fcvtn v0.4h, v1.4s ; n=4
+fcvtn v24.4h, v1.4s ; n=4 fpcr=03c00000
+fcvtn2 v0.8h, v1.4s ; n=4
+fcvtn2 v24.8h, v1.4s ; n=4 fpcr=03c00000
+fcvtps v0.2d, v1.2d ; n=4
+fcvtps v24.2d, v1.2d ; n=4 fpcr=03c00000
+fcvtps v0.4s, v1.4s ; n=4
+fcvtps v24.4s, v1.4s ; n=4 fpcr=03c00000
+fcvtpu v0.4s, v1.4s ; n=4
+fcvtpu v24.4s, v1.4s ; n=4 fpcr=03c00000
+fcvtzs v0.2d, v1.2d ; n=4
+fcvtzs v24.2d, v1.2d ; n=4 fpcr=03c00000
+fcvtzu v0.2s, v1.2s ; n=4
+fcvtzu v24.2s, v1.2s ; n=4 fpcr=03c00000
+fminp d0, v1.2d ; n=4
+fminp d24, v1.2d ; n=4 fpcr=03c00000
+fmov v0.2s, #0.13281250 ; n=4
+fmov v24.2s, #0.13281250 ; n=4 fpcr=03c00000
+frecpe v0.2s, v1.2s ; n=4
+frecpe v24.2s, v1.2s ; n=4 fpcr=03c00000
+frecpe v0.2d, v1.2d ; n=4
+frecpe v24.2d, v1.2d ; n=4 fpcr=03c00000
+frinti v0.2s, v1.2s ; n=4
+frinti v24.2s, v1.2s ; n=4 fpcr=03c00000
+frintm v0.2d, v1.2d ; n=4
+frintm v24.2d, v1.2d ; n=4 fpcr=03c00000
+frintn v0.4s, v1.4s ; n=4
+frintn v24.4s, v1.4s ; n=4 fpcr=03c00000
+frintp v0.2s, v1.2s ; n=4
+frintp v24.2s, v1.2s ; n=4 fpcr=03c00000
+frintp v0.2d, v1.2d ; n=4
+frintp v24.2d, v1.2d ; n=4 fpcr=03c00000
+frintx v0.2d, v1.2d ; n=4
+frintx v24.2d, v1.2d ; n=4 fpcr=03c00000
+frintx v0.4s, v1.4s ; n=4
+frintx v24.4s, v1.4s ; n=4 fpcr=03c00000
+frintz v0.2s, v1.2s ; n=4
+frintz v24.2s, v1.2s ; n=4 fpcr=03c00000
+frintz v0.4s, v1.4s ; n=4
+frintz v24.4s, v1.4s ; n=4 fpcr=03c00000
+frsqrte v0.2s, v1.2s ; n=4
+frsqrte v24.2s, v1.2s ; n=4 fpcr=03c00000
+frsqrte v0.2d, v1.2d ; n=4
+frsqrte v24.2d, v1.2d ; n=4 fpcr=03c00000
+mov v0.h[0], w1 ; n=4
+mov v24.h[0], w1 ; n=4
+mov v0.s[0], v1.s[0] ; n=4
+mov v24.s[0], v1.s[0] ; n=4
+mov v0.d[1], x1 ; n=4
+mov v24.d[1], x1 ; n=4
+mov v0.d[0], v1.d[0] ; n=4
+mov v24.d[0], v1.d[0] ; n=4
+mov v0.b[0], w1 ; n=4
+mov v24.b[14], w1 ; n=4
+mov v0.b[12], v1.b[1] ; n=4
+mov v24.b[8], v1.b[1] ; n=4
+ld1 { v0.16b, v1.16b, v2.16b, v3.16b }, [x1] ; addr=x1 n=4
+ld1 { v24.16b, v25.16b, v26.16b, v27.16b }, [x1] ; addr=x1 n=4
+ld1 { v0.16b, v1.16b, v2.16b, v3.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.16b, v25.16b, v26.16b, v27.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.1d, v1.1d, v2.1d, v3.1d }, [x1] ; addr=x1 n=4
+ld1 { v24.1d, v25.1d, v26.1d, v27.1d }, [x1] ; addr=x1 n=4
+ld1 { v0.1d, v1.1d, v2.1d, v3.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.1d, v25.1d, v26.1d, v27.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.2d, v1.2d, v2.2d, v3.2d }, [x1] ; addr=x1 n=4
+ld1 { v24.2d, v25.2d, v26.2d, v27.2d }, [x1] ; addr=x1 n=4
+ld1 { v0.2d, v1.2d, v2.2d, v3.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.2d, v25.2d, v26.2d, v27.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.2s, v1.2s, v2.2s, v3.2s }, [x1] ; addr=x1 n=4
+ld1 { v24.2s, v25.2s, v26.2s, v27.2s }, [x1] ; addr=x1 n=4
+ld1 { v0.2s, v1.2s, v2.2s, v3.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.2s, v25.2s, v26.2s, v27.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.4h, v1.4h, v2.4h, v3.4h }, [x1] ; addr=x1 n=4
+ld1 { v24.4h, v25.4h, v26.4h, v27.4h }, [x1] ; addr=x1 n=4
+ld1 { v0.4h, v1.4h, v2.4h, v3.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.4h, v25.4h, v26.4h, v27.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.4s, v1.4s, v2.4s, v3.4s }, [x1] ; addr=x1 n=4
+ld1 { v24.4s, v25.4s, v26.4s, v27.4s }, [x1] ; addr=x1 n=4
+ld1 { v0.4s, v1.4s, v2.4s, v3.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.4s, v25.4s, v26.4s, v27.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.8b, v1.8b, v2.8b, v3.8b }, [x1] ; addr=x1 n=4
+ld1 { v24.8b, v25.8b, v26.8b, v27.8b }, [x1] ; addr=x1 n=4
+ld1 { v0.8b, v1.8b, v2.8b, v3.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.8b, v25.8b, v26.8b, v27.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.8h, v1.8h, v2.8h, v3.8h }, [x1] ; addr=x1 n=4
+ld1 { v24.8h, v25.8h, v26.8h, v27.8h }, [x1] ; addr=x1 n=4
+ld1 { v0.8h, v1.8h, v2.8h, v3.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.8h, v25.8h, v26.8h, v27.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.1d }, [x1] ; addr=x1 n=4
+ld1 { v24.1d }, [x1] ; addr=x1 n=4
+ld1 { v0.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.2d }, [x1] ; addr=x1 n=4
+ld1 { v24.2d }, [x1] ; addr=x1 n=4
+ld1 { v0.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.2s }, [x1] ; addr=x1 n=4
+ld1 { v24.2s }, [x1] ; addr=x1 n=4
+ld1 { v0.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.4h }, [x1] ; addr=x1 n=4
+ld1 { v24.4h }, [x1] ; addr=x1 n=4
+ld1 { v0.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.4s }, [x1] ; addr=x1 n=4
+ld1 { v24.4s }, [x1] ; addr=x1 n=4
+ld1 { v0.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.8b }, [x1] ; addr=x1 n=4
+ld1 { v24.8b }, [x1] ; addr=x1 n=4
+ld1 { v0.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.8h }, [x1] ; addr=x1 n=4
+ld1 { v24.8h }, [x1] ; addr=x1 n=4
+ld1 { v0.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v0.16b }, [x1] ; addr=x1 n=4
+ld1r { v24.16b }, [x1] ; addr=x1 n=4
+ld1r { v0.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v24.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v0.1d }, [x1] ; addr=x1 n=4
+ld1r { v24.1d }, [x1] ; addr=x1 n=4
+ld1r { v0.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v24.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v0.2d }, [x1] ; addr=x1 n=4
+ld1r { v24.2d }, [x1] ; addr=x1 n=4
+ld1r { v0.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v24.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v0.2s }, [x1] ; addr=x1 n=4
+ld1r { v24.2s }, [x1] ; addr=x1 n=4
+ld1r { v0.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v24.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v0.4h }, [x1] ; addr=x1 n=4
+ld1r { v24.4h }, [x1] ; addr=x1 n=4
+ld1r { v0.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v24.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v0.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v24.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v0.8b }, [x1] ; addr=x1 n=4
+ld1r { v24.8b }, [x1] ; addr=x1 n=4
+ld1r { v0.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v24.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v0.8h }, [x1] ; addr=x1 n=4
+ld1r { v24.8h }, [x1] ; addr=x1 n=4
+ld1r { v0.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1r { v24.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.16b, v1.16b, v2.16b }, [x1] ; addr=x1 n=4
+ld1 { v24.16b, v25.16b, v26.16b }, [x1] ; addr=x1 n=4
+ld1 { v0.16b, v1.16b, v2.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.16b, v25.16b, v26.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.1d, v1.1d, v2.1d }, [x1] ; addr=x1 n=4
+ld1 { v24.1d, v25.1d, v26.1d }, [x1] ; addr=x1 n=4
+ld1 { v0.1d, v1.1d, v2.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.1d, v25.1d, v26.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.2d, v1.2d, v2.2d }, [x1] ; addr=x1 n=4
+ld1 { v24.2d, v25.2d, v26.2d }, [x1] ; addr=x1 n=4
+ld1 { v0.2d, v1.2d, v2.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.2d, v25.2d, v26.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.2s, v1.2s, v2.2s }, [x1] ; addr=x1 n=4
+ld1 { v24.2s, v25.2s, v26.2s }, [x1] ; addr=x1 n=4
+ld1 { v0.2s, v1.2s, v2.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.2s, v25.2s, v26.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.4h, v1.4h, v2.4h }, [x1] ; addr=x1 n=4
+ld1 { v24.4h, v25.4h, v26.4h }, [x1] ; addr=x1 n=4
+ld1 { v0.4h, v1.4h, v2.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.4h, v25.4h, v26.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.4s, v1.4s, v2.4s }, [x1] ; addr=x1 n=4
+ld1 { v24.4s, v25.4s, v26.4s }, [x1] ; addr=x1 n=4
+ld1 { v0.4s, v1.4s, v2.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.4s, v25.4s, v26.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.8b, v1.8b, v2.8b }, [x1] ; addr=x1 n=4
+ld1 { v24.8b, v25.8b, v26.8b }, [x1] ; addr=x1 n=4
+ld1 { v0.8b, v1.8b, v2.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.8b, v25.8b, v26.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.8h, v1.8h, v2.8h }, [x1] ; addr=x1 n=4
+ld1 { v24.8h, v25.8h, v26.8h }, [x1] ; addr=x1 n=4
+ld1 { v0.8h, v1.8h, v2.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.8h, v25.8h, v26.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.16b, v1.16b }, [x1] ; addr=x1 n=4
+ld1 { v24.16b, v25.16b }, [x1] ; addr=x1 n=4
+ld1 { v0.16b, v1.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.16b, v25.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.1d, v1.1d }, [x1] ; addr=x1 n=4
+ld1 { v24.1d, v25.1d }, [x1] ; addr=x1 n=4
+ld1 { v0.1d, v1.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.1d, v25.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.2d, v1.2d }, [x1] ; addr=x1 n=4
+ld1 { v24.2d, v25.2d }, [x1] ; addr=x1 n=4
+ld1 { v0.2d, v1.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.2d, v25.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.2s, v1.2s }, [x1] ; addr=x1 n=4
+ld1 { v24.2s, v25.2s }, [x1] ; addr=x1 n=4
+ld1 { v0.2s, v1.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.2s, v25.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.4h, v1.4h }, [x1] ; addr=x1 n=4
+ld1 { v24.4h, v25.4h }, [x1] ; addr=x1 n=4
+ld1 { v0.4h, v1.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.4h, v25.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.4s, v1.4s }, [x1] ; addr=x1 n=4
+ld1 { v24.4s, v25.4s }, [x1] ; addr=x1 n=4
+ld1 { v0.4s, v1.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.4s, v25.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.8b, v1.8b }, [x1] ; addr=x1 n=4
+ld1 { v24.8b, v25.8b }, [x1] ; addr=x1 n=4
+ld1 { v0.8b, v1.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.8b, v25.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.8h, v1.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.8h, v25.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.h }[2], [x1] ; addr=x1 n=4
+ld1 { v24.h }[7], [x1] ; addr=x1 n=4
+ld1 { v0.h }[7], [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.h }[6], [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.s }[1], [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.s }[3], [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.d }[1], [x1] ; addr=x1 n=4
+ld1 { v24.d }[1], [x1] ; addr=x1 n=4
+ld1 { v0.d }[1], [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.d }[0], [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v0.b }[11], [x1] ; addr=x1 n=4
+ld1 { v24.b }[11], [x1] ; addr=x1 n=4
+ld1 { v0.b }[11], [x1], x2 ; addr=x1 small=x2 n=4
+ld1 { v24.b }[3], [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v0.16b, v1.16b }, [x1] ; addr=x1 n=4
+ld2r { v24.16b, v25.16b }, [x1] ; addr=x1 n=4
+ld2r { v0.16b, v1.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v24.16b, v25.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v0.1d, v1.1d }, [x1] ; addr=x1 n=4
+ld2r { v24.1d, v25.1d }, [x1] ; addr=x1 n=4
+ld2r { v0.1d, v1.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v24.1d, v25.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v0.2d, v1.2d }, [x1] ; addr=x1 n=4
+ld2r { v24.2d, v25.2d }, [x1] ; addr=x1 n=4
+ld2r { v0.2d, v1.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v24.2d, v25.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v0.2s, v1.2s }, [x1] ; addr=x1 n=4
+ld2r { v24.2s, v25.2s }, [x1] ; addr=x1 n=4
+ld2r { v0.2s, v1.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v24.2s, v25.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v0.4h, v1.4h }, [x1] ; addr=x1 n=4
+ld2r { v24.4h, v25.4h }, [x1] ; addr=x1 n=4
+ld2r { v0.4h, v1.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v24.4h, v25.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v0.4s, v1.4s }, [x1] ; addr=x1 n=4
+ld2r { v24.4s, v25.4s }, [x1] ; addr=x1 n=4
+ld2r { v0.4s, v1.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v24.4s, v25.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v0.8b, v1.8b }, [x1] ; addr=x1 n=4
+ld2r { v24.8b, v25.8b }, [x1] ; addr=x1 n=4
+ld2r { v0.8b, v1.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v24.8b, v25.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v0.8h, v1.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2r { v24.8h, v25.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v0.16b, v1.16b }, [x1] ; addr=x1 n=4
+ld2 { v24.16b, v25.16b }, [x1] ; addr=x1 n=4
+ld2 { v0.16b, v1.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v24.16b, v25.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v0.2d, v1.2d }, [x1] ; addr=x1 n=4
+ld2 { v24.2d, v25.2d }, [x1] ; addr=x1 n=4
+ld2 { v0.2d, v1.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v24.2d, v25.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v0.2s, v1.2s }, [x1] ; addr=x1 n=4
+ld2 { v24.2s, v25.2s }, [x1] ; addr=x1 n=4
+ld2 { v0.2s, v1.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v24.2s, v25.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v0.4h, v1.4h }, [x1] ; addr=x1 n=4
+ld2 { v24.4h, v25.4h }, [x1] ; addr=x1 n=4
+ld2 { v0.4h, v1.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v24.4h, v25.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v0.4s, v1.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v24.4s, v25.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v0.8b, v1.8b }, [x1] ; addr=x1 n=4
+ld2 { v24.8b, v25.8b }, [x1] ; addr=x1 n=4
+ld2 { v0.8b, v1.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v24.8b, v25.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v0.8h, v1.8h }, [x1] ; addr=x1 n=4
+ld2 { v24.8h, v25.8h }, [x1] ; addr=x1 n=4
+ld2 { v0.8h, v1.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v24.8h, v25.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v0.h, v1.h }[2], [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v24.h, v25.h }[7], [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v0.s, v1.s }[2], [x1] ; addr=x1 n=4
+ld2 { v24.s, v25.s }[1], [x1] ; addr=x1 n=4
+ld2 { v0.s, v1.s }[1], [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v24.s, v25.s }[1], [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v0.d, v1.d }[1], [x1] ; addr=x1 n=4
+ld2 { v24.d, v25.d }[1], [x1] ; addr=x1 n=4
+ld2 { v0.d, v1.d }[1], [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v24.d, v25.d }[1], [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v0.b, v1.b }[11], [x1] ; addr=x1 n=4
+ld2 { v24.b, v25.b }[11], [x1] ; addr=x1 n=4
+ld2 { v0.b, v1.b }[11], [x1], x2 ; addr=x1 small=x2 n=4
+ld2 { v24.b, v25.b }[11], [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v0.16b, v1.16b, v2.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v24.16b, v25.16b, v26.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v0.1d, v1.1d, v2.1d }, [x1] ; addr=x1 n=4
+ld3r { v24.1d, v25.1d, v26.1d }, [x1] ; addr=x1 n=4
+ld3r { v0.1d, v1.1d, v2.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v24.1d, v25.1d, v26.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v0.2d, v1.2d, v2.2d }, [x1] ; addr=x1 n=4
+ld3r { v24.2d, v25.2d, v26.2d }, [x1] ; addr=x1 n=4
+ld3r { v0.2d, v1.2d, v2.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v24.2d, v25.2d, v26.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v0.2s, v1.2s, v2.2s }, [x1] ; addr=x1 n=4
+ld3r { v24.2s, v25.2s, v26.2s }, [x1] ; addr=x1 n=4
+ld3r { v0.2s, v1.2s, v2.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v24.2s, v25.2s, v26.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v0.4h, v1.4h, v2.4h }, [x1] ; addr=x1 n=4
+ld3r { v24.4h, v25.4h, v26.4h }, [x1] ; addr=x1 n=4
+ld3r { v0.4h, v1.4h, v2.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v24.4h, v25.4h, v26.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v0.4s, v1.4s, v2.4s }, [x1] ; addr=x1 n=4
+ld3r { v24.4s, v25.4s, v26.4s }, [x1] ; addr=x1 n=4
+ld3r { v0.4s, v1.4s, v2.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v24.4s, v25.4s, v26.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v0.8b, v1.8b, v2.8b }, [x1] ; addr=x1 n=4
+ld3r { v24.8b, v25.8b, v26.8b }, [x1] ; addr=x1 n=4
+ld3r { v0.8b, v1.8b, v2.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v24.8b, v25.8b, v26.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v0.8h, v1.8h, v2.8h }, [x1] ; addr=x1 n=4
+ld3r { v24.8h, v25.8h, v26.8h }, [x1] ; addr=x1 n=4
+ld3r { v0.8h, v1.8h, v2.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3r { v24.8h, v25.8h, v26.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v0.16b, v1.16b, v2.16b }, [x1] ; addr=x1 n=4
+ld3 { v24.16b, v25.16b, v26.16b }, [x1] ; addr=x1 n=4
+ld3 { v0.16b, v1.16b, v2.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v24.16b, v25.16b, v26.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v0.2d, v1.2d, v2.2d }, [x1] ; addr=x1 n=4
+ld3 { v24.2d, v25.2d, v26.2d }, [x1] ; addr=x1 n=4
+ld3 { v0.2d, v1.2d, v2.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v24.2d, v25.2d, v26.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v0.2s, v1.2s, v2.2s }, [x1] ; addr=x1 n=4
+ld3 { v24.2s, v25.2s, v26.2s }, [x1] ; addr=x1 n=4
+ld3 { v0.2s, v1.2s, v2.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v24.2s, v25.2s, v26.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v0.4h, v1.4h, v2.4h }, [x1] ; addr=x1 n=4
+ld3 { v24.4h, v25.4h, v26.4h }, [x1] ; addr=x1 n=4
+ld3 { v0.4h, v1.4h, v2.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v24.4h, v25.4h, v26.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v0.4s, v1.4s, v2.4s }, [x1] ; addr=x1 n=4
+ld3 { v24.4s, v25.4s, v26.4s }, [x1] ; addr=x1 n=4
+ld3 { v0.4s, v1.4s, v2.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v24.4s, v25.4s, v26.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v0.8b, v1.8b, v2.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v24.8b, v25.8b, v26.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v0.8h, v1.8h, v2.8h }, [x1] ; addr=x1 n=4
+ld3 { v24.8h, v25.8h, v26.8h }, [x1] ; addr=x1 n=4
+ld3 { v0.8h, v1.8h, v2.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v24.8h, v25.8h, v26.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v0.h, v1.h, v2.h }[2], [x1] ; addr=x1 n=4
+ld3 { v24.h, v25.h, v26.h }[1], [x1] ; addr=x1 n=4
+ld3 { v0.h, v1.h, v2.h }[1], [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v24.h, v25.h, v26.h }[6], [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v0.s, v1.s, v2.s }[1], [x1] ; addr=x1 n=4
+ld3 { v24.s, v25.s, v26.s }[3], [x1] ; addr=x1 n=4
+ld3 { v0.s, v1.s, v2.s }[3], [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v24.s, v25.s, v26.s }[0], [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v0.d, v1.d, v2.d }[1], [x1] ; addr=x1 n=4
+ld3 { v24.d, v25.d, v26.d }[0], [x1] ; addr=x1 n=4
+ld3 { v0.d, v1.d, v2.d }[0], [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v24.d, v25.d, v26.d }[0], [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v0.b, v1.b, v2.b }[8], [x1] ; addr=x1 n=4
+ld3 { v24.b, v25.b, v26.b }[3], [x1] ; addr=x1 n=4
+ld3 { v0.b, v1.b, v2.b }[3], [x1], x2 ; addr=x1 small=x2 n=4
+ld3 { v24.b, v25.b, v26.b }[2], [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v0.16b, v1.16b, v2.16b, v3.16b }, [x1] ; addr=x1 n=4
+ld4 { v24.16b, v25.16b, v26.16b, v27.16b }, [x1] ; addr=x1 n=4
+ld4 { v0.16b, v1.16b, v2.16b, v3.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v24.16b, v25.16b, v26.16b, v27.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v0.2d, v1.2d, v2.2d, v3.2d }, [x1] ; addr=x1 n=4
+ld4 { v24.2d, v25.2d, v26.2d, v27.2d }, [x1] ; addr=x1 n=4
+ld4 { v0.2s, v1.2s, v2.2s, v3.2s }, [x1] ; addr=x1 n=4
+ld4 { v24.2s, v25.2s, v26.2s, v27.2s }, [x1] ; addr=x1 n=4
+ld4 { v0.2s, v1.2s, v2.2s, v3.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v24.2s, v25.2s, v26.2s, v27.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v0.4h, v1.4h, v2.4h, v3.4h }, [x1] ; addr=x1 n=4
+ld4 { v24.4h, v25.4h, v26.4h, v27.4h }, [x1] ; addr=x1 n=4
+ld4 { v0.4h, v1.4h, v2.4h, v3.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v24.4h, v25.4h, v26.4h, v27.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v0.4s, v1.4s, v2.4s, v3.4s }, [x1] ; addr=x1 n=4
+ld4 { v24.4s, v25.4s, v26.4s, v27.4s }, [x1] ; addr=x1 n=4
+ld4 { v0.4s, v1.4s, v2.4s, v3.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v24.4s, v25.4s, v26.4s, v27.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v0.8b, v1.8b, v2.8b, v3.8b }, [x1] ; addr=x1 n=4
+ld4 { v24.8b, v25.8b, v26.8b, v27.8b }, [x1] ; addr=x1 n=4
+ld4 { v0.8b, v1.8b, v2.8b, v3.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v24.8b, v25.8b, v26.8b, v27.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v0.8h, v1.8h, v2.8h, v3.8h }, [x1] ; addr=x1 n=4
+ld4 { v24.8h, v25.8h, v26.8h, v27.8h }, [x1] ; addr=x1 n=4
+ld4 { v0.8h, v1.8h, v2.8h, v3.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v24.8h, v25.8h, v26.8h, v27.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v0.16b, v1.16b, v2.16b, v3.16b }, [x1] ; addr=x1 n=4
+ld4r { v24.16b, v25.16b, v26.16b, v27.16b }, [x1] ; addr=x1 n=4
+ld4r { v0.16b, v1.16b, v2.16b, v3.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v24.16b, v25.16b, v26.16b, v27.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v0.1d, v1.1d, v2.1d, v3.1d }, [x1] ; addr=x1 n=4
+ld4r { v24.1d, v25.1d, v26.1d, v27.1d }, [x1] ; addr=x1 n=4
+ld4r { v0.1d, v1.1d, v2.1d, v3.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v24.1d, v25.1d, v26.1d, v27.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v0.2d, v1.2d, v2.2d, v3.2d }, [x1] ; addr=x1 n=4
+ld4r { v24.2d, v25.2d, v26.2d, v27.2d }, [x1] ; addr=x1 n=4
+ld4r { v0.2s, v1.2s, v2.2s, v3.2s }, [x1] ; addr=x1 n=4
+ld4r { v24.2s, v25.2s, v26.2s, v27.2s }, [x1] ; addr=x1 n=4
+ld4r { v0.2s, v1.2s, v2.2s, v3.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v24.2s, v25.2s, v26.2s, v27.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v0.4h, v1.4h, v2.4h, v3.4h }, [x1] ; addr=x1 n=4
+ld4r { v24.4h, v25.4h, v26.4h, v27.4h }, [x1] ; addr=x1 n=4
+ld4r { v0.4h, v1.4h, v2.4h, v3.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v24.4h, v25.4h, v26.4h, v27.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v0.4s, v1.4s, v2.4s, v3.4s }, [x1] ; addr=x1 n=4
+ld4r { v24.4s, v25.4s, v26.4s, v27.4s }, [x1] ; addr=x1 n=4
+ld4r { v0.4s, v1.4s, v2.4s, v3.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v24.4s, v25.4s, v26.4s, v27.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v0.8b, v1.8b, v2.8b, v3.8b }, [x1] ; addr=x1 n=4
+ld4r { v24.8b, v25.8b, v26.8b, v27.8b }, [x1] ; addr=x1 n=4
+ld4r { v0.8b, v1.8b, v2.8b, v3.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v24.8b, v25.8b, v26.8b, v27.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v0.8h, v1.8h, v2.8h, v3.8h }, [x1] ; addr=x1 n=4
+ld4r { v24.8h, v25.8h, v26.8h, v27.8h }, [x1] ; addr=x1 n=4
+ld4r { v0.8h, v1.8h, v2.8h, v3.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4r { v24.8h, v25.8h, v26.8h, v27.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v0.h, v1.h, v2.h, v3.h }[3], [x1] ; addr=x1 n=4
+ld4 { v24.h, v25.h, v26.h, v27.h }[2], [x1] ; addr=x1 n=4
+ld4 { v0.h, v1.h, v2.h, v3.h }[2], [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v24.h, v25.h, v26.h, v27.h }[7], [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v0.s, v1.s, v2.s, v3.s }[1], [x1] ; addr=x1 n=4
+ld4 { v24.s, v25.s, v26.s, v27.s }[1], [x1] ; addr=x1 n=4
+ld4 { v0.s, v1.s, v2.s, v3.s }[1], [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v24.s, v25.s, v26.s, v27.s }[1], [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v0.d, v1.d, v2.d, v3.d }[1], [x1] ; addr=x1 n=4
+ld4 { v24.d, v25.d, v26.d, v27.d }[1], [x1] ; addr=x1 n=4
+ld4 { v0.d, v1.d, v2.d, v3.d }[1], [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v24.d, v25.d, v26.d, v27.d }[1], [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v0.b, v1.b, v2.b, v3.b }[6], [x1] ; addr=x1 n=4
+ld4 { v24.b, v25.b, v26.b, v27.b }[8], [x1] ; addr=x1 n=4
+ld4 { v0.b, v1.b, v2.b, v3.b }[8], [x1], x2 ; addr=x1 small=x2 n=4
+ld4 { v24.b, v25.b, v26.b, v27.b }[14], [x1], x2 ; addr=x1 small=x2 n=4
+mla v0.16b, v1.16b, v2.16b ; n=4
+mla v24.16b, v1.16b, v2.16b ; n=4
+mla v0.2s, v1.2s, v2.2s ; n=4
+mla v24.2s, v1.2s, v2.2s ; n=4
+mla v0.2s, v1.2s, v2.s[1] ; n=4
+mla v24.2s, v1.2s, v2.s[1] ; n=4
+mla v0.4h, v1.4h, v2.4h ; n=4
+mla v24.4h, v1.4h, v2.4h ; n=4
+mla v0.4h, v1.4h, v2.h[4] ; n=4
+mla v24.4h, v1.4h, v2.h[6] ; n=4
+mla v0.4s, v1.4s, v2.4s ; n=4
+mla v24.4s, v1.4s, v2.4s ; n=4
+mla v0.8h, v1.8h, v2.h[2] ; n=4
+mla v24.8h, v1.8h, v2.h[2] ; n=4
+mla v0.8b, v1.8b, v2.8b ; n=4
+mla v24.8b, v1.8b, v2.8b ; n=4
+mls v0.16b, v1.16b, v2.16b ; n=4
+mls v24.16b, v1.16b, v2.16b ; n=4
+mls v0.2s, v1.2s, v2.2s ; n=4
+mls v24.2s, v1.2s, v2.2s ; n=4
+mls v0.2s, v1.2s, v2.s[1] ; n=4
+mls v24.2s, v1.2s, v2.s[1] ; n=4
+mls v0.4h, v1.4h, v2.h[4] ; n=4
+mls v24.4h, v1.4h, v2.h[0] ; n=4
+mls v0.4s, v1.4s, v2.4s ; n=4
+mls v24.4s, v1.4s, v2.4s ; n=4
+mls v0.4s, v1.4s, v2.s[0] ; n=4
+mls v24.4s, v1.4s, v2.s[1] ; n=4
+mls v0.8h, v1.8h, v2.8h ; n=4
+mls v24.8h, v1.8h, v2.8h ; n=4
+mls v0.8b, v1.8b, v2.8b ; n=4
+mls v24.8b, v1.8b, v2.8b ; n=4
+movi v0.2d, #0xff0000000000ff ; n=4
+movi v24.2d, #0xff0000000000ff ; n=4
+movi v0.2s, #65 ; n=4
+movi v24.2s, #65 ; n=4
+movi v0.4h, #65 ; n=4
+movi v24.4h, #65, lsl #8 ; n=4
+movi v0.4s, #65, msl #16 ; n=4
+movi v24.4s, #65, msl #16 ; n=4
+movi v0.8b, #65 ; n=4
+movi v24.8b, #65 ; n=4
+movi v0.8h, #65 ; n=4
+movi v24.8h, #65 ; n=4
+mul v0.16b, v1.16b, v2.16b ; n=4
+mul v24.16b, v1.16b, v2.16b ; n=4
+mul v0.2s, v1.2s, v2.2s ; n=4
+mul v24.2s, v1.2s, v2.2s ; n=4
+mul v0.2s, v1.2s, v2.s[2] ; n=4
+mul v24.2s, v1.2s, v2.s[3] ; n=4
+mul v0.4h, v1.4h, v2.4h ; n=4
+mul v24.4h, v1.4h, v2.4h ; n=4
+mul v0.4h, v1.4h, v2.h[2] ; n=4
+mul v24.4h, v1.4h, v2.h[2] ; n=4
+mul v0.8h, v1.8h, v2.8h ; n=4
+mul v24.8h, v1.8h, v2.8h ; n=4
+mul v0.8h, v1.8h, v2.h[4] ; n=4
+mul v24.8h, v1.8h, v2.h[0] ; n=4
+mul v0.8b, v1.8b, v2.8b ; n=4
+mul v24.8b, v1.8b, v2.8b ; n=4
+mvni v0.2s, #65 ; n=4
+mvni v24.2s, #65 ; n=4
+mvni v0.2s, #65, msl #16 ; n=4
+mvni v24.2s, #65, msl #16 ; n=4
+mvni v0.4h, #65 ; n=4
+mvni v24.4h, #65 ; n=4
+mvni v0.4s, #65, msl #8 ; n=4
+mvni v24.4s, #65, msl #16 ; n=4
+mvni v0.8h, #65 ; n=4
+mvni v24.8h, #65 ; n=4
+neg v0.16b, v1.16b ; n=4
+neg v24.16b, v1.16b ; n=4
+neg d0, d1 ; n=4
+neg d24, d1 ; n=4
+neg v0.2s, v1.2s ; n=4
+neg v24.2s, v1.2s ; n=4
+neg v0.2d, v1.2d ; n=4
+neg v24.2d, v1.2d ; n=4
+neg v0.4h, v1.4h ; n=4
+neg v24.4h, v1.4h ; n=4
+neg v0.4s, v1.4s ; n=4
+neg v24.4s, v1.4s ; n=4
+neg v0.8b, v1.8b ; n=4
+neg v24.8b, v1.8b ; n=4
+mvn v0.8b, v1.8b ; n=4
+mvn v24.8b, v1.8b ; n=4
+orn v0.16b, v1.16b, v2.16b ; n=4
+orn v24.16b, v1.16b, v2.16b ; n=4
+orn v0.8b, v1.8b, v2.8b ; n=4
+orn v24.8b, v1.8b, v2.8b ; n=4
+orr v0.2s, #65 ; n=4
+orr v24.2s, #65 ; n=4
+orr v0.4h, #65 ; n=4
+orr v24.4h, #65 ; n=4
+orr v0.4s, #65 ; n=4
+orr v24.4s, #65, lsl #24 ; n=4
+orr v0.8b, v1.8b, v2.8b ; n=4
+orr v24.8b, v1.8b, v2.8b ; n=4
+pmul v0.8b, v1.8b, v2.8b ; n=4
+pmul v24.8b, v1.8b, v2.8b ; n=4
+raddhn v0.2s, v1.2d, v2.2d ; n=4
+raddhn v24.2s, v1.2d, v2.2d ; n=4
+raddhn2 v0.4s, v1.2d, v2.2d ; n=4
+raddhn2 v24.4s, v1.2d, v2.2d ; n=4
+raddhn v0.4h, v1.4s, v2.4s ; n=4
+raddhn v24.4h, v1.4s, v2.4s ; n=4
+raddhn2 v0.16b, v1.8h, v2.8h ; n=4
+raddhn2 v24.16b, v1.8h, v2.8h ; n=4
+raddhn v0.8b, v1.8h, v2.8h ; n=4
+raddhn v24.8b, v1.8h, v2.8h ; n=4
+rbit v0.8b, v1.8b ; n=4
+rbit v24.8b, v1.8b ; n=4
+rev16 v0.8b, v1.8b ; n=4
+rev16 v24.8b, v1.8b ; n=4
+rev32 v0.16b, v1.16b ; n=4
+rev32 v24.16b, v1.16b ; n=4
+rev32 v0.4h, v1.4h ; n=4
+rev32 v24.4h, v1.4h ; n=4
+rev32 v0.8b, v1.8b ; n=4
+rev32 v24.8b, v1.8b ; n=4
+rev64 v0.2s, v1.2s ; n=4
+rev64 v24.2s, v1.2s ; n=4
+rev64 v0.4h, v1.4h ; n=4
+rev64 v24.4h, v1.4h ; n=4
+rev64 v0.4s, v1.4s ; n=4
+rev64 v24.4s, v1.4s ; n=4
+rev64 v0.8h, v1.8h ; n=4
+rev64 v24.8h, v1.8h ; n=4
+rev64 v0.8b, v1.8b ; n=4
+rev64 v24.8b, v1.8b ; n=4
+rshrn2 v0.16b, v1.8h, #7 ; n=4
+rshrn2 v24.16b, v1.8h, #8 ; n=4
+rshrn v0.2s, v1.2d, #30 ; n=4
+rshrn v24.2s, v1.2d, #30 ; n=4
+rshrn v0.4h, v1.4s, #11 ; n=4
+rshrn v24.4h, v1.4s, #15 ; n=4
+rshrn2 v0.4s, v1.2d, #30 ; n=4
+rshrn2 v24.4s, v1.2d, #30 ; n=4
+rshrn2 v0.8h, v1.4s, #16 ; n=4
+rshrn2 v24.8h, v1.4s, #3 ; n=4
+rshrn v0.8b, v1.8h, #8 ; n=4
+rshrn v24.8b, v1.8h, #3 ; n=4
+rsubhn v0.2s, v1.2d, v2.2d ; n=4
+rsubhn v24.2s, v1.2d, v2.2d ; n=4
+rsubhn2 v0.4s, v1.2d, v2.2d ; n=4
+rsubhn2 v24.4s, v1.2d, v2.2d ; n=4
+rsubhn v0.4h, v1.4s, v2.4s ; n=4
+rsubhn v24.4h, v1.4s, v2.4s ; n=4
+rsubhn2 v0.8h, v1.4s, v2.4s ; n=4
+rsubhn2 v24.8h, v1.4s, v2.4s ; n=4
+rsubhn2 v0.16b, v1.8h, v2.8h ; n=4
+rsubhn2 v24.16b, v1.8h, v2.8h ; n=4
+rsubhn v0.8b, v1.8h, v2.8h ; n=4
+rsubhn v24.8b, v1.8h, v2.8h ; n=4
+sabal2 v0.8h, v1.16b, v2.16b ; n=4
+sabal2 v24.8h, v1.16b, v2.16b ; n=4
+sabal v0.2d, v1.2s, v2.2s ; n=4
+sabal v24.2d, v1.2s, v2.2s ; n=4
+sabal v0.4s, v1.4h, v2.4h ; n=4
+sabal v24.4s, v1.4h, v2.4h ; n=4
+sabal2 v0.2d, v1.4s, v2.4s ; n=4
+sabal2 v24.2d, v1.4s, v2.4s ; n=4
+sabal2 v0.4s, v1.8h, v2.8h ; n=4
+sabal2 v24.4s, v1.8h, v2.8h ; n=4
+sabal v0.8h, v1.8b, v2.8b ; n=4
+sabal v24.8h, v1.8b, v2.8b ; n=4
+saba v0.16b, v1.16b, v2.16b ; n=4
+saba v24.16b, v1.16b, v2.16b ; n=4
+saba v0.2s, v1.2s, v2.2s ; n=4
+saba v24.2s, v1.2s, v2.2s ; n=4
+saba v0.4h, v1.4h, v2.4h ; n=4
+saba v24.4h, v1.4h, v2.4h ; n=4
+saba v0.4s, v1.4s, v2.4s ; n=4
+saba v24.4s, v1.4s, v2.4s ; n=4
+saba v0.8h, v1.8h, v2.8h ; n=4
+saba v24.8h, v1.8h, v2.8h ; n=4
+saba v0.8b, v1.8b, v2.8b ; n=4
+saba v24.8b, v1.8b, v2.8b ; n=4
+sabdl2 v0.8h, v1.16b, v2.16b ; n=4
+sabdl2 v24.8h, v1.16b, v2.16b ; n=4
+sabdl v0.2d, v1.2s, v2.2s ; n=4
+sabdl v24.2d, v1.2s, v2.2s ; n=4
+sabdl v0.4s, v1.4h, v2.4h ; n=4
+sabdl v24.4s, v1.4h, v2.4h ; n=4
+sabdl2 v0.2d, v1.4s, v2.4s ; n=4
+sabdl2 v24.2d, v1.4s, v2.4s ; n=4
+sabdl2 v0.4s, v1.8h, v2.8h ; n=4
+sabdl2 v24.4s, v1.8h, v2.8h ; n=4
+sabdl v0.8h, v1.8b, v2.8b ; n=4
+sabdl v24.8h, v1.8b, v2.8b ; n=4
+sabd v0.16b, v1.16b, v2.16b ; n=4
+sabd v24.16b, v1.16b, v2.16b ; n=4
+sabd v0.2s, v1.2s, v2.2s ; n=4
+sabd v24.2s, v1.2s, v2.2s ; n=4
+sabd v0.4h, v1.4h, v2.4h ; n=4
+sabd v24.4h, v1.4h, v2.4h ; n=4
+sabd v0.4s, v1.4s, v2.4s ; n=4
+sabd v24.4s, v1.4s, v2.4s ; n=4
+sabd v0.8h, v1.8h, v2.8h ; n=4
+sabd v24.8h, v1.8h, v2.8h ; n=4
+sabd v0.8b, v1.8b, v2.8b ; n=4
+sabd v24.8b, v1.8b, v2.8b ; n=4
+sadalp v0.8h, v1.16b ; n=4
+sadalp v24.8h, v1.16b ; n=4
+sadalp v0.1d, v1.2s ; n=4
+sadalp v24.1d, v1.2s ; n=4
+sadalp v0.2s, v1.4h ; n=4
+sadalp v24.2s, v1.4h ; n=4
+sadalp v0.2d, v1.4s ; n=4
+sadalp v24.2d, v1.4s ; n=4
+sadalp v0.4s, v1.8h ; n=4
+sadalp v24.4s, v1.8h ; n=4
+sadalp v0.4h, v1.8b ; n=4
+sadalp v24.4h, v1.8b ; n=4
+saddlp v0.8h, v1.16b ; n=4
+saddlp v24.8h, v1.16b ; n=4
+saddlp v0.1d, v1.2s ; n=4
+saddlp v24.1d, v1.2s ; n=4
+saddlp v0.2s, v1.4h ; n=4
+saddlp v24.2s, v1.4h ; n=4
+saddlp v0.2d, v1.4s ; n=4
+saddlp v24.2d, v1.4s ; n=4
+saddlp v0.4s, v1.8h ; n=4
+saddlp v24.4s, v1.8h ; n=4
+saddlp v0.4h, v1.8b ; n=4
+saddlp v24.4h, v1.8b ; n=4
+saddlv h0, v1.16b ; n=4
+saddlv h24, v1.16b ; n=4
+saddlv s0, v1.4h ; n=4
+saddlv s24, v1.4h ; n=4
+saddlv d0, v1.4s ; n=4
+saddlv d24, v1.4s ; n=4
+saddlv s0, v1.8h ; n=4
+saddlv s24, v1.8h ; n=4
+saddl2 v0.8h, v1.16b, v2.16b ; n=4
+saddl2 v24.8h, v1.16b, v2.16b ; n=4
+saddl v0.2d, v1.2s, v2.2s ; n=4
+saddl v24.2d, v1.2s, v2.2s ; n=4
+saddl2 v0.2d, v1.4s, v2.4s ; n=4
+saddl2 v24.2d, v1.4s, v2.4s ; n=4
+saddl2 v0.4s, v1.8h, v2.8h ; n=4
+saddl2 v24.4s, v1.8h, v2.8h ; n=4
+saddl v0.8h, v1.8b, v2.8b ; n=4
+saddl v24.8h, v1.8b, v2.8b ; n=4
+saddw2 v0.8h, v1.8h, v2.16b ; n=4
+saddw2 v24.8h, v1.8h, v2.16b ; n=4
+saddw v0.2d, v1.2d, v2.2s ; n=4
+saddw v24.2d, v1.2d, v2.2s ; n=4
+saddw v0.4s, v1.4s, v2.4h ; n=4
+saddw v24.4s, v1.4s, v2.4h ; n=4
+saddw2 v0.2d, v1.2d, v2.4s ; n=4
+saddw2 v24.2d, v1.2d, v2.4s ; n=4
+saddw2 v0.4s, v1.4s, v2.8h ; n=4
+saddw2 v24.4s, v1.4s, v2.8h ; n=4
+saddw v0.8h, v1.8h, v2.8b ; n=4
+saddw v24.8h, v1.8h, v2.8b ; n=4
+scvtf v0.2d, v1.2d ; n=4
+scvtf v24.2d, v1.2d ; n=4 fpcr=03c00000
+shadd v0.16b, v1.16b, v2.16b ; n=4
+shadd v24.16b, v1.16b, v2.16b ; n=4
+shadd v0.2s, v1.2s, v2.2s ; n=4
+shadd v24.2s, v1.2s, v2.2s ; n=4
+shadd v0.4h, v1.4h, v2.4h ; n=4
+shadd v24.4h, v1.4h, v2.4h ; n=4
+shadd v0.4s, v1.4s, v2.4s ; n=4
+shadd v24.4s, v1.4s, v2.4s ; n=4
+shadd v0.8h, v1.8h, v2.8h ; n=4
+shadd v24.8h, v1.8h, v2.8h ; n=4
+shadd v0.8b, v1.8b, v2.8b ; n=4
+shadd v24.8b, v1.8b, v2.8b ; n=4
+shll2 v0.8h, v1.16b, #8 ; n=4
+shll2 v24.8h, v1.16b, #8 ; n=4
+shll v0.2d, v1.2s, #32 ; n=4
+shll v24.2d, v1.2s, #32 ; n=4
+shll v0.4s, v1.4h, #16 ; n=4
+shll v24.4s, v1.4h, #16 ; n=4
+shll2 v0.2d, v1.4s, #32 ; n=4
+shll2 v24.2d, v1.4s, #32 ; n=4
+shll2 v0.4s, v1.8h, #16 ; n=4
+shll2 v24.4s, v1.8h, #16 ; n=4
+shll v0.8h, v1.8b, #8 ; n=4
+shll v24.8h, v1.8b, #8 ; n=4
+shl v0.16b, v1.16b, #2 ; n=4
+shl v24.16b, v1.16b, #0 ; n=4
+shl v0.2s, v1.2s, #2 ; n=4
+shl v24.2s, v1.2s, #2 ; n=4
+shl v0.2d, v1.2d, #34 ; n=4
+shl v24.2d, v1.2d, #34 ; n=4
+shl v0.4h, v1.4h, #1 ; n=4
+shl v24.4h, v1.4h, #12 ; n=4
+shl v0.8h, v1.8h, #15 ; n=4
+shl v24.8h, v1.8h, #7 ; n=4
+shl v0.8b, v1.8b, #7 ; n=4
+shl v24.8b, v1.8b, #1 ; n=4
+shrn2 v0.16b, v1.8h, #7 ; n=4
+shrn2 v24.16b, v1.8h, #7 ; n=4
+shrn v0.2s, v1.2d, #30 ; n=4
+shrn v24.2s, v1.2d, #30 ; n=4
+shrn2 v0.4s, v1.2d, #30 ; n=4
+shrn2 v24.4s, v1.2d, #30 ; n=4
+shrn2 v0.8h, v1.4s, #6 ; n=4
+shrn2 v24.8h, v1.4s, #12 ; n=4
+shrn v0.8b, v1.8h, #4 ; n=4
+shrn v24.8b, v1.8h, #8 ; n=4
+shsub v0.16b, v1.16b, v2.16b ; n=4
+shsub v24.16b, v1.16b, v2.16b ; n=4
+shsub v0.2s, v1.2s, v2.2s ; n=4
+shsub v24.2s, v1.2s, v2.2s ; n=4
+shsub v0.4h, v1.4h, v2.4h ; n=4
+shsub v24.4h, v1.4h, v2.4h ; n=4
+shsub v0.4s, v1.4s, v2.4s ; n=4
+shsub v24.4s, v1.4s, v2.4s ; n=4
+shsub v0.8h, v1.8h, v2.8h ; n=4
+shsub v24.8h, v1.8h, v2.8h ; n=4
+shsub v0.8b, v1.8b, v2.8b ; n=4
+shsub v24.8b, v1.8b, v2.8b ; n=4
+sli d0, d1, #34 ; n=4
+sli d24, d1, #34 ; n=4
+sli v0.16b, v1.16b, #1 ; n=4
+sli v24.16b, v1.16b, #2 ; n=4
+sli v0.2s, v1.2s, #2 ; n=4
+sli v24.2s, v1.2s, #2 ; n=4
+sli v0.2d, v1.2d, #2 ; n=4
+sli v24.2d, v1.2d, #34 ; n=4
+sli v0.4h, v1.4h, #7 ; n=4
+sli v24.4h, v1.4h, #1 ; n=4
+sli v0.8h, v1.8h, #2 ; n=4
+sli v24.8h, v1.8h, #15 ; n=4
+sli v0.8b, v1.8b, #0 ; n=4
+sli v24.8b, v1.8b, #0 ; n=4
+smaxp v0.16b, v1.16b, v2.16b ; n=4
+smaxp v24.16b, v1.16b, v2.16b ; n=4
+smaxp v0.2s, v1.2s, v2.2s ; n=4
+smaxp v24.2s, v1.2s, v2.2s ; n=4
+smaxp v0.4h, v1.4h, v2.4h ; n=4
+smaxp v24.4h, v1.4h, v2.4h ; n=4
+smaxp v0.4s, v1.4s, v2.4s ; n=4
+smaxp v24.4s, v1.4s, v2.4s ; n=4
+smaxp v0.8h, v1.8h, v2.8h ; n=4
+smaxp v24.8h, v1.8h, v2.8h ; n=4
+smaxp v0.8b, v1.8b, v2.8b ; n=4
+smaxp v24.8b, v1.8b, v2.8b ; n=4
+smaxv h0, v1.4h ; n=4
+smaxv h24, v1.4h ; n=4
+smaxv s0, v1.4s ; n=4
+smaxv s24, v1.4s ; n=4
+smaxv h0, v1.8h ; n=4
+smaxv h24, v1.8h ; n=4
+smaxv b0, v1.8b ; n=4
+smaxv b24, v1.8b ; n=4
+smax v0.16b, v1.16b, v2.16b ; n=4
+smax v24.16b, v1.16b, v2.16b ; n=4
+smax v0.2s, v1.2s, v2.2s ; n=4
+smax v24.2s, v1.2s, v2.2s ; n=4
+smax v0.4h, v1.4h, v2.4h ; n=4
+smax v24.4h, v1.4h, v2.4h ; n=4
+smax v0.8h, v1.8h, v2.8h ; n=4
+smax v24.8h, v1.8h, v2.8h ; n=4
+smax v0.8b, v1.8b, v2.8b ; n=4
+smax v24.8b, v1.8b, v2.8b ; n=4
+sminp v0.16b, v1.16b, v2.16b ; n=4
+sminp v24.16b, v1.16b, v2.16b ; n=4
+sminp v0.2s, v1.2s, v2.2s ; n=4
+sminp v24.2s, v1.2s, v2.2s ; n=4
+sminp v0.4h, v1.4h, v2.4h ; n=4
+sminp v24.4h, v1.4h, v2.4h ; n=4
+sminp v0.4s, v1.4s, v2.4s ; n=4
+sminp v24.4s, v1.4s, v2.4s ; n=4
+sminp v0.8h, v1.8h, v2.8h ; n=4
+sminp v24.8h, v1.8h, v2.8h ; n=4
+sminp v0.8b, v1.8b, v2.8b ; n=4
+sminp v24.8b, v1.8b, v2.8b ; n=4
+sminv b0, v1.16b ; n=4
+sminv b24, v1.16b ; n=4
+sminv h0, v1.4h ; n=4
+sminv h24, v1.4h ; n=4
+sminv s0, v1.4s ; n=4
+sminv s24, v1.4s ; n=4
+sminv h0, v1.8h ; n=4
+sminv h24, v1.8h ; n=4
+sminv b0, v1.8b ; n=4
+sminv b24, v1.8b ; n=4
+smin v0.16b, v1.16b, v2.16b ; n=4
+smin v24.16b, v1.16b, v2.16b ; n=4
+smin v0.2s, v1.2s, v2.2s ; n=4
+smin v24.2s, v1.2s, v2.2s ; n=4
+smin v0.4h, v1.4h, v2.4h ; n=4
+smin v24.4h, v1.4h, v2.4h ; n=4
+smin v0.4s, v1.4s, v2.4s ; n=4
+smin v24.4s, v1.4s, v2.4s ; n=4
+smin v0.8h, v1.8h, v2.8h ; n=4
+smin v24.8h, v1.8h, v2.8h ; n=4
+smin v0.8b, v1.8b, v2.8b ; n=4
+smin v24.8b, v1.8b, v2.8b ; n=4
+smlal2 v0.8h, v1.16b, v2.16b ; n=4
+smlal2 v24.8h, v1.16b, v2.16b ; n=4
+smlal v0.2d, v1.2s, v2.s[1] ; n=4
+smlal v24.2d, v1.2s, v2.s[2] ; n=4
+smlal v0.2d, v1.2s, v2.2s ; n=4
+smlal v24.2d, v1.2s, v2.2s ; n=4
+smlal v0.4s, v1.4h, v2.h[0] ; n=4
+smlal v24.4s, v1.4h, v2.h[0] ; n=4
+smlal v0.4s, v1.4h, v2.4h ; n=4
+smlal v24.4s, v1.4h, v2.4h ; n=4
+smlal2 v0.2d, v1.4s, v2.s[1] ; n=4
+smlal2 v24.2d, v1.4s, v2.s[1] ; n=4
+smlal2 v0.2d, v1.4s, v2.4s ; n=4
+smlal2 v24.2d, v1.4s, v2.4s ; n=4
+smlal2 v0.4s, v1.8h, v2.h[2] ; n=4
+smlal2 v24.4s, v1.8h, v2.h[4] ; n=4
+smlal2 v0.4s, v1.8h, v2.8h ; n=4
+smlal2 v24.4s, v1.8h, v2.8h ; n=4
+smlal v0.8h, v1.8b, v2.8b ; n=4
+smlal v24.8h, v1.8b, v2.8b ; n=4
+smlsl2 v0.8h, v1.16b, v2.16b ; n=4
+smlsl2 v24.8h, v1.16b, v2.16b ; n=4
+smlsl v0.2d, v1.2s, v2.s[2] ; n=4
+smlsl v24.2d, v1.2s, v2.s[2] ; n=4
+smlsl v0.2d, v1.2s, v2.2s ; n=4
+smlsl v24.2d, v1.2s, v2.2s ; n=4
+smlsl v0.4s, v1.4h, v2.h[0] ; n=4
+smlsl v24.4s, v1.4h, v2.h[2] ; n=4
+smlsl v0.4s, v1.4h, v2.4h ; n=4
+smlsl v24.4s, v1.4h, v2.4h ; n=4
+smlsl2 v0.2d, v1.4s, v2.s[1] ; n=4
+smlsl2 v24.2d, v1.4s, v2.s[1] ; n=4
+smlsl2 v0.2d, v1.4s, v2.4s ; n=4
+smlsl2 v24.2d, v1.4s, v2.4s ; n=4
+smlsl2 v0.4s, v1.8h, v2.h[4] ; n=4
+smlsl2 v24.4s, v1.8h, v2.h[6] ; n=4
+smlsl2 v0.4s, v1.8h, v2.8h ; n=4
+smlsl2 v24.4s, v1.8h, v2.8h ; n=4
+smlsl v0.8h, v1.8b, v2.8b ; n=4
+smlsl v24.8h, v1.8b, v2.8b ; n=4
+smov w0, v1.h[5] ; n=4
+smov w24, v1.h[3] ; n=4
+smov w0, v1.h[0] ; n=4
+smov w24, v1.h[0] ; n=4
+smov x0, v1.h[1] ; n=4
+smov x24, v1.h[7] ; n=4
+smov x0, v1.h[0] ; n=4
+smov x24, v1.h[0] ; n=4
+smov x0, v1.s[0] ; n=4
+smov x24, v1.s[0] ; n=4
+smov w0, v1.b[0] ; n=4
+smov w24, v1.b[0] ; n=4
+smov x0, v1.b[7] ; n=4
+smov x24, v1.b[3] ; n=4
+smov x0, v1.b[0] ; n=4
+smov x24, v1.b[0] ; n=4
+smull2 v0.8h, v1.16b, v2.16b ; n=4
+smull2 v24.8h, v1.16b, v2.16b ; n=4
+smull v0.2d, v1.2s, v2.s[2] ; n=4
+smull v24.2d, v1.2s, v2.s[0] ; n=4
+smull v0.2d, v1.2s, v2.2s ; n=4
+smull v24.2d, v1.2s, v2.2s ; n=4
+smull v0.4s, v1.4h, v2.h[2] ; n=4
+smull v24.4s, v1.4h, v2.h[2] ; n=4
+smull v0.4s, v1.4h, v2.4h ; n=4
+smull v24.4s, v1.4h, v2.4h ; n=4
+smull2 v0.2d, v1.4s, v2.s[1] ; n=4
+smull2 v24.2d, v1.4s, v2.s[1] ; n=4
+smull2 v0.4s, v1.8h, v2.h[4] ; n=4
+smull2 v24.4s, v1.8h, v2.h[0] ; n=4
+smull2 v0.4s, v1.8h, v2.8h ; n=4
+smull2 v24.4s, v1.8h, v2.8h ; n=4
+smull v0.8h, v1.8b, v2.8b ; n=4
+smull v24.8h, v1.8b, v2.8b ; n=4
+sqabs v0.16b, v1.16b ; n=4
+sqabs v24.16b, v1.16b ; n=4
+sqabs h0, h1 ; n=4
+sqabs h24, h1 ; n=4
+sqabs s0, s1 ; n=4
+sqabs s24, s1 ; n=4
+sqabs d0, d1 ; n=4
+sqabs d24, d1 ; n=4
+sqabs b0, b1 ; n=4
+sqabs b24, b1 ; n=4
+sqabs v0.2s, v1.2s ; n=4
+sqabs v24.2s, v1.2s ; n=4
+sqabs v0.2d, v1.2d ; n=4
+sqabs v24.2d, v1.2d ; n=4
+sqabs v0.4h, v1.4h ; n=4
+sqabs v24.4h, v1.4h ; n=4
+sqabs v0.4s, v1.4s ; n=4
+sqabs v24.4s, v1.4s ; n=4
+sqabs v0.8h, v1.8h ; n=4
+sqabs v24.8h, v1.8h ; n=4
+sqabs v0.8b, v1.8b ; n=4
+sqabs v24.8b, v1.8b ; n=4
+sqadd v0.16b, v1.16b, v2.16b ; n=4
+sqadd v24.16b, v1.16b, v2.16b ; n=4
+sqadd h0, h1, h2 ; n=4
+sqadd h24, h1, h2 ; n=4
+sqadd s0, s1, s2 ; n=4
+sqadd s24, s1, s2 ; n=4
+sqadd d0, d1, d2 ; n=4
+sqadd d24, d1, d2 ; n=4
+sqadd v0.2s, v1.2s, v2.2s ; n=4
+sqadd v24.2s, v1.2s, v2.2s ; n=4
+sqadd v0.2d, v1.2d, v2.2d ; n=4
+sqadd v24.2d, v1.2d, v2.2d ; n=4
+sqadd v0.4h, v1.4h, v2.4h ; n=4
+sqadd v24.4h, v1.4h, v2.4h ; n=4
+sqadd v0.8h, v1.8h, v2.8h ; n=4
+sqadd v24.8h, v1.8h, v2.8h ; n=4
+sqadd v0.8b, v1.8b, v2.8b ; n=4
+sqadd v24.8b, v1.8b, v2.8b ; n=4
+sqdmlal s0, h1, h2 ; n=4
+sqdmlal s24, h1, h2 ; n=4
+sqdmlal d0, s1, s2 ; n=4
+sqdmlal d24, s1, s2 ; n=4
+sqdmlal s0, h1, v2.h[2] ; n=4
+sqdmlal s24, h1, v2.h[4] ; n=4
+sqdmlal d0, s1, v2.s[0] ; n=4
+sqdmlal d24, s1, v2.s[1] ; n=4
+sqdmlal v0.2d, v1.2s, v2.s[0] ; n=4
+sqdmlal v24.2d, v1.2s, v2.s[1] ; n=4
+sqdmlal v0.2d, v1.2s, v2.2s ; n=4
+sqdmlal v24.2d, v1.2s, v2.2s ; n=4
+sqdmlal v0.4s, v1.4h, v2.h[2] ; n=4
+sqdmlal v24.4s, v1.4h, v2.h[4] ; n=4
+sqdmlal v0.4s, v1.4h, v2.4h ; n=4
+sqdmlal v24.4s, v1.4h, v2.4h ; n=4
+sqdmlal2 v0.2d, v1.4s, v2.s[2] ; n=4
+sqdmlal2 v24.2d, v1.4s, v2.s[2] ; n=4
+sqdmlal2 v0.2d, v1.4s, v2.4s ; n=4
+sqdmlal2 v24.2d, v1.4s, v2.4s ; n=4
+sqdmlal2 v0.4s, v1.8h, v2.h[0] ; n=4
+sqdmlal2 v24.4s, v1.8h, v2.h[2] ; n=4
+sqdmlal2 v0.4s, v1.8h, v2.8h ; n=4
+sqdmlal2 v24.4s, v1.8h, v2.8h ; n=4
+sqdmlsl s0, h1, h2 ; n=4
+sqdmlsl s24, h1, h2 ; n=4
+sqdmlsl d0, s1, s2 ; n=4
+sqdmlsl d24, s1, s2 ; n=4
+sqdmlsl s0, h1, v2.h[2] ; n=4
+sqdmlsl s24, h1, v2.h[4] ; n=4
+sqdmlsl d0, s1, v2.s[1] ; n=4
+sqdmlsl d24, s1, v2.s[1] ; n=4
+sqdmlsl v0.2d, v1.2s, v2.s[1] ; n=4
+sqdmlsl v24.2d, v1.2s, v2.s[1] ; n=4
+sqdmlsl v0.2d, v1.2s, v2.2s ; n=4
+sqdmlsl v24.2d, v1.2s, v2.2s ; n=4
+sqdmlsl v0.4s, v1.4h, v2.h[2] ; n=4
+sqdmlsl v24.4s, v1.4h, v2.h[4] ; n=4
+sqdmlsl v0.4s, v1.4h, v2.4h ; n=4
+sqdmlsl v24.4s, v1.4h, v2.4h ; n=4
+sqdmlsl2 v0.2d, v1.4s, v2.s[2] ; n=4
+sqdmlsl2 v24.2d, v1.4s, v2.s[0] ; n=4
+sqdmlsl2 v0.2d, v1.4s, v2.4s ; n=4
+sqdmlsl2 v24.2d, v1.4s, v2.4s ; n=4
+sqdmlsl2 v0.4s, v1.8h, v2.h[2] ; n=4
+sqdmlsl2 v24.4s, v1.8h, v2.h[2] ; n=4
+sqdmlsl2 v0.4s, v1.8h, v2.8h ; n=4
+sqdmlsl2 v24.4s, v1.8h, v2.8h ; n=4
+sqdmulh h0, h1, h2 ; n=4
+sqdmulh h24, h1, h2 ; n=4
+sqdmulh h0, h1, v2.h[2] ; n=4
+sqdmulh h24, h1, v2.h[2] ; n=4
+sqdmulh s0, s1, s2 ; n=4
+sqdmulh s24, s1, s2 ; n=4
+sqdmulh s0, s1, v2.s[3] ; n=4
+sqdmulh s24, s1, v2.s[0] ; n=4
+sqdmulh v0.2s, v1.2s, v2.2s ; n=4
+sqdmulh v24.2s, v1.2s, v2.2s ; n=4
+sqdmulh v0.2s, v1.2s, v2.s[2] ; n=4
+sqdmulh v24.2s, v1.2s, v2.s[0] ; n=4
+sqdmulh v0.4h, v1.4h, v2.4h ; n=4
+sqdmulh v24.4h, v1.4h, v2.4h ; n=4
+sqdmulh v0.4h, v1.4h, v2.h[2] ; n=4
+sqdmulh v24.4h, v1.4h, v2.h[2] ; n=4
+sqdmulh v0.4s, v1.4s, v2.s[1] ; n=4
+sqdmulh v24.4s, v1.4s, v2.s[1] ; n=4
+sqdmulh v0.8h, v1.8h, v2.8h ; n=4
+sqdmulh v24.8h, v1.8h, v2.8h ; n=4
+sqdmulh v0.8h, v1.8h, v2.h[6] ; n=4
+sqdmulh v24.8h, v1.8h, v2.h[0] ; n=4
+sqdmull s0, h1, h2 ; n=4
+sqdmull s24, h1, h2 ; n=4
+sqdmull s0, h1, v2.h[4] ; n=4
+sqdmull s24, h1, v2.h[0] ; n=4
+sqdmull d0, s1, v2.s[1] ; n=4
+sqdmull d24, s1, v2.s[1] ; n=4
+sqdmull v0.2d, v1.2s, v2.s[1] ; n=4
+sqdmull v24.2d, v1.2s, v2.s[1] ; n=4
+sqdmull v0.2d, v1.2s, v2.2s ; n=4
+sqdmull v24.2d, v1.2s, v2.2s ; n=4
+sqdmull v0.4s, v1.4h, v2.h[4] ; n=4
+sqdmull v24.4s, v1.4h, v2.h[6] ; n=4
+sqdmull v0.4s, v1.4h, v2.4h ; n=4
+sqdmull v24.4s, v1.4h, v2.4h ; n=4
+sqdmull2 v0.2d, v1.4s, v2.s[0] ; n=4
+sqdmull2 v24.2d, v1.4s, v2.s[0] ; n=4
+sqdmull2 v0.2d, v1.4s, v2.4s ; n=4
+sqdmull2 v24.2d, v1.4s, v2.4s ; n=4
+sqdmull2 v0.4s, v1.8h, v2.h[2] ; n=4
+sqdmull2 v24.4s, v1.8h, v2.h[2] ; n=4
+sqdmull2 v0.4s, v1.8h, v2.8h ; n=4
+sqdmull2 v24.4s, v1.8h, v2.8h ; n=4
+sqneg v0.16b, v1.16b ; n=4
+sqneg v24.16b, v1.16b ; n=4
+sqneg h0, h1 ; n=4
+sqneg h24, h1 ; n=4
+sqneg s0, s1 ; n=4
+sqneg s24, s1 ; n=4
+sqneg d0, d1 ; n=4
+sqneg d24, d1 ; n=4
+sqneg b0, b1 ; n=4
+sqneg b24, b1 ; n=4
+sqneg v0.2s, v1.2s ; n=4
+sqneg v24.2s, v1.2s ; n=4
+sqneg v0.2d, v1.2d ; n=4
+sqneg v24.2d, v1.2d ; n=4
+sqneg v0.4h, v1.4h ; n=4
+sqneg v24.4h, v1.4h ; n=4
+sqneg v0.4s, v1.4s ; n=4
+sqneg v24.4s, v1.4s ; n=4
+sqneg v0.8h, v1.8h ; n=4
+sqneg v24.8h, v1.8h ; n=4
+sqneg v0.8b, v1.8b ; n=4
+sqneg v24.8b, v1.8b ; n=4
+sqrdmulh h0, h1, h2 ; n=4
+sqrdmulh h24, h1, h2 ; n=4
+sqrdmulh h0, h1, v2.h[4] ; n=4
+sqrdmulh h24, h1, v2.h[0] ; n=4
+sqrdmulh s0, s1, s2 ; n=4
+sqrdmulh s24, s1, s2 ; n=4
+sqrdmulh s0, s1, v2.s[1] ; n=4
+sqrdmulh s24, s1, v2.s[1] ; n=4
+sqrdmulh v0.2s, v1.2s, v2.2s ; n=4
+sqrdmulh v24.2s, v1.2s, v2.2s ; n=4
+sqrdmulh v0.2s, v1.2s, v2.s[1] ; n=4
+sqrdmulh v24.2s, v1.2s, v2.s[1] ; n=4
+sqrdmulh v0.4h, v1.4h, v2.4h ; n=4
+sqrdmulh v24.4h, v1.4h, v2.4h ; n=4
+sqrdmulh v0.4h, v1.4h, v2.h[4] ; n=4
+sqrdmulh v24.4h, v1.4h, v2.h[0] ; n=4
+sqrdmulh v0.4s, v1.4s, v2.4s ; n=4
+sqrdmulh v24.4s, v1.4s, v2.4s ; n=4
+sqrdmulh v0.4s, v1.4s, v2.s[0] ; n=4
+sqrdmulh v24.4s, v1.4s, v2.s[1] ; n=4
+sqrdmulh v0.8h, v1.8h, v2.h[2] ; n=4
+sqrdmulh v24.8h, v1.8h, v2.h[2] ; n=4
+sqrshl v0.16b, v1.16b, v2.16b ; n=4
+sqrshl v24.16b, v1.16b, v2.16b ; n=4
+sqrshl h0, h1, h2 ; n=4
+sqrshl h24, h1, h2 ; n=4
+sqrshl s0, s1, s2 ; n=4
+sqrshl s24, s1, s2 ; n=4
+sqrshl d0, d1, d2 ; n=4
+sqrshl d24, d1, d2 ; n=4
+sqrshl b0, b1, b2 ; n=4
+sqrshl b24, b1, b2 ; n=4
+sqrshl v0.2s, v1.2s, v2.2s ; n=4
+sqrshl v24.2s, v1.2s, v2.2s ; n=4
+sqrshl v0.2d, v1.2d, v2.2d ; n=4
+sqrshl v24.2d, v1.2d, v2.2d ; n=4
+sqrshl v0.4h, v1.4h, v2.4h ; n=4
+sqrshl v24.4h, v1.4h, v2.4h ; n=4
+sqrshl v0.4s, v1.4s, v2.4s ; n=4
+sqrshl v24.4s, v1.4s, v2.4s ; n=4
+sqrshl v0.8h, v1.8h, v2.8h ; n=4
+sqrshl v24.8h, v1.8h, v2.8h ; n=4
+sqrshl v0.8b, v1.8b, v2.8b ; n=4
+sqrshl v24.8b, v1.8b, v2.8b ; n=4
+sqrshrn b0, h1, #7 ; n=4
+sqrshrn b24, h1, #4 ; n=4
+sqrshrn h0, s1, #14 ; n=4
+sqrshrn h24, s1, #1 ; n=4
+sqrshrn s0, d1, #30 ; n=4
+sqrshrn s24, d1, #30 ; n=4
+sqrshrn2 v0.16b, v1.8h, #1 ; n=4
+sqrshrn2 v24.16b, v1.8h, #7 ; n=4
+sqrshrn v0.2s, v1.2d, #30 ; n=4
+sqrshrn v24.2s, v1.2d, #30 ; n=4
+sqrshrn v0.4h, v1.4s, #12 ; n=4
+sqrshrn v24.4h, v1.4s, #16 ; n=4
+sqrshrn2 v0.4s, v1.2d, #30 ; n=4
+sqrshrn2 v24.4s, v1.2d, #30 ; n=4
+sqrshrn2 v0.8h, v1.4s, #15 ; n=4
+sqrshrn2 v24.8h, v1.4s, #4 ; n=4
+sqrshrn v0.8b, v1.8h, #7 ; n=4
+sqrshrn v24.8b, v1.8h, #4 ; n=4
+sqrshrun b0, h1, #8 ; n=4
+sqrshrun b24, h1, #8 ; n=4
+sqrshrun h0, s1, #5 ; n=4
+sqrshrun h24, s1, #11 ; n=4
+sqrshrun s0, d1, #30 ; n=4
+sqrshrun s24, d1, #30 ; n=4
+sqrshrun2 v0.16b, v1.8h, #7 ; n=4
+sqrshrun2 v24.16b, v1.8h, #7 ; n=4
+sqrshrun v0.2s, v1.2d, #30 ; n=4
+sqrshrun v24.2s, v1.2d, #30 ; n=4
+sqrshrun v0.4h, v1.4s, #3 ; n=4
+sqrshrun v24.4h, v1.4s, #11 ; n=4
+sqrshrun2 v0.4s, v1.2d, #30 ; n=4
+sqrshrun2 v24.4s, v1.2d, #30 ; n=4
+sqrshrun2 v0.8h, v1.4s, #8 ; n=4
+sqrshrun2 v24.8h, v1.4s, #16 ; n=4
+sqrshrun v0.8b, v1.8h, #8 ; n=4
+sqrshrun v24.8b, v1.8h, #8 ; n=4
+sqshlu b0, b1, #1 ; n=4
+sqshlu b24, b1, #6 ; n=4
+sqshlu d0, d1, #2 ; n=4
+sqshlu d24, d1, #34 ; n=4
+sqshlu h0, h1, #4 ; n=4
+sqshlu h24, h1, #0 ; n=4
+sqshlu s0, s1, #2 ; n=4
+sqshlu s24, s1, #2 ; n=4
+sqshlu v0.16b, v1.16b, #0 ; n=4
+sqshlu v24.16b, v1.16b, #1 ; n=4
+sqshlu v0.2s, v1.2s, #2 ; n=4
+sqshlu v24.2s, v1.2s, #2 ; n=4
+sqshlu v0.2d, v1.2d, #34 ; n=4
+sqshlu v24.2d, v1.2d, #34 ; n=4
+sqshlu v0.4h, v1.4h, #6 ; n=4
+sqshlu v24.4h, v1.4h, #0 ; n=4
+sqshlu v0.4s, v1.4s, #2 ; n=4
+sqshlu v24.4s, v1.4s, #2 ; n=4
+sqshlu v0.8h, v1.8h, #1 ; n=4
+sqshlu v24.8h, v1.8h, #14 ; n=4
+sqshlu v0.8b, v1.8b, #1 ; n=4
+sqshlu v24.8b, v1.8b, #6 ; n=4
+sqshl b0, b1, #3 ; n=4
+sqshl b24, b1, #1 ; n=4
+sqshl d0, d1, #34 ; n=4
+sqshl d24, d1, #2 ; n=4
+sqshl h0, h1, #1 ; n=4
+sqshl h24, h1, #8 ; n=4
+sqshl s0, s1, #2 ; n=4
+sqshl s24, s1, #2 ; n=4
+sqshl v0.16b, v1.16b, v2.16b ; n=4
+sqshl v24.16b, v1.16b, v2.16b ; n=4
+sqshl v0.16b, v1.16b, #0 ; n=4
+sqshl v24.16b, v1.16b, #0 ; n=4
+sqshl h0, h1, h2 ; n=4
+sqshl h24, h1, h2 ; n=4
+sqshl s0, s1, s2 ; n=4
+sqshl s24, s1, s2 ; n=4
+sqshl d0, d1, d2 ; n=4
+sqshl d24, d1, d2 ; n=4
+sqshl b0, b1, b2 ; n=4
+sqshl b24, b1, b2 ; n=4
+sqshl v0.2s, v1.2s, v2.2s ; n=4
+sqshl v24.2s, v1.2s, v2.2s ; n=4
+sqshl v0.2s, v1.2s, #2 ; n=4
+sqshl v24.2s, v1.2s, #2 ; n=4
+sqshl v0.2d, v1.2d, v2.2d ; n=4
+sqshl v24.2d, v1.2d, v2.2d ; n=4
+sqshl v0.2d, v1.2d, #34 ; n=4
+sqshl v24.2d, v1.2d, #34 ; n=4
+sqshl v0.4h, v1.4h, v2.4h ; n=4
+sqshl v24.4h, v1.4h, v2.4h ; n=4
+sqshl v0.4h, v1.4h, #1 ; n=4
+sqshl v24.4h, v1.4h, #10 ; n=4
+sqshl v0.4s, v1.4s, v2.4s ; n=4
+sqshl v24.4s, v1.4s, v2.4s ; n=4
+sqshl v0.4s, v1.4s, #2 ; n=4
+sqshl v24.4s, v1.4s, #2 ; n=4
+sqshl v0.8h, v1.8h, v2.8h ; n=4
+sqshl v24.8h, v1.8h, v2.8h ; n=4
+sqshl v0.8h, v1.8h, #11 ; n=4
+sqshl v24.8h, v1.8h, #5 ; n=4
+sqshl v0.8b, v1.8b, v2.8b ; n=4
+sqshl v24.8b, v1.8b, v2.8b ; n=4
+sqshl v0.8b, v1.8b, #5 ; n=4
+sqshl v24.8b, v1.8b, #1 ; n=4
+sqshrn b0, h1, #7 ; n=4
+sqshrn b24, h1, #7 ; n=4
+sqshrn h0, s1, #4 ; n=4
+sqshrn h24, s1, #10 ; n=4
+sqshrn s0, d1, #30 ; n=4
+sqshrn s24, d1, #30 ; n=4
+sqshrn2 v0.16b, v1.8h, #8 ; n=4
+sqshrn2 v24.16b, v1.8h, #8 ; n=4
+sqshrn v0.2s, v1.2d, #30 ; n=4
+sqshrn v24.2s, v1.2d, #30 ; n=4
+sqshrn v0.4h, v1.4s, #2 ; n=4
+sqshrn v24.4h, v1.4s, #8 ; n=4
+sqshrn2 v0.4s, v1.2d, #30 ; n=4
+sqshrn2 v24.4s, v1.2d, #30 ; n=4
+sqshrn2 v0.8h, v1.4s, #7 ; n=4
+sqshrn2 v24.8h, v1.4s, #13 ; n=4
+sqshrn v0.8b, v1.8h, #7 ; n=4
+sqshrn v24.8b, v1.8h, #7 ; n=4
+sqshrun b0, h1, #7 ; n=4
+sqshrun b24, h1, #6 ; n=4
+sqshrun h0, s1, #14 ; n=4
+sqshrun h24, s1, #1 ; n=4
+sqshrun s0, d1, #30 ; n=4
+sqshrun s24, d1, #30 ; n=4
+sqshrun2 v0.16b, v1.8h, #3 ; n=4
+sqshrun2 v24.16b, v1.8h, #7 ; n=4
+sqshrun v0.2s, v1.2d, #30 ; n=4
+sqshrun v24.2s, v1.2d, #30 ; n=4
+sqshrun v0.4h, v1.4s, #14 ; n=4
+sqshrun v24.4h, v1.4s, #16 ; n=4
+sqshrun2 v0.4s, v1.2d, #30 ; n=4
+sqshrun2 v24.4s, v1.2d, #30 ; n=4
+sqshrun2 v0.8h, v1.4s, #15 ; n=4
+sqshrun2 v24.8h, v1.4s, #4 ; n=4
+sqshrun v0.8b, v1.8h, #7 ; n=4
+sqshrun v24.8b, v1.8h, #4 ; n=4
+sqsub h0, h1, h2 ; n=4
+sqsub h24, h1, h2 ; n=4
+sqsub s0, s1, s2 ; n=4
+sqsub s24, s1, s2 ; n=4
+sqsub d0, d1, d2 ; n=4
+sqsub d24, d1, d2 ; n=4
+sqsub b0, b1, b2 ; n=4
+sqsub b24, b1, b2 ; n=4
+sqsub v0.2s, v1.2s, v2.2s ; n=4
+sqsub v24.2s, v1.2s, v2.2s ; n=4
+sqsub v0.2d, v1.2d, v2.2d ; n=4
+sqsub v24.2d, v1.2d, v2.2d ; n=4
+sqsub v0.4h, v1.4h, v2.4h ; n=4
+sqsub v24.4h, v1.4h, v2.4h ; n=4
+sqsub v0.4s, v1.4s, v2.4s ; n=4
+sqsub v24.4s, v1.4s, v2.4s ; n=4
+sqsub v0.8h, v1.8h, v2.8h ; n=4
+sqsub v24.8h, v1.8h, v2.8h ; n=4
+sqsub v0.8b, v1.8b, v2.8b ; n=4
+sqsub v24.8b, v1.8b, v2.8b ; n=4
+sqxtn2 v0.16b, v1.8h ; n=4
+sqxtn2 v24.16b, v1.8h ; n=4
+sqxtn h0, s1 ; n=4
+sqxtn h24, s1 ; n=4
+sqxtn s0, d1 ; n=4
+sqxtn s24, d1 ; n=4
+sqxtn b0, h1 ; n=4
+sqxtn b24, h1 ; n=4
+sqxtn v0.2s, v1.2d ; n=4
+sqxtn v24.2s, v1.2d ; n=4
+sqxtn2 v0.4s, v1.2d ; n=4
+sqxtn2 v24.4s, v1.2d ; n=4
+sqxtn2 v0.8h, v1.4s ; n=4
+sqxtn2 v24.8h, v1.4s ; n=4
+sqxtn v0.8b, v1.8h ; n=4
+sqxtn v24.8b, v1.8h ; n=4
+sqxtun2 v0.16b, v1.8h ; n=4
+sqxtun2 v24.16b, v1.8h ; n=4
+sqxtun h0, s1 ; n=4
+sqxtun h24, s1 ; n=4
+sqxtun s0, d1 ; n=4
+sqxtun s24, d1 ; n=4
+sqxtun b0, h1 ; n=4
+sqxtun b24, h1 ; n=4
+sqxtun v0.2s, v1.2d ; n=4
+sqxtun v24.2s, v1.2d ; n=4
+sqxtun v0.4h, v1.4s ; n=4
+sqxtun v24.4h, v1.4s ; n=4
+sqxtun2 v0.4s, v1.2d ; n=4
+sqxtun2 v24.4s, v1.2d ; n=4
+sqxtun2 v0.8h, v1.4s ; n=4
+sqxtun2 v24.8h, v1.4s ; n=4
+sqxtun v0.8b, v1.8h ; n=4
+sqxtun v24.8b, v1.8h ; n=4
+srhadd v0.16b, v1.16b, v2.16b ; n=4
+srhadd v24.16b, v1.16b, v2.16b ; n=4
+srhadd v0.2s, v1.2s, v2.2s ; n=4
+srhadd v24.2s, v1.2s, v2.2s ; n=4
+srhadd v0.4h, v1.4h, v2.4h ; n=4
+srhadd v24.4h, v1.4h, v2.4h ; n=4
+srhadd v0.4s, v1.4s, v2.4s ; n=4
+srhadd v24.4s, v1.4s, v2.4s ; n=4
+srhadd v0.8h, v1.8h, v2.8h ; n=4
+srhadd v24.8h, v1.8h, v2.8h ; n=4
+srhadd v0.8b, v1.8b, v2.8b ; n=4
+srhadd v24.8b, v1.8b, v2.8b ; n=4
+sri d0, d1, #62 ; n=4
+sri d24, d1, #30 ; n=4
+sri v0.16b, v1.16b, #8 ; n=4
+sri v24.16b, v1.16b, #3 ; n=4
+sri v0.2s, v1.2s, #30 ; n=4
+sri v24.2s, v1.2s, #30 ; n=4
+sri v0.4h, v1.4h, #8 ; n=4
+sri v24.4h, v1.4h, #14 ; n=4
+sri v0.4s, v1.4s, #30 ; n=4
+sri v24.4s, v1.4s, #30 ; n=4
+sri v0.8h, v1.8h, #13 ; n=4
+sri v24.8h, v1.8h, #15 ; n=4
+sri v0.8b, v1.8b, #7 ; n=4
+sri v24.8b, v1.8b, #7 ; n=4
+srshl v0.16b, v1.16b, v2.16b ; n=4
+srshl v24.16b, v1.16b, v2.16b ; n=4
+srshl d0, d1, d2 ; n=4
+srshl d24, d1, d2 ; n=4
+srshl v0.2s, v1.2s, v2.2s ; n=4
+srshl v24.2s, v1.2s, v2.2s ; n=4
+srshl v0.2d, v1.2d, v2.2d ; n=4
+srshl v24.2d, v1.2d, v2.2d ; n=4
+srshl v0.4h, v1.4h, v2.4h ; n=4
+srshl v24.4h, v1.4h, v2.4h ; n=4
+srshl v0.4s, v1.4s, v2.4s ; n=4
+srshl v24.4s, v1.4s, v2.4s ; n=4
+srshl v0.8h, v1.8h, v2.8h ; n=4
+srshl v24.8h, v1.8h, v2.8h ; n=4
+srshl v0.8b, v1.8b, v2.8b ; n=4
+srshl v24.8b, v1.8b, v2.8b ; n=4
+srshr d0, d1, #62 ; n=4
+srshr d24, d1, #30 ; n=4
+srshr v0.16b, v1.16b, #1 ; n=4
+srshr v24.16b, v1.16b, #7 ; n=4
+srshr v0.2s, v1.2s, #30 ; n=4
+srshr v24.2s, v1.2s, #30 ; n=4
+srshr v0.2d, v1.2d, #30 ; n=4
+srshr v24.2d, v1.2d, #30 ; n=4
+srshr v0.4h, v1.4h, #12 ; n=4
+srshr v24.4h, v1.4h, #16 ; n=4
+srshr v0.4s, v1.4s, #30 ; n=4
+srshr v24.4s, v1.4s, #30 ; n=4
+srshr v0.8h, v1.8h, #15 ; n=4
+srshr v24.8h, v1.8h, #4 ; n=4
+srshr v0.8b, v1.8b, #7 ; n=4
+srshr v24.8b, v1.8b, #4 ; n=4
+srsra d0, d1, #30 ; n=4
+srsra d24, d1, #30 ; n=4
+srsra v0.16b, v1.16b, #4 ; n=4
+srsra v24.16b, v1.16b, #8 ; n=4
+srsra v0.2s, v1.2s, #30 ; n=4
+srsra v24.2s, v1.2s, #30 ; n=4
+srsra v0.2d, v1.2d, #30 ; n=4
+srsra v24.2d, v1.2d, #30 ; n=4
+srsra v0.4h, v1.4h, #15 ; n=4
+srsra v24.4h, v1.4h, #15 ; n=4
+srsra v0.4s, v1.4s, #30 ; n=4
+srsra v24.4s, v1.4s, #30 ; n=4
+srsra v0.8h, v1.8h, #16 ; n=4
+srsra v24.8h, v1.8h, #5 ; n=4
+srsra v0.8b, v1.8b, #8 ; n=4
+srsra v24.8b, v1.8b, #5 ; n=4
+sshll2 v0.8h, v1.16b, #1 ; n=4
+sshll2 v24.8h, v1.16b, #1 ; n=4
+sshll v0.2d, v1.2s, #2 ; n=4
+sshll v24.2d, v1.2s, #2 ; n=4
+sshll2 v0.2d, v1.4s, #2 ; n=4
+sshll2 v24.2d, v1.4s, #2 ; n=4
+sshll2 v0.4s, v1.8h, #8 ; n=4
+sshll2 v24.4s, v1.8h, #0 ; n=4
+sshll v0.8h, v1.8b, #0 ; n=4
+sshll v24.8h, v1.8b, #0 ; n=4
+sshl v0.16b, v1.16b, v2.16b ; n=4
+sshl v24.16b, v1.16b, v2.16b ; n=4
+sshl d0, d1, d2 ; n=4
+sshl d24, d1, d2 ; n=4
+sshl v0.2s, v1.2s, v2.2s ; n=4
+sshl v24.2s, v1.2s, v2.2s ; n=4
+sshl v0.2d, v1.2d, v2.2d ; n=4
+sshl v24.2d, v1.2d, v2.2d ; n=4
+sshl v0.4h, v1.4h, v2.4h ; n=4
+sshl v24.4h, v1.4h, v2.4h ; n=4
+sshl v0.8h, v1.8h, v2.8h ; n=4
+sshl v24.8h, v1.8h, v2.8h ; n=4
+sshl v0.8b, v1.8b, v2.8b ; n=4
+sshl v24.8b, v1.8b, v2.8b ; n=4
+sshr v0.16b, v1.16b, #8 ; n=4
+sshr v24.16b, v1.16b, #7 ; n=4
+sshr v0.2s, v1.2s, #30 ; n=4
+sshr v24.2s, v1.2s, #30 ; n=4
+sshr v0.2d, v1.2d, #30 ; n=4
+sshr v24.2d, v1.2d, #30 ; n=4
+sshr v0.4h, v1.4h, #10 ; n=4
+sshr v24.4h, v1.4h, #16 ; n=4
+sshr v0.4s, v1.4s, #30 ; n=4
+sshr v24.4s, v1.4s, #30 ; n=4
+sshr v0.8b, v1.8b, #7 ; n=4
+sshr v24.8b, v1.8b, #7 ; n=4
+ssra d0, d1, #30 ; n=4
+ssra d24, d1, #30 ; n=4
+ssra v0.16b, v1.16b, #7 ; n=4
+ssra v24.16b, v1.16b, #8 ; n=4
+ssra v0.2s, v1.2s, #30 ; n=4
+ssra v24.2s, v1.2s, #30 ; n=4
+ssra v0.2d, v1.2d, #30 ; n=4
+ssra v24.2d, v1.2d, #30 ; n=4
+ssra v0.4h, v1.4h, #11 ; n=4
+ssra v24.4h, v1.4h, #15 ; n=4
+ssra v0.4s, v1.4s, #30 ; n=4
+ssra v24.4s, v1.4s, #30 ; n=4
+ssra v0.8h, v1.8h, #16 ; n=4
+ssra v24.8h, v1.8h, #3 ; n=4
+ssra v0.8b, v1.8b, #8 ; n=4
+ssra v24.8b, v1.8b, #3 ; n=4
+ssubl2 v0.8h, v1.16b, v2.16b ; n=4
+ssubl2 v24.8h, v1.16b, v2.16b ; n=4
+ssubl v0.2d, v1.2s, v2.2s ; n=4
+ssubl v24.2d, v1.2s, v2.2s ; n=4
+ssubl v0.4s, v1.4h, v2.4h ; n=4
+ssubl v24.4s, v1.4h, v2.4h ; n=4
+ssubl2 v0.2d, v1.4s, v2.4s ; n=4
+ssubl2 v24.2d, v1.4s, v2.4s ; n=4
+ssubl2 v0.4s, v1.8h, v2.8h ; n=4
+ssubl2 v24.4s, v1.8h, v2.8h ; n=4
+ssubl v0.8h, v1.8b, v2.8b ; n=4
+ssubl v24.8h, v1.8b, v2.8b ; n=4
+ssubw2 v0.8h, v1.8h, v2.16b ; n=4
+ssubw2 v24.8h, v1.8h, v2.16b ; n=4
+ssubw v0.2d, v1.2d, v2.2s ; n=4
+ssubw v24.2d, v1.2d, v2.2s ; n=4
+ssubw2 v0.2d, v1.2d, v2.4s ; n=4
+ssubw2 v24.2d, v1.2d, v2.4s ; n=4
+ssubw2 v0.4s, v1.4s, v2.8h ; n=4
+ssubw2 v24.4s, v1.4s, v2.8h ; n=4
+ssubw v0.8h, v1.8h, v2.8b ; n=4
+ssubw v24.8h, v1.8h, v2.8b ; n=4
+st1 { v0.16b, v1.16b, v2.16b, v3.16b }, [x1] ; addr=x1 n=4
+st1 { v24.16b, v25.16b, v26.16b, v27.16b }, [x1] ; addr=x1 n=4
+st1 { v0.16b, v1.16b, v2.16b, v3.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.16b, v25.16b, v26.16b, v27.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.1d, v1.1d, v2.1d, v3.1d }, [x1] ; addr=x1 n=4
+st1 { v24.1d, v25.1d, v26.1d, v27.1d }, [x1] ; addr=x1 n=4
+st1 { v0.1d, v1.1d, v2.1d, v3.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.1d, v25.1d, v26.1d, v27.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.2d, v1.2d, v2.2d, v3.2d }, [x1] ; addr=x1 n=4
+st1 { v24.2d, v25.2d, v26.2d, v27.2d }, [x1] ; addr=x1 n=4
+st1 { v0.2d, v1.2d, v2.2d, v3.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.2d, v25.2d, v26.2d, v27.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.2s, v1.2s, v2.2s, v3.2s }, [x1] ; addr=x1 n=4
+st1 { v24.2s, v25.2s, v26.2s, v27.2s }, [x1] ; addr=x1 n=4
+st1 { v0.2s, v1.2s, v2.2s, v3.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.2s, v25.2s, v26.2s, v27.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.4h, v1.4h, v2.4h, v3.4h }, [x1] ; addr=x1 n=4
+st1 { v24.4h, v25.4h, v26.4h, v27.4h }, [x1] ; addr=x1 n=4
+st1 { v0.4h, v1.4h, v2.4h, v3.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.4h, v25.4h, v26.4h, v27.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.4s, v1.4s, v2.4s, v3.4s }, [x1] ; addr=x1 n=4
+st1 { v24.4s, v25.4s, v26.4s, v27.4s }, [x1] ; addr=x1 n=4
+st1 { v0.4s, v1.4s, v2.4s, v3.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.4s, v25.4s, v26.4s, v27.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.8b, v1.8b, v2.8b, v3.8b }, [x1] ; addr=x1 n=4
+st1 { v24.8b, v25.8b, v26.8b, v27.8b }, [x1] ; addr=x1 n=4
+st1 { v0.8b, v1.8b, v2.8b, v3.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.8b, v25.8b, v26.8b, v27.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.8h, v1.8h, v2.8h, v3.8h }, [x1] ; addr=x1 n=4
+st1 { v24.8h, v25.8h, v26.8h, v27.8h }, [x1] ; addr=x1 n=4
+st1 { v0.8h, v1.8h, v2.8h, v3.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.8h, v25.8h, v26.8h, v27.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.1d }, [x1] ; addr=x1 n=4
+st1 { v24.1d }, [x1] ; addr=x1 n=4
+st1 { v0.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.2d }, [x1] ; addr=x1 n=4
+st1 { v24.2d }, [x1] ; addr=x1 n=4
+st1 { v0.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.2s }, [x1] ; addr=x1 n=4
+st1 { v24.2s }, [x1] ; addr=x1 n=4
+st1 { v0.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.4h }, [x1] ; addr=x1 n=4
+st1 { v24.4h }, [x1] ; addr=x1 n=4
+st1 { v0.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.4s }, [x1] ; addr=x1 n=4
+st1 { v24.4s }, [x1] ; addr=x1 n=4
+st1 { v0.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.8b }, [x1] ; addr=x1 n=4
+st1 { v24.8b }, [x1] ; addr=x1 n=4
+st1 { v0.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.8h }, [x1] ; addr=x1 n=4
+st1 { v24.8h }, [x1] ; addr=x1 n=4
+st1 { v0.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.16b, v1.16b, v2.16b }, [x1] ; addr=x1 n=4
+st1 { v24.16b, v25.16b, v26.16b }, [x1] ; addr=x1 n=4
+st1 { v0.16b, v1.16b, v2.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.16b, v25.16b, v26.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.1d, v1.1d, v2.1d }, [x1] ; addr=x1 n=4
+st1 { v24.1d, v25.1d, v26.1d }, [x1] ; addr=x1 n=4
+st1 { v0.1d, v1.1d, v2.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.1d, v25.1d, v26.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.2d, v1.2d, v2.2d }, [x1] ; addr=x1 n=4
+st1 { v24.2d, v25.2d, v26.2d }, [x1] ; addr=x1 n=4
+st1 { v0.2d, v1.2d, v2.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.2d, v25.2d, v26.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.2s, v1.2s, v2.2s }, [x1] ; addr=x1 n=4
+st1 { v24.2s, v25.2s, v26.2s }, [x1] ; addr=x1 n=4
+st1 { v0.2s, v1.2s, v2.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.2s, v25.2s, v26.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.4h, v1.4h, v2.4h }, [x1] ; addr=x1 n=4
+st1 { v24.4h, v25.4h, v26.4h }, [x1] ; addr=x1 n=4
+st1 { v0.4h, v1.4h, v2.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.4h, v25.4h, v26.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.4s, v1.4s, v2.4s }, [x1] ; addr=x1 n=4
+st1 { v24.4s, v25.4s, v26.4s }, [x1] ; addr=x1 n=4
+st1 { v0.4s, v1.4s, v2.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.4s, v25.4s, v26.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.8b, v1.8b, v2.8b }, [x1] ; addr=x1 n=4
+st1 { v24.8b, v25.8b, v26.8b }, [x1] ; addr=x1 n=4
+st1 { v0.8b, v1.8b, v2.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.8b, v25.8b, v26.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.8h, v1.8h, v2.8h }, [x1] ; addr=x1 n=4
+st1 { v24.8h, v25.8h, v26.8h }, [x1] ; addr=x1 n=4
+st1 { v0.8h, v1.8h, v2.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.8h, v25.8h, v26.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.16b, v1.16b }, [x1] ; addr=x1 n=4
+st1 { v24.16b, v25.16b }, [x1] ; addr=x1 n=4
+st1 { v0.16b, v1.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.16b, v25.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.1d, v1.1d }, [x1] ; addr=x1 n=4
+st1 { v24.1d, v25.1d }, [x1] ; addr=x1 n=4
+st1 { v0.1d, v1.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.1d, v25.1d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.2d, v1.2d }, [x1] ; addr=x1 n=4
+st1 { v24.2d, v25.2d }, [x1] ; addr=x1 n=4
+st1 { v0.2d, v1.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.2d, v25.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.2s, v1.2s }, [x1] ; addr=x1 n=4
+st1 { v24.2s, v25.2s }, [x1] ; addr=x1 n=4
+st1 { v0.2s, v1.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.2s, v25.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.4h, v1.4h }, [x1] ; addr=x1 n=4
+st1 { v24.4h, v25.4h }, [x1] ; addr=x1 n=4
+st1 { v0.4h, v1.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.4h, v25.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.4s, v1.4s }, [x1] ; addr=x1 n=4
+st1 { v24.4s, v25.4s }, [x1] ; addr=x1 n=4
+st1 { v0.4s, v1.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.4s, v25.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.8b, v1.8b }, [x1] ; addr=x1 n=4
+st1 { v24.8b, v25.8b }, [x1] ; addr=x1 n=4
+st1 { v0.8b, v1.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.8b, v25.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.8h, v1.8h }, [x1] ; addr=x1 n=4
+st1 { v24.8h, v25.8h }, [x1] ; addr=x1 n=4
+st1 { v0.8h, v1.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.8h, v25.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.h }[6], [x1] ; addr=x1 n=4
+st1 { v24.h }[0], [x1] ; addr=x1 n=4
+st1 { v0.h }[5], [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.h }[3], [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.s }[0], [x1] ; addr=x1 n=4
+st1 { v24.s }[0], [x1] ; addr=x1 n=4
+st1 { v0.s }[0], [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.s }[2], [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.d }[0], [x1] ; addr=x1 n=4
+st1 { v24.d }[0], [x1] ; addr=x1 n=4
+st1 { v0.d }[1], [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.d }[1], [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v0.b }[11], [x1], x2 ; addr=x1 small=x2 n=4
+st1 { v24.b }[11], [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v0.16b, v1.16b }, [x1] ; addr=x1 n=4
+st2 { v24.16b, v25.16b }, [x1] ; addr=x1 n=4
+st2 { v0.16b, v1.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v24.16b, v25.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v0.2d, v1.2d }, [x1] ; addr=x1 n=4
+st2 { v24.2d, v25.2d }, [x1] ; addr=x1 n=4
+st2 { v0.2d, v1.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v24.2d, v25.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v0.2s, v1.2s }, [x1] ; addr=x1 n=4
+st2 { v24.2s, v25.2s }, [x1] ; addr=x1 n=4
+st2 { v0.2s, v1.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v24.2s, v25.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v0.4h, v1.4h }, [x1] ; addr=x1 n=4
+st2 { v24.4h, v25.4h }, [x1] ; addr=x1 n=4
+st2 { v0.4s, v1.4s }, [x1] ; addr=x1 n=4
+st2 { v24.4s, v25.4s }, [x1] ; addr=x1 n=4
+st2 { v0.4s, v1.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v24.4s, v25.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v0.8b, v1.8b }, [x1] ; addr=x1 n=4
+st2 { v24.8b, v25.8b }, [x1] ; addr=x1 n=4
+st2 { v0.8b, v1.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v24.8b, v25.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v0.8h, v1.8h }, [x1] ; addr=x1 n=4
+st2 { v24.8h, v25.8h }, [x1] ; addr=x1 n=4
+st2 { v0.8h, v1.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v24.8h, v25.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v0.h, v1.h }[7], [x1] ; addr=x1 n=4
+st2 { v24.h, v25.h }[6], [x1] ; addr=x1 n=4
+st2 { v0.h, v1.h }[6], [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v24.h, v25.h }[0], [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v0.s, v1.s }[3], [x1] ; addr=x1 n=4
+st2 { v24.s, v25.s }[0], [x1] ; addr=x1 n=4
+st2 { v0.s, v1.s }[0], [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v24.s, v25.s }[0], [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v0.d, v1.d }[1], [x1] ; addr=x1 n=4
+st2 { v24.d, v25.d }[0], [x1] ; addr=x1 n=4
+st2 { v0.d, v1.d }[0], [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v24.d, v25.d }[0], [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v0.b, v1.b }[11], [x1] ; addr=x1 n=4
+st2 { v24.b, v25.b }[3], [x1] ; addr=x1 n=4
+st2 { v0.b, v1.b }[3], [x1], x2 ; addr=x1 small=x2 n=4
+st2 { v24.b, v25.b }[3], [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v0.16b, v1.16b, v2.16b }, [x1] ; addr=x1 n=4
+st3 { v24.16b, v25.16b, v26.16b }, [x1] ; addr=x1 n=4
+st3 { v0.16b, v1.16b, v2.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v24.16b, v25.16b, v26.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v0.2d, v1.2d, v2.2d }, [x1] ; addr=x1 n=4
+st3 { v24.2d, v25.2d, v26.2d }, [x1] ; addr=x1 n=4
+st3 { v0.2d, v1.2d, v2.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v24.2d, v25.2d, v26.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v0.2s, v1.2s, v2.2s }, [x1] ; addr=x1 n=4
+st3 { v24.2s, v25.2s, v26.2s }, [x1] ; addr=x1 n=4
+st3 { v0.2s, v1.2s, v2.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v24.2s, v25.2s, v26.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v0.4h, v1.4h, v2.4h }, [x1] ; addr=x1 n=4
+st3 { v24.4h, v25.4h, v26.4h }, [x1] ; addr=x1 n=4
+st3 { v0.4h, v1.4h, v2.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v24.4h, v25.4h, v26.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v0.4s, v1.4s, v2.4s }, [x1] ; addr=x1 n=4
+st3 { v24.4s, v25.4s, v26.4s }, [x1] ; addr=x1 n=4
+st3 { v0.4s, v1.4s, v2.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v24.4s, v25.4s, v26.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v0.8b, v1.8b, v2.8b }, [x1] ; addr=x1 n=4
+st3 { v24.8b, v25.8b, v26.8b }, [x1] ; addr=x1 n=4
+st3 { v0.8b, v1.8b, v2.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v24.8b, v25.8b, v26.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v0.8h, v1.8h, v2.8h }, [x1] ; addr=x1 n=4
+st3 { v24.8h, v25.8h, v26.8h }, [x1] ; addr=x1 n=4
+st3 { v0.8h, v1.8h, v2.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v24.8h, v25.8h, v26.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v0.h, v1.h, v2.h }[6], [x1] ; addr=x1 n=4
+st3 { v24.h, v25.h, v26.h }[5], [x1] ; addr=x1 n=4
+st3 { v0.h, v1.h, v2.h }[5], [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v24.h, v25.h, v26.h }[3], [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v0.s, v1.s, v2.s }[0], [x1] ; addr=x1 n=4
+st3 { v24.s, v25.s, v26.s }[0], [x1] ; addr=x1 n=4
+st3 { v0.s, v1.s, v2.s }[0], [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v24.s, v25.s, v26.s }[1], [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v0.d, v1.d, v2.d }[0], [x1] ; addr=x1 n=4
+st3 { v24.d, v25.d, v26.d }[1], [x1] ; addr=x1 n=4
+st3 { v0.d, v1.d, v2.d }[1], [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v24.d, v25.d, v26.d }[1], [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v0.b, v1.b, v2.b }[1], [x1] ; addr=x1 n=4
+st3 { v24.b, v25.b, v26.b }[0], [x1] ; addr=x1 n=4
+st3 { v0.b, v1.b, v2.b }[0], [x1], x2 ; addr=x1 small=x2 n=4
+st3 { v24.b, v25.b, v26.b }[6], [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v0.16b, v1.16b, v2.16b, v3.16b }, [x1] ; addr=x1 n=4
+st4 { v24.16b, v25.16b, v26.16b, v27.16b }, [x1] ; addr=x1 n=4
+st4 { v0.16b, v1.16b, v2.16b, v3.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v24.16b, v25.16b, v26.16b, v27.16b }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v0.2d, v1.2d, v2.2d, v3.2d }, [x1] ; addr=x1 n=4
+st4 { v24.2d, v25.2d, v26.2d, v27.2d }, [x1] ; addr=x1 n=4
+st4 { v0.2d, v1.2d, v2.2d, v3.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v24.2d, v25.2d, v26.2d, v27.2d }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v0.2s, v1.2s, v2.2s, v3.2s }, [x1] ; addr=x1 n=4
+st4 { v24.2s, v25.2s, v26.2s, v27.2s }, [x1] ; addr=x1 n=4
+st4 { v0.2s, v1.2s, v2.2s, v3.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v24.2s, v25.2s, v26.2s, v27.2s }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v0.4h, v1.4h, v2.4h, v3.4h }, [x1] ; addr=x1 n=4
+st4 { v24.4h, v25.4h, v26.4h, v27.4h }, [x1] ; addr=x1 n=4
+st4 { v0.4h, v1.4h, v2.4h, v3.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v24.4h, v25.4h, v26.4h, v27.4h }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v0.4s, v1.4s, v2.4s, v3.4s }, [x1] ; addr=x1 n=4
+st4 { v24.4s, v25.4s, v26.4s, v27.4s }, [x1] ; addr=x1 n=4
+st4 { v0.4s, v1.4s, v2.4s, v3.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v24.4s, v25.4s, v26.4s, v27.4s }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v0.8b, v1.8b, v2.8b, v3.8b }, [x1] ; addr=x1 n=4
+st4 { v24.8b, v25.8b, v26.8b, v27.8b }, [x1] ; addr=x1 n=4
+st4 { v0.8b, v1.8b, v2.8b, v3.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v24.8b, v25.8b, v26.8b, v27.8b }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v0.8h, v1.8h, v2.8h, v3.8h }, [x1] ; addr=x1 n=4
+st4 { v24.8h, v25.8h, v26.8h, v27.8h }, [x1] ; addr=x1 n=4
+st4 { v0.8h, v1.8h, v2.8h, v3.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v24.8h, v25.8h, v26.8h, v27.8h }, [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v0.h, v1.h, v2.h, v3.h }[1], [x1] ; addr=x1 n=4
+st4 { v24.h, v25.h, v26.h, v27.h }[6], [x1] ; addr=x1 n=4
+st4 { v0.h, v1.h, v2.h, v3.h }[6], [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v24.h, v25.h, v26.h, v27.h }[5], [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v0.s, v1.s, v2.s, v3.s }[3], [x1] ; addr=x1 n=4
+st4 { v24.s, v25.s, v26.s, v27.s }[0], [x1] ; addr=x1 n=4
+st4 { v0.s, v1.s, v2.s, v3.s }[0], [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v24.s, v25.s, v26.s, v27.s }[0], [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v0.d, v1.d, v2.d, v3.d }[0], [x1] ; addr=x1 n=4
+st4 { v24.d, v25.d, v26.d, v27.d }[0], [x1] ; addr=x1 n=4
+st4 { v0.d, v1.d, v2.d, v3.d }[0], [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v24.d, v25.d, v26.d, v27.d }[1], [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v0.b, v1.b, v2.b, v3.b }[3], [x1] ; addr=x1 n=4
+st4 { v24.b, v25.b, v26.b, v27.b }[2], [x1] ; addr=x1 n=4
+st4 { v0.b, v1.b, v2.b, v3.b }[2], [x1], x2 ; addr=x1 small=x2 n=4
+st4 { v24.b, v25.b, v26.b, v27.b }[0], [x1], x2 ; addr=x1 small=x2 n=4
+subhn v0.2s, v1.2d, v2.2d ; n=4
+subhn v24.2s, v1.2d, v2.2d ; n=4
+subhn2 v0.4s, v1.2d, v2.2d ; n=4
+subhn2 v24.4s, v1.2d, v2.2d ; n=4
+subhn v0.4h, v1.4s, v2.4s ; n=4
+subhn v24.4h, v1.4s, v2.4s ; n=4
+subhn2 v0.8h, v1.4s, v2.4s ; n=4
+subhn2 v24.8h, v1.4s, v2.4s ; n=4
+subhn2 v0.16b, v1.8h, v2.8h ; n=4
+subhn2 v24.16b, v1.8h, v2.8h ; n=4
+subhn v0.8b, v1.8h, v2.8h ; n=4
+subhn v24.8b, v1.8h, v2.8h ; n=4
+sub v0.16b, v1.16b, v2.16b ; n=4
+sub v24.16b, v1.16b, v2.16b ; n=4
+sub v0.2s, v1.2s, v2.2s ; n=4
+sub v24.2s, v1.2s, v2.2s ; n=4
+sub v0.2d, v1.2d, v2.2d ; n=4
+sub v24.2d, v1.2d, v2.2d ; n=4
+sub v0.4h, v1.4h, v2.4h ; n=4
+sub v24.4h, v1.4h, v2.4h ; n=4
+sub v0.8h, v1.8h, v2.8h ; n=4
+sub v24.8h, v1.8h, v2.8h ; n=4
+sub v0.8b, v1.8b, v2.8b ; n=4
+sub v24.8b, v1.8b, v2.8b ; n=4
+suqadd v0.16b, v1.16b ; n=4
+suqadd v24.16b, v1.16b ; n=4
+suqadd h0, h1 ; n=4
+suqadd h24, h1 ; n=4
+suqadd s0, s1 ; n=4
+suqadd s24, s1 ; n=4
+suqadd d0, d1 ; n=4
+suqadd d24, d1 ; n=4
+suqadd b0, b1 ; n=4
+suqadd b24, b1 ; n=4
+suqadd v0.2s, v1.2s ; n=4
+suqadd v24.2s, v1.2s ; n=4
+suqadd v0.2d, v1.2d ; n=4
+suqadd v24.2d, v1.2d ; n=4
+suqadd v0.4h, v1.4h ; n=4
+suqadd v24.4h, v1.4h ; n=4
+suqadd v0.4s, v1.4s ; n=4
+suqadd v24.4s, v1.4s ; n=4
+suqadd v0.8h, v1.8h ; n=4
+suqadd v24.8h, v1.8h ; n=4
+suqadd v0.8b, v1.8b ; n=4
+suqadd v24.8b, v1.8b ; n=4
+tbl v0.16b, { v1.16b, v2.16b, v3.16b, v4.16b }, v2.16b ; n=4
+tbl v24.16b, { v1.16b, v2.16b, v3.16b, v4.16b }, v2.16b ; n=4
+tbl v0.16b, { v1.16b, v2.16b, v3.16b }, v2.16b ; n=4
+tbl v24.16b, { v1.16b, v2.16b, v3.16b }, v2.16b ; n=4
+tbl v0.16b, { v1.16b, v2.16b }, v2.16b ; n=4
+tbl v24.16b, { v1.16b, v2.16b }, v2.16b ; n=4
+tbl v0.8b, { v1.16b, v2.16b, v3.16b, v4.16b }, v2.8b ; n=4
+tbl v24.8b, { v1.16b, v2.16b, v3.16b, v4.16b }, v2.8b ; n=4
+tbl v0.8b, { v1.16b }, v2.8b ; n=4
+tbl v24.8b, { v1.16b }, v2.8b ; n=4
+tbl v0.8b, { v1.16b, v2.16b, v3.16b }, v2.8b ; n=4
+tbl v24.8b, { v1.16b, v2.16b, v3.16b }, v2.8b ; n=4
+tbx v0.16b, { v1.16b, v2.16b, v3.16b, v4.16b }, v2.16b ; n=4
+tbx v24.16b, { v1.16b, v2.16b, v3.16b, v4.16b }, v2.16b ; n=4
+tbx v0.16b, { v1.16b }, v2.16b ; n=4
+tbx v24.16b, { v1.16b }, v2.16b ; n=4
+tbx v0.16b, { v1.16b, v2.16b }, v2.16b ; n=4
+tbx v24.16b, { v1.16b, v2.16b }, v2.16b ; n=4
+tbx v0.8b, { v1.16b, v2.16b, v3.16b, v4.16b }, v2.8b ; n=4
+tbx v24.8b, { v1.16b, v2.16b, v3.16b, v4.16b }, v2.8b ; n=4
+tbx v0.8b, { v1.16b }, v2.8b ; n=4
+tbx v24.8b, { v1.16b }, v2.8b ; n=4
+tbx v0.8b, { v1.16b, v2.16b, v3.16b }, v2.8b ; n=4
+tbx v24.8b, { v1.16b, v2.16b, v3.16b }, v2.8b ; n=4
+tbx v0.8b, { v1.16b, v2.16b }, v2.8b ; n=4
+tbx v24.8b, { v1.16b, v2.16b }, v2.8b ; n=4
+trn1 v0.16b, v1.16b, v2.16b ; n=4
+trn1 v24.16b, v1.16b, v2.16b ; n=4
+trn1 v0.2s, v1.2s, v2.2s ; n=4
+trn1 v24.2s, v1.2s, v2.2s ; n=4
+trn1 v0.2d, v1.2d, v2.2d ; n=4
+trn1 v24.2d, v1.2d, v2.2d ; n=4
+trn1 v0.4h, v1.4h, v2.4h ; n=4
+trn1 v24.4h, v1.4h, v2.4h ; n=4
+trn1 v0.4s, v1.4s, v2.4s ; n=4
+trn1 v24.4s, v1.4s, v2.4s ; n=4
+trn1 v0.8b, v1.8b, v2.8b ; n=4
+trn1 v24.8b, v1.8b, v2.8b ; n=4
+trn2 v0.16b, v1.16b, v2.16b ; n=4
+trn2 v24.16b, v1.16b, v2.16b ; n=4
+trn2 v0.2s, v1.2s, v2.2s ; n=4
+trn2 v24.2s, v1.2s, v2.2s ; n=4
+trn2 v0.4h, v1.4h, v2.4h ; n=4
+trn2 v24.4h, v1.4h, v2.4h ; n=4
+trn2 v0.4s, v1.4s, v2.4s ; n=4
+trn2 v24.4s, v1.4s, v2.4s ; n=4
+trn2 v0.8h, v1.8h, v2.8h ; n=4
+trn2 v24.8h, v1.8h, v2.8h ; n=4
+trn2 v0.8b, v1.8b, v2.8b ; n=4
+trn2 v24.8b, v1.8b, v2.8b ; n=4
+uabal2 v0.8h, v1.16b, v2.16b ; n=4
+uabal2 v24.8h, v1.16b, v2.16b ; n=4
+uabal v0.2d, v1.2s, v2.2s ; n=4
+uabal v24.2d, v1.2s, v2.2s ; n=4
+uabal v0.4s, v1.4h, v2.4h ; n=4
+uabal v24.4s, v1.4h, v2.4h ; n=4
+uabal2 v0.2d, v1.4s, v2.4s ; n=4
+uabal2 v24.2d, v1.4s, v2.4s ; n=4
+uabal2 v0.4s, v1.8h, v2.8h ; n=4
+uabal2 v24.4s, v1.8h, v2.8h ; n=4
+uabal v0.8h, v1.8b, v2.8b ; n=4
+uabal v24.8h, v1.8b, v2.8b ; n=4
+uaba v0.16b, v1.16b, v2.16b ; n=4
+uaba v24.16b, v1.16b, v2.16b ; n=4
+uaba v0.2s, v1.2s, v2.2s ; n=4
+uaba v24.2s, v1.2s, v2.2s ; n=4
+uaba v0.4h, v1.4h, v2.4h ; n=4
+uaba v24.4h, v1.4h, v2.4h ; n=4
+uaba v0.4s, v1.4s, v2.4s ; n=4
+uaba v24.4s, v1.4s, v2.4s ; n=4
+uaba v0.8h, v1.8h, v2.8h ; n=4
+uaba v24.8h, v1.8h, v2.8h ; n=4
+uaba v0.8b, v1.8b, v2.8b ; n=4
+uaba v24.8b, v1.8b, v2.8b ; n=4
+uabdl2 v0.8h, v1.16b, v2.16b ; n=4
+uabdl2 v24.8h, v1.16b, v2.16b ; n=4
+uabdl v0.2d, v1.2s, v2.2s ; n=4
+uabdl v24.2d, v1.2s, v2.2s ; n=4
+uabdl v0.4s, v1.4h, v2.4h ; n=4
+uabdl v24.4s, v1.4h, v2.4h ; n=4
+uabdl2 v0.2d, v1.4s, v2.4s ; n=4
+uabdl2 v24.2d, v1.4s, v2.4s ; n=4
+uabdl2 v0.4s, v1.8h, v2.8h ; n=4
+uabdl2 v24.4s, v1.8h, v2.8h ; n=4
+uabdl v0.8h, v1.8b, v2.8b ; n=4
+uabdl v24.8h, v1.8b, v2.8b ; n=4
+uabd v0.16b, v1.16b, v2.16b ; n=4
+uabd v24.16b, v1.16b, v2.16b ; n=4
+uabd v0.2s, v1.2s, v2.2s ; n=4
+uabd v24.2s, v1.2s, v2.2s ; n=4
+uabd v0.4h, v1.4h, v2.4h ; n=4
+uabd v24.4h, v1.4h, v2.4h ; n=4
+uabd v0.4s, v1.4s, v2.4s ; n=4
+uabd v24.4s, v1.4s, v2.4s ; n=4
+uabd v0.8h, v1.8h, v2.8h ; n=4
+uabd v24.8h, v1.8h, v2.8h ; n=4
+uabd v0.8b, v1.8b, v2.8b ; n=4
+uabd v24.8b, v1.8b, v2.8b ; n=4
+uadalp v0.8h, v1.16b ; n=4
+uadalp v24.8h, v1.16b ; n=4
+uadalp v0.1d, v1.2s ; n=4
+uadalp v24.1d, v1.2s ; n=4
+uadalp v0.2s, v1.4h ; n=4
+uadalp v24.2s, v1.4h ; n=4
+uadalp v0.2d, v1.4s ; n=4
+uadalp v24.2d, v1.4s ; n=4
+uadalp v0.4s, v1.8h ; n=4
+uadalp v24.4s, v1.8h ; n=4
+uadalp v0.4h, v1.8b ; n=4
+uadalp v24.4h, v1.8b ; n=4
+uaddlp v0.8h, v1.16b ; n=4
+uaddlp v24.8h, v1.16b ; n=4
+uaddlp v0.1d, v1.2s ; n=4
+uaddlp v24.1d, v1.2s ; n=4
+uaddlp v0.2s, v1.4h ; n=4
+uaddlp v24.2s, v1.4h ; n=4
+uaddlp v0.2d, v1.4s ; n=4
+uaddlp v24.2d, v1.4s ; n=4
+uaddlp v0.4s, v1.8h ; n=4
+uaddlp v24.4s, v1.8h ; n=4
+uaddlp v0.4h, v1.8b ; n=4
+uaddlp v24.4h, v1.8b ; n=4
+uaddlv h0, v1.16b ; n=4
+uaddlv h24, v1.16b ; n=4
+uaddlv s0, v1.4h ; n=4
+uaddlv s24, v1.4h ; n=4
+uaddlv s0, v1.8h ; n=4
+uaddlv s24, v1.8h ; n=4
+uaddlv h0, v1.8b ; n=4
+uaddlv h24, v1.8b ; n=4
+uaddl2 v0.8h, v1.16b, v2.16b ; n=4
+uaddl2 v24.8h, v1.16b, v2.16b ; n=4
+uaddl v0.2d, v1.2s, v2.2s ; n=4
+uaddl v24.2d, v1.2s, v2.2s ; n=4
+uaddl v0.4s, v1.4h, v2.4h ; n=4
+uaddl v24.4s, v1.4h, v2.4h ; n=4
+uaddl2 v0.4s, v1.8h, v2.8h ; n=4
+uaddl2 v24.4s, v1.8h, v2.8h ; n=4
+uaddl v0.8h, v1.8b, v2.8b ; n=4
+uaddl v24.8h, v1.8b, v2.8b ; n=4
+uaddw2 v0.8h, v1.8h, v2.16b ; n=4
+uaddw2 v24.8h, v1.8h, v2.16b ; n=4
+uaddw v0.2d, v1.2d, v2.2s ; n=4
+uaddw v24.2d, v1.2d, v2.2s ; n=4
+uaddw v0.4s, v1.4s, v2.4h ; n=4
+uaddw v24.4s, v1.4s, v2.4h ; n=4
+uaddw2 v0.2d, v1.2d, v2.4s ; n=4
+uaddw2 v24.2d, v1.2d, v2.4s ; n=4
+uaddw2 v0.4s, v1.4s, v2.8h ; n=4
+uaddw2 v24.4s, v1.4s, v2.8h ; n=4
+uaddw v0.8h, v1.8h, v2.8b ; n=4
+uaddw v24.8h, v1.8h, v2.8b ; n=4
+ucvtf v0.2s, v1.2s ; n=4
+ucvtf v24.2s, v1.2s ; n=4 fpcr=03c00000
+ucvtf v0.4s, v1.4s ; n=4
+ucvtf v24.4s, v1.4s ; n=4 fpcr=03c00000
+uhadd v0.16b, v1.16b, v2.16b ; n=4
+uhadd v24.16b, v1.16b, v2.16b ; n=4
+uhadd v0.2s, v1.2s, v2.2s ; n=4
+uhadd v24.2s, v1.2s, v2.2s ; n=4
+uhadd v0.4h, v1.4h, v2.4h ; n=4
+uhadd v24.4h, v1.4h, v2.4h ; n=4
+uhadd v0.4s, v1.4s, v2.4s ; n=4
+uhadd v24.4s, v1.4s, v2.4s ; n=4
+uhadd v0.8h, v1.8h, v2.8h ; n=4
+uhadd v24.8h, v1.8h, v2.8h ; n=4
+uhadd v0.8b, v1.8b, v2.8b ; n=4
+uhadd v24.8b, v1.8b, v2.8b ; n=4
+uhsub v0.16b, v1.16b, v2.16b ; n=4
+uhsub v24.16b, v1.16b, v2.16b ; n=4
+uhsub v0.2s, v1.2s, v2.2s ; n=4
+uhsub v24.2s, v1.2s, v2.2s ; n=4
+uhsub v0.4h, v1.4h, v2.4h ; n=4
+uhsub v24.4h, v1.4h, v2.4h ; n=4
+uhsub v0.4s, v1.4s, v2.4s ; n=4
+uhsub v24.4s, v1.4s, v2.4s ; n=4
+uhsub v0.8h, v1.8h, v2.8h ; n=4
+uhsub v24.8h, v1.8h, v2.8h ; n=4
+uhsub v0.8b, v1.8b, v2.8b ; n=4
+uhsub v24.8b, v1.8b, v2.8b ; n=4
+umaxp v0.16b, v1.16b, v2.16b ; n=4
+umaxp v24.16b, v1.16b, v2.16b ; n=4
+umaxp v0.2s, v1.2s, v2.2s ; n=4
+umaxp v24.2s, v1.2s, v2.2s ; n=4
+umaxp v0.4h, v1.4h, v2.4h ; n=4
+umaxp v24.4h, v1.4h, v2.4h ; n=4
+umaxp v0.4s, v1.4s, v2.4s ; n=4
+umaxp v24.4s, v1.4s, v2.4s ; n=4
+umaxp v0.8h, v1.8h, v2.8h ; n=4
+umaxp v24.8h, v1.8h, v2.8h ; n=4
+umaxp v0.8b, v1.8b, v2.8b ; n=4
+umaxp v24.8b, v1.8b, v2.8b ; n=4
+umaxv b0, v1.16b ; n=4
+umaxv b24, v1.16b ; n=4
+umaxv h0, v1.4h ; n=4
+umaxv h24, v1.4h ; n=4
+umaxv s0, v1.4s ; n=4
+umaxv s24, v1.4s ; n=4
+umaxv h0, v1.8h ; n=4
+umaxv h24, v1.8h ; n=4
+umaxv b0, v1.8b ; n=4
+umaxv b24, v1.8b ; n=4
+umax v0.16b, v1.16b, v2.16b ; n=4
+umax v24.16b, v1.16b, v2.16b ; n=4
+umax v0.2s, v1.2s, v2.2s ; n=4
+umax v24.2s, v1.2s, v2.2s ; n=4
+umax v0.4h, v1.4h, v2.4h ; n=4
+umax v24.4h, v1.4h, v2.4h ; n=4
+umax v0.4s, v1.4s, v2.4s ; n=4
+umax v24.4s, v1.4s, v2.4s ; n=4
+umax v0.8h, v1.8h, v2.8h ; n=4
+umax v24.8h, v1.8h, v2.8h ; n=4
+umax v0.8b, v1.8b, v2.8b ; n=4
+umax v24.8b, v1.8b, v2.8b ; n=4
+uminp v0.16b, v1.16b, v2.16b ; n=4
+uminp v24.16b, v1.16b, v2.16b ; n=4
+uminp v0.2s, v1.2s, v2.2s ; n=4
+uminp v24.2s, v1.2s, v2.2s ; n=4
+uminp v0.4h, v1.4h, v2.4h ; n=4
+uminp v24.4h, v1.4h, v2.4h ; n=4
+uminp v0.4s, v1.4s, v2.4s ; n=4
+uminp v24.4s, v1.4s, v2.4s ; n=4
+uminp v0.8h, v1.8h, v2.8h ; n=4
+uminp v24.8h, v1.8h, v2.8h ; n=4
+uminp v0.8b, v1.8b, v2.8b ; n=4
+uminp v24.8b, v1.8b, v2.8b ; n=4
+uminv b0, v1.16b ; n=4
+uminv b24, v1.16b ; n=4
+uminv h0, v1.4h ; n=4
+uminv h24, v1.4h ; n=4
+uminv s0, v1.4s ; n=4
+uminv s24, v1.4s ; n=4
+uminv b0, v1.8b ; n=4
+uminv b24, v1.8b ; n=4
+umin v0.2s, v1.2s, v2.2s ; n=4
+umin v24.2s, v1.2s, v2.2s ; n=4
+umin v0.4h, v1.4h, v2.4h ; n=4
+umin v24.4h, v1.4h, v2.4h ; n=4
+umin v0.4s, v1.4s, v2.4s ; n=4
+umin v24.4s, v1.4s, v2.4s ; n=4
+umin v0.8h, v1.8h, v2.8h ; n=4
+umin v24.8h, v1.8h, v2.8h ; n=4
+umin v0.8b, v1.8b, v2.8b ; n=4
+umin v24.8b, v1.8b, v2.8b ; n=4
+umlal2 v0.8h, v1.16b, v2.16b ; n=4
+umlal2 v24.8h, v1.16b, v2.16b ; n=4
+umlal v0.2d, v1.2s, v2.s[1] ; n=4
+umlal v24.2d, v1.2s, v2.s[1] ; n=4
+umlal v0.2d, v1.2s, v2.2s ; n=4
+umlal v24.2d, v1.2s, v2.2s ; n=4
+umlal v0.4s, v1.4h, v2.h[4] ; n=4
+umlal v24.4s, v1.4h, v2.h[0] ; n=4
+umlal v0.4s, v1.4h, v2.4h ; n=4
+umlal v24.4s, v1.4h, v2.4h ; n=4
+umlal2 v0.2d, v1.4s, v2.s[0] ; n=4
+umlal2 v24.2d, v1.4s, v2.s[0] ; n=4
+umlal2 v0.2d, v1.4s, v2.4s ; n=4
+umlal2 v24.2d, v1.4s, v2.4s ; n=4
+umlal2 v0.4s, v1.8h, v2.h[2] ; n=4
+umlal2 v24.4s, v1.8h, v2.h[2] ; n=4
+umlal2 v0.4s, v1.8h, v2.8h ; n=4
+umlal2 v24.4s, v1.8h, v2.8h ; n=4
+umlal v0.8h, v1.8b, v2.8b ; n=4
+umlal v24.8h, v1.8b, v2.8b ; n=4
+umlsl2 v0.8h, v1.16b, v2.16b ; n=4
+umlsl2 v24.8h, v1.16b, v2.16b ; n=4
+umlsl v0.2d, v1.2s, v2.s[1] ; n=4
+umlsl v24.2d, v1.2s, v2.s[1] ; n=4
+umlsl v0.2d, v1.2s, v2.2s ; n=4
+umlsl v24.2d, v1.2s, v2.2s ; n=4
+umlsl v0.4s, v1.4h, v2.h[6] ; n=4
+umlsl v24.4s, v1.4h, v2.h[0] ; n=4
+umlsl v0.4s, v1.4h, v2.4h ; n=4
+umlsl v24.4s, v1.4h, v2.4h ; n=4
+umlsl2 v0.2d, v1.4s, v2.s[0] ; n=4
+umlsl2 v24.2d, v1.4s, v2.s[1] ; n=4
+umlsl2 v0.2d, v1.4s, v2.4s ; n=4
+umlsl2 v24.2d, v1.4s, v2.4s ; n=4
+umlsl2 v0.4s, v1.8h, v2.h[2] ; n=4
+umlsl2 v24.4s, v1.8h, v2.h[4] ; n=4
+umlsl2 v0.4s, v1.8h, v2.8h ; n=4
+umlsl2 v24.4s, v1.8h, v2.8h ; n=4
+umlsl v0.8h, v1.8b, v2.8b ; n=4
+umlsl v24.8h, v1.8b, v2.8b ; n=4
+umov w0, v1.h[0] ; n=4
+umov w24, v1.h[0] ; n=4
+mov w0, v1.s[1] ; n=4
+mov w24, v1.s[1] ; n=4
+mov w0, v1.s[0] ; n=4
+mov w24, v1.s[0] ; n=4
+mov x0, v1.d[0] ; n=4
+mov x24, v1.d[0] ; n=4
+umov w0, v1.b[9] ; n=4
+umov w24, v1.b[5] ; n=4
+umov w0, v1.b[0] ; n=4
+umov w24, v1.b[0] ; n=4
+umull2 v0.8h, v1.16b, v2.16b ; n=4
+umull2 v24.8h, v1.16b, v2.16b ; n=4
+umull v0.2d, v1.2s, v2.s[1] ; n=4
+umull v24.2d, v1.2s, v2.s[2] ; n=4
+umull v0.2d, v1.2s, v2.2s ; n=4
+umull v24.2d, v1.2s, v2.2s ; n=4
+umull v0.4s, v1.4h, v2.h[0] ; n=4
+umull v24.4s, v1.4h, v2.h[2] ; n=4
+umull2 v0.2d, v1.4s, v2.s[1] ; n=4
+umull2 v24.2d, v1.4s, v2.s[1] ; n=4
+umull2 v0.2d, v1.4s, v2.4s ; n=4
+umull2 v24.2d, v1.4s, v2.4s ; n=4
+umull2 v0.4s, v1.8h, v2.h[4] ; n=4
+umull2 v24.4s, v1.8h, v2.h[4] ; n=4
+umull2 v0.4s, v1.8h, v2.8h ; n=4
+umull2 v24.4s, v1.8h, v2.8h ; n=4
+umull v0.8h, v1.8b, v2.8b ; n=4
+umull v24.8h, v1.8b, v2.8b ; n=4
+uqadd v0.16b, v1.16b, v2.16b ; n=4
+uqadd v24.16b, v1.16b, v2.16b ; n=4
+uqadd h0, h1, h2 ; n=4
+uqadd h24, h1, h2 ; n=4
+uqadd s0, s1, s2 ; n=4
+uqadd s24, s1, s2 ; n=4
+uqadd d0, d1, d2 ; n=4
+uqadd d24, d1, d2 ; n=4
+uqadd b0, b1, b2 ; n=4
+uqadd b24, b1, b2 ; n=4
+uqadd v0.2s, v1.2s, v2.2s ; n=4
+uqadd v24.2s, v1.2s, v2.2s ; n=4
+uqadd v0.2d, v1.2d, v2.2d ; n=4
+uqadd v24.2d, v1.2d, v2.2d ; n=4
+uqadd v0.4h, v1.4h, v2.4h ; n=4
+uqadd v24.4h, v1.4h, v2.4h ; n=4
+uqadd v0.4s, v1.4s, v2.4s ; n=4
+uqadd v24.4s, v1.4s, v2.4s ; n=4
+uqadd v0.8b, v1.8b, v2.8b ; n=4
+uqadd v24.8b, v1.8b, v2.8b ; n=4
+uqrshl v0.16b, v1.16b, v2.16b ; n=4
+uqrshl v24.16b, v1.16b, v2.16b ; n=4
+uqrshl h0, h1, h2 ; n=4
+uqrshl h24, h1, h2 ; n=4
+uqrshl s0, s1, s2 ; n=4
+uqrshl s24, s1, s2 ; n=4
+uqrshl d0, d1, d2 ; n=4
+uqrshl d24, d1, d2 ; n=4
+uqrshl b0, b1, b2 ; n=4
+uqrshl b24, b1, b2 ; n=4
+uqrshl v0.2s, v1.2s, v2.2s ; n=4
+uqrshl v24.2s, v1.2s, v2.2s ; n=4
+uqrshl v0.2d, v1.2d, v2.2d ; n=4
+uqrshl v24.2d, v1.2d, v2.2d ; n=4
+uqrshl v0.4h, v1.4h, v2.4h ; n=4
+uqrshl v24.4h, v1.4h, v2.4h ; n=4
+uqrshl v0.4s, v1.4s, v2.4s ; n=4
+uqrshl v24.4s, v1.4s, v2.4s ; n=4
+uqrshl v0.8h, v1.8h, v2.8h ; n=4
+uqrshl v24.8h, v1.8h, v2.8h ; n=4
+uqrshl v0.8b, v1.8b, v2.8b ; n=4
+uqrshl v24.8b, v1.8b, v2.8b ; n=4
+uqrshrn b0, h1, #7 ; n=4
+uqrshrn b24, h1, #7 ; n=4
+uqrshrn h0, s1, #6 ; n=4
+uqrshrn h24, s1, #14 ; n=4
+uqrshrn s0, d1, #30 ; n=4
+uqrshrn s24, d1, #30 ; n=4
+uqrshrn2 v0.16b, v1.8h, #8 ; n=4
+uqrshrn2 v24.16b, v1.8h, #1 ; n=4
+uqrshrn v0.2s, v1.2d, #30 ; n=4
+uqrshrn v24.2s, v1.2d, #30 ; n=4
+uqrshrn v0.4h, v1.4s, #4 ; n=4
+uqrshrn v24.4h, v1.4s, #12 ; n=4
+uqrshrn2 v0.4s, v1.2d, #30 ; n=4
+uqrshrn2 v24.4s, v1.2d, #30 ; n=4
+uqrshrn2 v0.8h, v1.4s, #11 ; n=4
+uqrshrn2 v24.8h, v1.4s, #15 ; n=4
+uqrshrn v0.8b, v1.8h, #7 ; n=4
+uqrshrn v24.8b, v1.8h, #7 ; n=4
+uqshl b0, b1, #0 ; n=4
+uqshl b24, b1, #5 ; n=4
+uqshl d0, d1, #34 ; n=4
+uqshl d24, d1, #34 ; n=4
+uqshl h0, h1, #3 ; n=4
+uqshl h24, h1, #1 ; n=4
+uqshl s0, s1, #2 ; n=4
+uqshl s24, s1, #2 ; n=4
+uqshl v0.16b, v1.16b, v2.16b ; n=4
+uqshl v24.16b, v1.16b, v2.16b ; n=4
+uqshl v0.16b, v1.16b, #1 ; n=4
+uqshl v24.16b, v1.16b, #0 ; n=4
+uqshl h0, h1, h2 ; n=4
+uqshl h24, h1, h2 ; n=4
+uqshl s0, s1, s2 ; n=4
+uqshl s24, s1, s2 ; n=4
+uqshl d0, d1, d2 ; n=4
+uqshl d24, d1, d2 ; n=4
+uqshl b0, b1, b2 ; n=4
+uqshl b24, b1, b2 ; n=4
+uqshl v0.2s, v1.2s, v2.2s ; n=4
+uqshl v24.2s, v1.2s, v2.2s ; n=4
+uqshl v0.2s, v1.2s, #2 ; n=4
+uqshl v24.2s, v1.2s, #2 ; n=4
+uqshl v0.2d, v1.2d, v2.2d ; n=4
+uqshl v24.2d, v1.2d, v2.2d ; n=4
+uqshl v0.2d, v1.2d, #34 ; n=4
+uqshl v24.2d, v1.2d, #34 ; n=4
+uqshl v0.4h, v1.4h, v2.4h ; n=4
+uqshl v24.4h, v1.4h, v2.4h ; n=4
+uqshl v0.4h, v1.4h, #5 ; n=4
+uqshl v24.4h, v1.4h, #1 ; n=4
+uqshl v0.4s, v1.4s, v2.4s ; n=4
+uqshl v24.4s, v1.4s, v2.4s ; n=4
+uqshl v0.4s, v1.4s, #2 ; n=4
+uqshl v24.4s, v1.4s, #2 ; n=4
+uqshl v0.8h, v1.8h, v2.8h ; n=4
+uqshl v24.8h, v1.8h, v2.8h ; n=4
+uqshl v0.8h, v1.8h, #0 ; n=4
+uqshl v24.8h, v1.8h, #13 ; n=4
+uqshl v0.8b, v1.8b, v2.8b ; n=4
+uqshl v24.8b, v1.8b, v2.8b ; n=4
+uqshl v0.8b, v1.8b, #0 ; n=4
+uqshl v24.8b, v1.8b, #5 ; n=4
+uqshrn b0, h1, #8 ; n=4
+uqshrn b24, h1, #7 ; n=4
+uqshrn h0, s1, #15 ; n=4
+uqshrn h24, s1, #2 ; n=4
+uqshrn s0, d1, #30 ; n=4
+uqshrn s24, d1, #30 ; n=4
+uqshrn2 v0.16b, v1.8h, #4 ; n=4
+uqshrn2 v24.16b, v1.8h, #8 ; n=4
+uqshrn v0.2s, v1.2d, #30 ; n=4
+uqshrn v24.2s, v1.2d, #30 ; n=4
+uqshrn v0.4h, v1.4s, #15 ; n=4
+uqshrn v24.4h, v1.4s, #15 ; n=4
+uqshrn2 v0.4s, v1.2d, #30 ; n=4
+uqshrn2 v24.4s, v1.2d, #30 ; n=4
+uqshrn2 v0.8h, v1.4s, #16 ; n=4
+uqshrn2 v24.8h, v1.4s, #7 ; n=4
+uqshrn v0.8b, v1.8h, #8 ; n=4
+uqshrn v24.8b, v1.8h, #5 ; n=4
+uqsub v0.16b, v1.16b, v2.16b ; n=4
+uqsub v24.16b, v1.16b, v2.16b ; n=4
+uqsub h0, h1, h2 ; n=4
+uqsub h24, h1, h2 ; n=4
+uqsub d0, d1, d2 ; n=4
+uqsub d24, d1, d2 ; n=4
+uqsub b0, b1, b2 ; n=4
+uqsub b24, b1, b2 ; n=4
+uqsub v0.2s, v1.2s, v2.2s ; n=4
+uqsub v24.2s, v1.2s, v2.2s ; n=4
+uqsub v0.4h, v1.4h, v2.4h ; n=4
+uqsub v24.4h, v1.4h, v2.4h ; n=4
+uqsub v0.4s, v1.4s, v2.4s ; n=4
+uqsub v24.4s, v1.4s, v2.4s ; n=4
+uqsub v0.8h, v1.8h, v2.8h ; n=4
+uqsub v24.8h, v1.8h, v2.8h ; n=4
+uqsub v0.8b, v1.8b, v2.8b ; n=4
+uqsub v24.8b, v1.8b, v2.8b ; n=4
+uqxtn2 v0.16b, v1.8h ; n=4
+uqxtn2 v24.16b, v1.8h ; n=4
+uqxtn h0, s1 ; n=4
+uqxtn h24, s1 ; n=4
+uqxtn s0, d1 ; n=4
+uqxtn s24, d1 ; n=4
+uqxtn b0, h1 ; n=4
+uqxtn b24, h1 ; n=4
+uqxtn v0.2s, v1.2d ; n=4
+uqxtn v24.2s, v1.2d ; n=4
+uqxtn v0.4h, v1.4s ; n=4
+uqxtn v24.4h, v1.4s ; n=4
+uqxtn2 v0.4s, v1.2d ; n=4
+uqxtn2 v24.4s, v1.2d ; n=4
+uqxtn2 v0.8h, v1.4s ; n=4
+uqxtn2 v24.8h, v1.4s ; n=4
+urecpe v0.2s, v1.2s ; n=4
+urecpe v24.2s, v1.2s ; n=4
+urhadd v0.16b, v1.16b, v2.16b ; n=4
+urhadd v24.16b, v1.16b, v2.16b ; n=4
+urhadd v0.2s, v1.2s, v2.2s ; n=4
+urhadd v24.2s, v1.2s, v2.2s ; n=4
+urhadd v0.4h, v1.4h, v2.4h ; n=4
+urhadd v24.4h, v1.4h, v2.4h ; n=4
+urhadd v0.4s, v1.4s, v2.4s ; n=4
+urhadd v24.4s, v1.4s, v2.4s ; n=4
+urhadd v0.8h, v1.8h, v2.8h ; n=4
+urhadd v24.8h, v1.8h, v2.8h ; n=4
+urhadd v0.8b, v1.8b, v2.8b ; n=4
+urhadd v24.8b, v1.8b, v2.8b ; n=4
+urshl v0.16b, v1.16b, v2.16b ; n=4
+urshl v24.16b, v1.16b, v2.16b ; n=4
+urshl d0, d1, d2 ; n=4
+urshl d24, d1, d2 ; n=4
+urshl v0.2s, v1.2s, v2.2s ; n=4
+urshl v24.2s, v1.2s, v2.2s ; n=4
+urshl v0.2d, v1.2d, v2.2d ; n=4
+urshl v24.2d, v1.2d, v2.2d ; n=4
+urshl v0.4h, v1.4h, v2.4h ; n=4
+urshl v24.4h, v1.4h, v2.4h ; n=4
+urshl v0.4s, v1.4s, v2.4s ; n=4
+urshl v24.4s, v1.4s, v2.4s ; n=4
+urshl v0.8h, v1.8h, v2.8h ; n=4
+urshl v24.8h, v1.8h, v2.8h ; n=4
+urshl v0.8b, v1.8b, v2.8b ; n=4
+urshl v24.8b, v1.8b, v2.8b ; n=4
+urshr d0, d1, #62 ; n=4
+urshr d24, d1, #62 ; n=4
+urshr v0.16b, v1.16b, #8 ; n=4
+urshr v24.16b, v1.16b, #1 ; n=4
+urshr v0.2s, v1.2s, #30 ; n=4
+urshr v24.2s, v1.2s, #30 ; n=4
+urshr v0.2d, v1.2d, #30 ; n=4
+urshr v24.2d, v1.2d, #30 ; n=4
+urshr v0.4h, v1.4h, #6 ; n=4
+urshr v24.4h, v1.4h, #12 ; n=4
+urshr v0.4s, v1.4s, #30 ; n=4
+urshr v24.4s, v1.4s, #30 ; n=4
+urshr v0.8h, v1.8h, #11 ; n=4
+urshr v24.8h, v1.8h, #15 ; n=4
+urshr v0.8b, v1.8b, #7 ; n=4
+urshr v24.8b, v1.8b, #7 ; n=4
+ursqrte v0.2s, v1.2s ; n=4
+ursqrte v24.2s, v1.2s ; n=4
+ursra d0, d1, #30 ; n=4
+ursra d24, d1, #30 ; n=4
+ursra v0.16b, v1.16b, #7 ; n=4
+ursra v24.16b, v1.16b, #2 ; n=4
+ursra v0.2s, v1.2s, #30 ; n=4
+ursra v24.2s, v1.2s, #30 ; n=4
+ursra v0.2d, v1.2d, #62 ; n=4
+ursra v24.2d, v1.2d, #30 ; n=4
+ursra v0.4h, v1.4h, #7 ; n=4
+ursra v24.4h, v1.4h, #13 ; n=4
+ursra v0.4s, v1.4s, #30 ; n=4
+ursra v24.4s, v1.4s, #30 ; n=4
+ursra v0.8h, v1.8h, #12 ; n=4
+ursra v24.8h, v1.8h, #16 ; n=4
+ursra v0.8b, v1.8b, #8 ; n=4
+ursra v24.8b, v1.8b, #8 ; n=4
+ushll2 v0.8h, v1.16b, #3 ; n=4
+ushll2 v24.8h, v1.16b, #1 ; n=4
+ushll v0.2d, v1.2s, #2 ; n=4
+ushll v24.2d, v1.2s, #2 ; n=4
+ushll v0.4s, v1.4h, #0 ; n=4
+ushll v24.4s, v1.4h, #13 ; n=4
+ushll2 v0.4s, v1.8h, #1 ; n=4
+ushll2 v24.4s, v1.8h, #8 ; n=4
+ushll v0.8h, v1.8b, #1 ; n=4
+ushll v24.8h, v1.8b, #2 ; n=4
+ushl v0.16b, v1.16b, v2.16b ; n=4
+ushl v24.16b, v1.16b, v2.16b ; n=4
+ushl d0, d1, d2 ; n=4
+ushl d24, d1, d2 ; n=4
+ushl v0.2s, v1.2s, v2.2s ; n=4
+ushl v24.2s, v1.2s, v2.2s ; n=4
+ushl v0.2d, v1.2d, v2.2d ; n=4
+ushl v24.2d, v1.2d, v2.2d ; n=4
+ushl v0.4h, v1.4h, v2.4h ; n=4
+ushl v24.4h, v1.4h, v2.4h ; n=4
+ushl v0.4s, v1.4s, v2.4s ; n=4
+ushl v24.4s, v1.4s, v2.4s ; n=4
+ushl v0.8b, v1.8b, v2.8b ; n=4
+ushl v24.8b, v1.8b, v2.8b ; n=4
+ushr d0, d1, #30 ; n=4
+ushr d24, d1, #62 ; n=4
+ushr v0.16b, v1.16b, #8 ; n=4
+ushr v24.16b, v1.16b, #8 ; n=4
+ushr v0.2s, v1.2s, #30 ; n=4
+ushr v24.2s, v1.2s, #30 ; n=4
+ushr v0.4h, v1.4h, #2 ; n=4
+ushr v24.4h, v1.4h, #10 ; n=4
+ushr v0.4s, v1.4s, #30 ; n=4
+ushr v24.4s, v1.4s, #30 ; n=4
+ushr v0.8h, v1.8h, #7 ; n=4
+ushr v24.8h, v1.8h, #15 ; n=4
+ushr v0.8b, v1.8b, #7 ; n=4
+ushr v24.8b, v1.8b, #7 ; n=4
+usqadd v0.16b, v1.16b ; n=4
+usqadd v24.16b, v1.16b ; n=4
+usqadd h0, h1 ; n=4
+usqadd h24, h1 ; n=4
+usqadd s0, s1 ; n=4
+usqadd s24, s1 ; n=4
+usqadd d0, d1 ; n=4
+usqadd d24, d1 ; n=4
+usqadd b0, b1 ; n=4
+usqadd b24, b1 ; n=4
+usqadd v0.2s, v1.2s ; n=4
+usqadd v24.2s, v1.2s ; n=4
+usqadd v0.2d, v1.2d ; n=4
+usqadd v24.2d, v1.2d ; n=4
+usqadd v0.4h, v1.4h ; n=4
+usqadd v24.4h, v1.4h ; n=4
+usqadd v0.4s, v1.4s ; n=4
+usqadd v24.4s, v1.4s ; n=4
+usqadd v0.8h, v1.8h ; n=4
+usqadd v24.8h, v1.8h ; n=4
+usqadd v0.8b, v1.8b ; n=4
+usqadd v24.8b, v1.8b ; n=4
+usra d0, d1, #30 ; n=4
+usra d24, d1, #30 ; n=4
+usra v0.16b, v1.16b, #7 ; n=4
+usra v24.16b, v1.16b, #7 ; n=4
+usra v0.2s, v1.2s, #30 ; n=4
+usra v24.2s, v1.2s, #30 ; n=4
+usra v0.2d, v1.2d, #62 ; n=4
+usra v24.2d, v1.2d, #30 ; n=4
+usra v0.4h, v1.4h, #3 ; n=4
+usra v24.4h, v1.4h, #11 ; n=4
+usra v0.4s, v1.4s, #30 ; n=4
+usra v24.4s, v1.4s, #30 ; n=4
+usra v0.8h, v1.8h, #8 ; n=4
+usra v24.8h, v1.8h, #16 ; n=4
+usra v0.8b, v1.8b, #8 ; n=4
+usra v24.8b, v1.8b, #8 ; n=4
+usubl2 v0.8h, v1.16b, v2.16b ; n=4
+usubl2 v24.8h, v1.16b, v2.16b ; n=4
+usubl v0.2d, v1.2s, v2.2s ; n=4
+usubl v24.2d, v1.2s, v2.2s ; n=4
+usubl v0.4s, v1.4h, v2.4h ; n=4
+usubl v24.4s, v1.4h, v2.4h ; n=4
+usubl2 v0.2d, v1.4s, v2.4s ; n=4
+usubl2 v24.2d, v1.4s, v2.4s ; n=4
+usubl2 v0.4s, v1.8h, v2.8h ; n=4
+usubl2 v24.4s, v1.8h, v2.8h ; n=4
+usubl v0.8h, v1.8b, v2.8b ; n=4
+usubl v24.8h, v1.8b, v2.8b ; n=4
+usubw2 v0.8h, v1.8h, v2.16b ; n=4
+usubw2 v24.8h, v1.8h, v2.16b ; n=4
+usubw v0.2d, v1.2d, v2.2s ; n=4
+usubw v24.2d, v1.2d, v2.2s ; n=4
+usubw v0.4s, v1.4s, v2.4h ; n=4
+usubw v24.4s, v1.4s, v2.4h ; n=4
+usubw2 v0.2d, v1.2d, v2.4s ; n=4
+usubw2 v24.2d, v1.2d, v2.4s ; n=4
+usubw2 v0.4s, v1.4s, v2.8h ; n=4
+usubw2 v24.4s, v1.4s, v2.8h ; n=4
+usubw v0.8h, v1.8h, v2.8b ; n=4
+usubw v24.8h, v1.8h, v2.8b ; n=4
+uzp1 v0.2s, v1.2s, v2.2s ; n=4
+uzp1 v24.2s, v1.2s, v2.2s ; n=4
+uzp1 v0.2d, v1.2d, v2.2d ; n=4
+uzp1 v24.2d, v1.2d, v2.2d ; n=4
+uzp1 v0.4h, v1.4h, v2.4h ; n=4
+uzp1 v24.4h, v1.4h, v2.4h ; n=4
+uzp1 v0.4s, v1.4s, v2.4s ; n=4
+uzp1 v24.4s, v1.4s, v2.4s ; n=4
+uzp1 v0.8h, v1.8h, v2.8h ; n=4
+uzp1 v24.8h, v1.8h, v2.8h ; n=4
+uzp1 v0.8b, v1.8b, v2.8b ; n=4
+uzp1 v24.8b, v1.8b, v2.8b ; n=4
+uzp2 v0.16b, v1.16b, v2.16b ; n=4
+uzp2 v24.16b, v1.16b, v2.16b ; n=4
+uzp2 v0.2s, v1.2s, v2.2s ; n=4
+uzp2 v24.2s, v1.2s, v2.2s ; n=4
+uzp2 v0.2d, v1.2d, v2.2d ; n=4
+uzp2 v24.2d, v1.2d, v2.2d ; n=4
+uzp2 v0.4h, v1.4h, v2.4h ; n=4
+uzp2 v24.4h, v1.4h, v2.4h ; n=4
+uzp2 v0.8h, v1.8h, v2.8h ; n=4
+uzp2 v24.8h, v1.8h, v2.8h ; n=4
+uzp2 v0.8b, v1.8b, v2.8b ; n=4
+uzp2 v24.8b, v1.8b, v2.8b ; n=4
+xtn2 v0.16b, v1.8h ; n=4
+xtn2 v24.16b, v1.8h ; n=4
+xtn v0.2s, v1.2d ; n=4
+xtn v24.2s, v1.2d ; n=4
+xtn2 v0.4s, v1.2d ; n=4
+xtn2 v24.4s, v1.2d ; n=4
+xtn2 v0.8h, v1.4s ; n=4
+xtn2 v24.8h, v1.4s ; n=4
+xtn v0.8b, v1.8h ; n=4
+xtn v24.8b, v1.8h ; n=4
+zip1 v0.16b, v1.16b, v2.16b ; n=4
+zip1 v24.16b, v1.16b, v2.16b ; n=4
+zip1 v0.2s, v1.2s, v2.2s ; n=4
+zip1 v24.2s, v1.2s, v2.2s ; n=4
+zip1 v0.2d, v1.2d, v2.2d ; n=4
+zip1 v24.2d, v1.2d, v2.2d ; n=4
+zip1 v0.4h, v1.4h, v2.4h ; n=4
+zip1 v24.4h, v1.4h, v2.4h ; n=4
+zip1 v0.4s, v1.4s, v2.4s ; n=4
+zip1 v24.4s, v1.4s, v2.4s ; n=4
+zip1 v0.8h, v1.8h, v2.8h ; n=4
+zip1 v24.8h, v1.8h, v2.8h ; n=4
+zip2 v0.16b, v1.16b, v2.16b ; n=4
+zip2 v24.16b, v1.16b, v2.16b ; n=4
+zip2 v0.2s, v1.2s, v2.2s ; n=4
+zip2 v24.2s, v1.2s, v2.2s ; n=4
+zip2 v0.2d, v1.2d, v2.2d ; n=4
+zip2 v24.2d, v1.2d, v2.2d ; n=4
+zip2 v0.4s, v1.4s, v2.4s ; n=4
+zip2 v24.4s, v1.4s, v2.4s ; n=4
+zip2 v0.8h, v1.8h, v2.8h ; n=4
+zip2 v24.8h, v1.8h, v2.8h ; n=4
+zip2 v0.8b, v1.8b, v2.8b ; n=4
+zip2 v24.8b, v1.8b, v2.8b ; n=4

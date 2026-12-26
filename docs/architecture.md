@@ -175,6 +175,9 @@ and `SVC`/`ERET`, timer reads (`CNTVCT` from the TSC), and chain patching.
 - **ISA:** ARMv8.0-A A64 + LSE atomics (v8.1), CRC32, AES/SHA1/SHA2/PMULL, FP16 and DotProd (v8.2), LRCPC (`LDAPR`,
   v8.3). Later: other v8.x features that distributions detect at runtime.
 - **Exception levels:** EL0 and EL1. The guest boots at EL1 (`-M virt,virtualization=off,secure=off`).
+- **EL0 access to system registers:** `SCTLR_EL1` (`UMA`, `UCT`, `UCI`, `DZE`, `nTWI`, `nTWE`) and `CNTKCTL_EL1` (`EL0PCTEN`,
+  `EL0VCTEN`, `EL0PTEN`, `EL0VTEN`) are enforced with the architectural syndromes (`luigi_mmu::el0`). Everything else
+  that EL0 may not use is UNDEFINED. There is no PMU: its registers are UNDEFINED at EL0 and EL1.
 - **MMU:** 48-bit VA (no FEAT_LVA), 4 KiB granule first, then 16/64 KiB; 8-bit ASIDs; `CSV3 = 1`.
 - **Guest RAM:** up to ~120 GiB (window physmap limit; see [memory §3.1](memory-and-mmu.md#31-the-window-identical-in-both-views)).
 - **Generic timer:** virtual and physical, `CNTVCT_EL0` derived from the host TSC.

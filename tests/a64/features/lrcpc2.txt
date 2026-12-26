@@ -1,0 +1,29 @@
+# FEAT_LRCPC2. Until the ID registers advertise it, the tests check that these instructions are UNDEFINED.
+# One template at least for each instruction form of `cargo xtask isa-coverage`. The syntax is that of templates.txt.
+
+ldapurb w0, [x1, #42] ; addr=x1 n=4
+ldapurb w24, [x1, #36] ; addr=x1 n=4
+ldapurh w0, [x1, #36] ; addr=x1 n=4
+ldapurh w24, [x1, #32] ; addr=x1 n=4
+ldapursb w0, [x1, #38] ; addr=x1 n=4
+ldapursb w24, [x1, #47] ; addr=x1 n=4
+ldapursb x0, [x1, #39] ; addr=x1 n=4
+ldapursb x24, [x1, #35] ; addr=x1 n=4
+ldapursh w0, [x1, #32] ; addr=x1 n=4
+ldapursh w24, [x1, #44] ; addr=x1 n=4
+ldapursh x0, [x1, #36] ; addr=x1 n=4
+ldapursh x24, [x1, #44] ; addr=x1 n=4
+ldapursw x0, [x1, #44] ; addr=x1 n=4
+ldapursw x24, [x1, #40] ; addr=x1 n=4
+ldapur x0, [x1, #40] ; addr=x1 n=4
+ldapur x24, [x1, #40] ; addr=x1 n=4
+ldapur w0, [x1, #32] ; addr=x1 n=4
+ldapur w24, [x1, #40] ; addr=x1 n=4
+stlurb w0, [x1, #43] ; addr=x1 n=4
+stlurb w24, [x1, #39] ; addr=x1 n=4
+stlurh w0, [x1, #40] ; addr=x1 n=4
+stlurh w24, [x1, #34] ; addr=x1 n=4
+stlur w0, [x1, #32] ; addr=x1 n=4
+stlur w24, [x1, #44] ; addr=x1 n=4
+stlur x0, [x1, #40] ; addr=x1 n=4
+stlur x24, [x1, #40] ; addr=x1 n=4

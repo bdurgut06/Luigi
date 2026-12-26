@@ -1,0 +1,4 @@
+# FEAT_SB. Until the ID registers advertise it, the tests check that these instructions are UNDEFINED.
+# One template at least for each instruction form of `cargo xtask isa-coverage`. The syntax is that of templates.txt.
+
+sb ; n=2

@@ -1,0 +1,7 @@
+# FEAT_SM4. Until the ID registers advertise it, the tests check that these instructions are UNDEFINED.
+# One template at least for each instruction form of `cargo xtask isa-coverage`. The syntax is that of templates.txt.
+
+sm4e v0.4s, v1.4s ; n=4
+sm4e v24.4s, v1.4s ; n=4
+sm4ekey v0.4s, v1.4s, v2.4s ; n=4
+sm4ekey v24.4s, v1.4s, v2.4s ; n=4

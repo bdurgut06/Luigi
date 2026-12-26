@@ -91,6 +91,34 @@ fn run_vectors_in_kvm(name: &str, optimize: bool, max_regs: usize) {
     );
 }
 
+/// The vectors of every instruction form (`tests/a64/features`), on several VMs at once.
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn m3_feature_vectors_in_kvm() {
+    let _watchdog = Watchdog::new("m3_feature_vectors_in_kvm");
+    luigi_testvec::features::check_advertised(
+        || {
+            (
+                m3_machine(1, true, luigi_x86::ALLOCATABLE.len()),
+                vec![0u8; DATA_SIZE as usize],
+            )
+        },
+        |(vm, data_out), v| {
+            let mem = v.memory();
+            vm.write_ram(CODE_BASE, &mem.code);
+            vm.write_ram(DATA_BASE, &mem.data);
+            vm.flush_jit();
+            vm.context_mut().load(&v.input().guest_state());
+            match vm.run(&mut NoDevices) {
+                Ok(StopReason::Brk { imm: 0, .. }) => {}
+                other => return Err(format!("line {}: {}: unexpected exit {other:?}", v.line, v.asm)),
+            }
+            vm.read_ram(DATA_BASE, data_out);
+            v.check(&vm.context().to_state(), data_out)
+        },
+    );
+}
+
 /// Same loop + indirect call + direct call program as M2's differential test.
 const LOOP: [u32; 11] = [
     0xd2800000, // mov x0, #0

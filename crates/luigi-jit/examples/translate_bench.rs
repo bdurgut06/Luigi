@@ -34,6 +34,8 @@ fn main() {
             fp_enabled: true,
             el: Some(el),
             smp: false,
+            dc_zva: true,
+            dc_clean: true,
         };
         let mut len = 0;
         let mut counted = |at: u64| {

@@ -1,0 +1,19 @@
+# FEAT_LOR. Until the ID registers advertise it, the tests check that these instructions are UNDEFINED.
+# One template at least for each instruction form of `cargo xtask isa-coverage`. The syntax is that of templates.txt.
+
+ldlarb w0, [x1] ; addr=x1 n=4
+ldlarb w24, [x1] ; addr=x1 n=4
+ldlarh w0, [x1] ; addr=x1 n=4
+ldlarh w24, [x1] ; addr=x1 n=4
+ldlar w0, [x1] ; addr=x1 n=4
+ldlar w24, [x1] ; addr=x1 n=4
+ldlar x0, [x1] ; addr=x1 n=4
+ldlar x24, [x1] ; addr=x1 n=4
+stllrb w0, [x1] ; addr=x1 n=4
+stllrb w24, [x1] ; addr=x1 n=4
+stllrh w0, [x1] ; addr=x1 n=4
+stllrh w24, [x1] ; addr=x1 n=4
+stllr w0, [x1] ; addr=x1 n=4
+stllr w24, [x1] ; addr=x1 n=4
+stllr x0, [x1] ; addr=x1 n=4
+stllr x24, [x1] ; addr=x1 n=4
