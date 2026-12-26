@@ -209,6 +209,7 @@ name = "luigi-testvec"
 version = "0.0.0"
 dependencies = [
  "luigi-ir",
+ "luigi-mmu",
 ]
 
 [[package]]
@@ -448,6 +449,7 @@ version = "0.0.0"
 dependencies = [
  "cbindgen",
  "luigi-a64",
+ "luigi-ir",
  "luigi-testvec",
 ]
 

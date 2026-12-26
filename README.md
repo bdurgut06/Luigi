@@ -24,6 +24,8 @@ virt-manager ──► libvirt ──► qemu-system-aarch64 -M virt -accel luig
 
 ## Goals
 
+- **A complete CPU:** all of ARMv8.0-A for EL0 and EL1 first, and ARMv8.2-A after the performance targets are met (see
+  [Arm features](docs/arm-features.md)).
 - **Fast:** much faster than QEMU TCG for arm64-on-x86-64 (see [performance targets](docs/roadmap.md#performance-targets)).
 - **Compatible:** boots unmodified arm64 Linux on QEMU's `virt` machine with virtio devices, and can be managed through libvirt/virt-manager.
 - **Modern hosts:** requires x86-64-v3 (AVX2, BMI2, FMA) and has an extra code generation tier for x86-64-v4 (AVX-512).
@@ -45,6 +47,7 @@ virt-manager ──► libvirt ──► qemu-system-aarch64 -M virt -accel luig
 | [Translator](docs/translator.md) | arm64 decoder, the Luigi IR, optimization passes, x86-64 backend |
 | [Memory & MMU](docs/memory-and-mmu.md) | Guest memory, address-space views without LA57, permission mapping, MMIO, self-modifying code |
 | [QEMU integration](docs/qemu-integration.md) | The `luigi` accelerator, C ABI, interrupts, timers, libvirt/virt-manager |
+| [Arm features](docs/arm-features.md) | Which architecture features Luigi has and aims for, known gaps, how they are tested |
 | [Host CPU support](docs/host-cpu.md) | x86-64-v3 baseline, v4 tier, instruction mapping strategies |
 | [Development](docs/development.md) | Repository layout, building, testing, coding rules |
 | [Roadmap](docs/roadmap.md) | Milestones and performance targets |

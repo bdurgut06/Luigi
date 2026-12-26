@@ -1,0 +1,25 @@
+# Half-precision forms (FEAT_FP16), that `tests/a64/templates.txt` does not cover.
+# One template at least for each instruction form of `cargo xtask isa-coverage`. The syntax is that of templates.txt.
+
+fcmge v0.4h, v1.4h, #0.0 ; n=4
+fcmge v24.4h, v1.4h, #0.0 ; n=4 fpcr=03c00000
+fcvtns v0.8h, v1.8h ; n=4
+fcvtns v24.8h, v1.8h ; n=4 fpcr=03c00000
+fcvtzu v0.8h, v1.8h ; n=4
+fcvtzu v24.8h, v1.8h ; n=4 fpcr=03c00000
+fmaxv h0, v1.8h ; n=4
+fmaxv h24, v1.8h ; n=4 fpcr=03c00000
+frecpe v0.8h, v1.8h ; n=4
+frecpe v24.8h, v1.8h ; n=4 fpcr=03c00000
+frinta v0.8h, v1.8h ; n=4
+frinta v24.8h, v1.8h ; n=4 fpcr=03c00000
+frinti v0.8h, v1.8h ; n=4
+frinti v24.8h, v1.8h ; n=4 fpcr=03c00000
+frintx v0.4h, v1.4h ; n=4
+frintx v24.4h, v1.4h ; n=4 fpcr=03c00000
+frintz v0.4h, v1.4h ; n=4
+frintz v24.4h, v1.4h ; n=4 fpcr=03c00000
+frsqrte v0.4h, v1.4h ; n=4
+frsqrte v24.4h, v1.4h ; n=4 fpcr=03c00000
+ucvtf v0.4h, v1.4h ; n=4
+ucvtf v24.4h, v1.4h ; n=4 fpcr=03c00000

@@ -1,0 +1,148 @@
+# Integer, branch and load/store forms of ARMv8.0-A, that `tests/a64/templates.txt` does not cover.
+# One template at least for each instruction form of `cargo xtask isa-coverage`. The syntax is that of templates.txt.
+
+adds w0, w1, w2, uxtb #3 ; n=4
+adds w24, w1, w2, uxtb #3 ; n=4
+adds x0, x1, x2, sxtx #3 ; n=4
+adds x24, x1, x2, sxtx #2 ; n=4
+bics x0, x1, x2, asr #3 ; n=4
+bics x24, x1, x2, ror #35 ; n=4
+bic w0, w1, w2, lsl #3 ; n=4
+bic w24, w1, w2, ror #3 ; n=4
+ccmn w1, w2, #0, vs ; n=4
+ccmn x1, #2, #0, vc ; n=4
+ccmp x1, #2, #0, hs ; n=4
+csinv w0, w1, w2, lt ; n=4
+csinv w24, w1, w2, pl ; n=4
+eon x0, x1, x2, ror #35 ; n=4
+eon x24, x1, x2, lsr #35 ; n=4
+eor w0, w1, w2, lsl #3 ; n=4
+eor w24, w1, w2, lsl #3 ; n=4
+ldaxp w0, w3, [x1] ; addr=x1 n=4
+ldaxp w24, w3, [x1] ; addr=x1 n=4
+ldpsw x0, x3, [x1, #-240]! ; addr=x1 n=4
+ldpsw x24, x3, [x1, #-240]! ; addr=x1 n=4
+ldp w0, w3, [x1], #-240 ; addr=x1 n=4
+ldp w24, w3, [x1], #-240 ; addr=x1 n=4
+ldp w0, w3, [x1, #-240]! ; addr=x1 n=4
+ldp w24, w3, [x1, #20]! ; addr=x1 n=4
+ldrb w0, [x1, #32]! ; addr=x1 n=4
+ldrb w24, [x1, #40]! ; addr=x1 n=4
+ldrb w0, [x1, w2, uxtw] ; addr=x1 small=x2 n=4
+ldrb w24, [x1, w2, uxtw] ; addr=x1 small=x2 n=4
+ldrh w0, [x1], #47 ; addr=x1 n=4
+ldrh w24, [x1], #43 ; addr=x1 n=4
+ldrh w0, [x1, #32]! ; addr=x1 n=4
+ldrh w24, [x1, #32]! ; addr=x1 n=4
+ldrh w0, [x1, x2] ; addr=x1 small=x2 n=4
+ldrh w24, [x1, x2, sxtx #1] ; addr=x1 small=x2 n=4
+ldrsb w0, [x1], #33 ; addr=x1 n=4
+ldrsb w24, [x1], #42 ; addr=x1 n=4
+ldrsb w0, [x1, w2, uxtw] ; addr=x1 small=x2 n=4
+ldrsb w24, [x1, w2, sxtw] ; addr=x1 small=x2 n=4
+ldrsb w0, [x1, x2] ; addr=x1 small=x2 n=4
+ldrsb w24, [x1, x2, sxtx] ; addr=x1 small=x2 n=4
+ldrsb x0, [x1], #34 ; addr=x1 n=4
+ldrsb x24, [x1], #45 ; addr=x1 n=4
+ldrsb x0, [x1, #32]! ; addr=x1 n=4
+ldrsb x24, [x1, #32]! ; addr=x1 n=4
+ldrsb x0, [x1, w2, uxtw] ; addr=x1 small=x2 n=4
+ldrsb x24, [x1, w2, uxtw] ; addr=x1 small=x2 n=4
+ldrsb x0, [x1, x2] ; addr=x1 small=x2 n=4
+ldrsb x24, [x1, x2] ; addr=x1 small=x2 n=4
+ldrsh w0, [x1], #43 ; addr=x1 n=4
+ldrsh w24, [x1], #39 ; addr=x1 n=4
+ldrsh w0, [x1, #32]! ; addr=x1 n=4
+ldrsh w24, [x1, #32]! ; addr=x1 n=4
+ldrsh w0, [x1, w2, sxtw #1] ; addr=x1 small=x2 n=4
+ldrsh w24, [x1, w2, sxtw #1] ; addr=x1 small=x2 n=4
+ldrsh w0, [x1, x2, sxtx #1] ; addr=x1 small=x2 n=4
+ldrsh w24, [x1, x2, sxtx #1] ; addr=x1 small=x2 n=4
+ldrsh x0, [x1], #46 ; addr=x1 n=4
+ldrsh x24, [x1], #40 ; addr=x1 n=4
+ldrsh x0, [x1, x2, lsl #1] ; addr=x1 small=x2 n=4
+ldrsh x24, [x1, x2, sxtx] ; addr=x1 small=x2 n=4
+ldrsw x0, [x1, #32]! ; addr=x1 n=4
+ldrsw x24, [x1, #32]! ; addr=x1 n=4
+ldrsw x0, [x1, w2, sxtw #2] ; addr=x1 small=x2 n=4
+ldrsw x24, [x1, w2, sxtw #2] ; addr=x1 small=x2 n=4
+ldr w0, [x1], #44 ; addr=x1 n=4
+ldr w24, [x1], #38 ; addr=x1 n=4
+ldr w0, [x1, x2, sxtx] ; addr=x1 small=x2 n=4
+ldr w24, [x1, x2, sxtx] ; addr=x1 small=x2 n=4
+ldtrb w0, [x1, #33] ; addr=x1 n=4
+ldtrb w24, [x1, #42] ; addr=x1 n=4
+ldtrh w0, [x1, #43] ; addr=x1 n=4
+ldtrh w24, [x1, #39] ; addr=x1 n=4
+ldtrsb w0, [x1, #44] ; addr=x1 n=4
+ldtrsb w24, [x1, #38] ; addr=x1 n=4
+ldtrsb x0, [x1, #45] ; addr=x1 n=4
+ldtrsb x24, [x1, #41] ; addr=x1 n=4
+ldtrsh w0, [x1, #39] ; addr=x1 n=4
+ldtrsh w24, [x1, #35] ; addr=x1 n=4
+ldtrsh x0, [x1, #42] ; addr=x1 n=4
+ldtrsh x24, [x1, #36] ; addr=x1 n=4
+ldtrsw x0, [x1, #37] ; addr=x1 n=4
+ldtrsw x24, [x1, #33] ; addr=x1 n=4
+ldtr w0, [x1, #40] ; addr=x1 n=4
+ldtr w24, [x1, #34] ; addr=x1 n=4
+ldtr x0, [x1, #35] ; addr=x1 n=4
+ldtr x24, [x1, #46] ; addr=x1 n=4
+ldurb w0, [x1, #41] ; addr=x1 n=4
+ldurb w24, [x1, #35] ; addr=x1 n=4
+ldursb w0, [x1, #37] ; addr=x1 n=4
+ldursb w24, [x1, #46] ; addr=x1 n=4
+ldursh w0, [x1, #47] ; addr=x1 n=4
+ldursh w24, [x1, #43] ; addr=x1 n=4
+ldursh x0, [x1, #35] ; addr=x1 n=4
+ldursh x24, [x1, #44] ; addr=x1 n=4
+prfm pldl1keep, [x1, w2, sxtw] ; addr=x1 small=x2 n=4
+rprfm pldkeep, x2, [x1] ; addr=x1 n=4
+sbc w0, w1, w2 ; n=4
+sbc w24, w1, w2 ; n=4
+stlxp w2, x0, x3, [x1] ; addr=x1 n=4
+stlxp w2, x24, x3, [x1] ; addr=x1 n=4
+stlxrb w2, w0, [x1] ; addr=x1 n=4
+stlxrb w2, w24, [x1] ; addr=x1 n=4
+stlxrh w2, w0, [x1] ; addr=x1 n=4
+stlxrh w2, w24, [x1] ; addr=x1 n=4
+stp w0, w3, [x1], #20 ; addr=x1 n=4
+stp w24, w3, [x1], #-236 ; addr=x1 n=4
+stp w0, w3, [x1, #16]! ; addr=x1 n=4
+stp w24, w3, [x1, #-240]! ; addr=x1 n=4
+strb w0, [x1], #38 ; addr=x1 n=4
+strb w24, [x1], #34 ; addr=x1 n=4
+strb w0, [x1, x2, sxtx] ; addr=x1 small=x2 n=4
+strb w24, [x1, x2] ; addr=x1 small=x2 n=4
+strh w0, [x1], #35 ; addr=x1 n=4
+strh w24, [x1], #44 ; addr=x1 n=4
+strh w0, [x1, #32]! ; addr=x1 n=4
+strh w24, [x1, #40]! ; addr=x1 n=4
+strh w0, [x1, w2, uxtw #1] ; addr=x1 small=x2 n=4
+strh w24, [x1, w2, uxtw #1] ; addr=x1 small=x2 n=4
+str w0, [x1, #32]! ; addr=x1 n=4
+str w24, [x1, #32]! ; addr=x1 n=4
+str w0, [x1, x2] ; addr=x1 small=x2 n=4
+str w24, [x1, x2, sxtx #2] ; addr=x1 small=x2 n=4
+str x0, [x1], #42 ; addr=x1 n=4
+str x24, [x1], #36 ; addr=x1 n=4
+str x0, [x1, w2, sxtw] ; addr=x1 small=x2 n=4
+str x24, [x1, w2, sxtw] ; addr=x1 small=x2 n=4
+sttrb w0, [x1, #34] ; addr=x1 n=4
+sttrb w24, [x1, #45] ; addr=x1 n=4
+sttrh w0, [x1, #46] ; addr=x1 n=4
+sttrh w24, [x1, #40] ; addr=x1 n=4
+sttr w0, [x1, #41] ; addr=x1 n=4
+sttr w24, [x1, #37] ; addr=x1 n=4
+sttr x0, [x1, #38] ; addr=x1 n=4
+sttr x24, [x1, #32] ; addr=x1 n=4
+sturb w0, [x1, #42] ; addr=x1 n=4
+sturb w24, [x1, #38] ; addr=x1 n=4
+stur w0, [x1, #34] ; addr=x1 n=4
+stur w24, [x1, #45] ; addr=x1 n=4
+stxp w2, w0, w3, [x1] ; addr=x1 n=4
+stxp w2, w24, w3, [x1] ; addr=x1 n=4
+sub w0, w1, w2, uxtb #3 ; n=4
+sub w24, w1, w2, uxtb #3 ; n=4
+sub x0, x1, x2, uxtx ; n=4
+sub x24, x1, x2, sxtx #4 ; n=4

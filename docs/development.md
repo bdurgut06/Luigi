@@ -22,7 +22,9 @@ Luigi/
 ├── qemu/                   # accel/luigi patch series + pinned QEMU version file
 ├── tests/
 │   ├── a64/                # per-instruction test vectors: templates, generated vectors, qemu-aarch64 runner
+│   │   └── features/       # the same for every other instruction form, one file per architecture feature
 │   ├── baremetal/          # small arm64 test programs (asm/C): CoreMark port, crt0, linker script
+│   │   └── arch/           # the architecture suite: exceptions, system registers, MMU, debug, timers, features
 │   └── linux/              # (planned) boot test configs (buildroot)
 ├── docs/
 └── xtask/                  # cargo xtask build/test/bench orchestration
@@ -45,7 +47,10 @@ cargo xtask uefi-boot [--accel <luigi|tcg>] [--smp N] [--memory MIB]
                                   # boots the Alpine ISO through EDK2 UEFI pflash; checks /sys/firmware/efi and dmesg
 cargo xtask install <alpine|debian|fedora> [--accel <luigi|tcg>] [--smp N] [--memory MIB] [--disk-gb N] [--keep]
                                   # unattended UEFI install onto a fresh qcow2 disk, then boots the installed disk
-cargo xtask gen-vectors           # regenerate tests/a64/vectors.txt (llvm-mc, clang, qemu-aarch64)
+cargo xtask gen-vectors           # regenerate the vector files in tests/a64 (llvm-mc, clang, qemu-aarch64)
+cargo xtask isa-coverage [--suggest]
+                                  # every instruction form has a vector, and the decoder agrees with LLVM (llvm-mc)
+cargo xtask arch-reference        # run the architecture suite on QEMU's CPU models, to check the tests (qemu-system-aarch64)
 cargo xtask fuzz-decoder [N]      # compare the decoder with llvm-mc on N random words
 cargo run --release -p luigi-jit --example translate_bench -- IMAGE [BLOCKS]
                                   # time the translator alone on a raw arm64 image; its output hash shows whether a
@@ -58,14 +63,16 @@ cargo xtask coremark [--iterations N] [-- HARNESS-OPTIONS]
 bare-metal arm64 ELF in hosted mode. Images talk to it with `HVC #0` (`tests/baremetal/common/luigi_hosted.h`:
 exit, putchar, monotonic time).
 
-Test vectors: each line of `tests/a64/templates.txt` is an instruction plus operand constraints. `gen-vectors`
+Test vectors: each line of `tests/a64/templates.txt` and `tests/a64/features/*.txt` is an instruction plus operand constraints. `gen-vectors`
 assembles them, runs each instruction with seeded random inputs under `qemu-aarch64` (a freestanding runner that
 executes one instruction between `BRK` traps and reports registers, flags and memory), and writes the results to
-`tests/a64/vectors.txt`, which is checked in. Vectors are regenerated only when templates change.
+`tests/a64/vectors.txt` and `tests/a64/features/*.vectors`, which are checked in. Vectors are regenerated only when
+templates change. After adding instructions, run `cargo xtask isa-coverage`. After changing `tests/baremetal/arch`, run
+`cargo xtask arch-reference`. [Arm features](arm-features.md) explains how these tests and the ID registers fit together.
 
 `cargo xtask qemu` builds `qemu-system-aarch64` with `accel/luigi` into `target/qemu-build`; it needs QEMU
 10.2.0 extracted into `target/qemu-src` with `qemu/patches/*.patch` applied by hand (see `qemu/VERSION`).
-`cargo xtask test --kvm` runs the host tests plus the ignored KVM suites (`m3_kvm`, `m4_system` and the
+`cargo xtask test --kvm` runs the host tests plus the ignored KVM suites (`m3_kvm`, `m4_system`, `arch_kvm` and the
 `luigi-ffi` tests); it needs `/dev/kvm` and clang/lld. `cargo xtask linux-boot [--accel <luigi|tcg>]` boots
 unmodified Alpine arm64 Linux on `-accel luigi` by default or TCG and checks the M6 steps; it needs
 `target/qemu-build/qemu-system-aarch64` and Alpine's `vmlinuz-virt` and `initramfs-virt` in `target/linux` (not
@@ -131,6 +138,7 @@ Correctness is the hardest part of an emulator, so testing is layered:
 | Permissions | Generated page tables × every AP/XN/PAN/EL combination through `luigi-mmu` | Arm ARM pseudocode model |
 | Encoder | Round-trip encode → disassemble | `iced-x86` |
 | Differential | Random instruction streams, compare full register state after each block | QEMU TCG (`qemu-aarch64`), arm64 hardware |
+| Architecture | `tests/baremetal/arch` in KVM (`arch_kvm`), one VM per test, with exact lists of known gaps | The same image on QEMU's `cortex-a57`, `cortex-a76` and `max` |
 | System | `kvm-unit-tests` (arm), custom bare-metal tests via `luigi-harness` | Expected output |
 | SMP | `cargo xtask linux-boot --smp N` CPU online/`/proc/interrupts` checks; `cargo xtask guest-build --smp N --jobs J` parallel kernel build in the guest | Expected CPUs online, `arch/arm64/boot/Image` built, guest `dmesg` clean |
 | Integration | Boot Linux (buildroot, Debian, Alpine) on `-M virt`, run LTP subsets | Boot to shell, test pass rates |
@@ -141,7 +149,7 @@ Correctness is the hardest part of an emulator, so testing is layered:
 and runs the binaries in parallel, so the slow KVM suites do not wait for one another. Only artifacts with
 `profile.test=true` are test binaries; a bin's plain executable (built for integration tests) has
 `target.test=true` but must not run. KVM targets are run with
-`--ignored`: `luigi-vmm`'s `m3_kvm`, `luigi-harness`'s `m4_system`, and every test binary of `luigi-ffi` (which
+`--ignored`: `luigi-vmm`'s `m3_kvm`, `luigi-harness`'s `m4_system` and `arch_kvm`, and every test binary of `luigi-ffi` (which
 includes `smp_kvm`). The output of each failed binary is printed in full. `linux-boot` accepts `--smp N` (1–64) and
 `--memory MIB`; with `--smp N` it checks `/sys/devices/system/cpu/online` and `/proc/interrupts` during the first
 boot. The M7 parallel kernel build is a separate, long-running command (`cargo xtask guest-build`) because it needs

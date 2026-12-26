@@ -1,4 +1,4 @@
-//! `cargo xtask gen-vectors`: regenerates `tests/a64/vectors.txt` from `tests/a64/templates.txt`.
+//! `cargo xtask gen-vectors`: regenerates the vector files below `tests/a64` from the template files.
 //!
 //! Needs `llvm-mc` (to assemble the templates), `clang` + `ld.lld` with the aarch64 target (to build
 //! `tests/a64/runner.c`) and `qemu-aarch64` (the reference). Generation is deterministic: the same templates and
@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use luigi_testvec::{CODE_BASE, CODE_SIZE, DATA_MID, DATA_SIZE, Input, Rng, SLOT, Vector, diff, format_vector};
@@ -15,8 +15,10 @@ use crate::{Result, run_tool};
 
 const SIGTRAP: u32 = 5;
 
-struct Template {
+pub(crate) struct Template {
     asm: String,
+    /// The template file and the line in it, for messages.
+    file: String,
     line: usize,
     count: usize,
     /// (register index, kind)
@@ -29,7 +31,7 @@ struct Template {
     half_regs: Vec<usize>,
 }
 
-fn parse_templates(text: &str) -> Result<Vec<Template>> {
+fn parse_templates(file: &str, text: &str) -> Result<Vec<Template>> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -39,6 +41,7 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
         let (asm, notes) = line.split_once(';').unwrap_or((line, ""));
         let mut t = Template {
             asm: asm.trim().to_string(),
+            file: file.to_string(),
             line: i + 1,
             count: 8,
             constraints: Vec::new(),
@@ -49,11 +52,9 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
         for note in notes.split_whitespace() {
             let (k, v) = note
                 .split_once('=')
-                .ok_or(format!("templates.txt:{}: bad annotation `{note}`", i + 1))?;
+                .ok_or(format!("{file}:{}: bad annotation `{note}`", i + 1))?;
             if k == "n" {
-                t.count = v
-                    .parse()
-                    .map_err(|_| format!("templates.txt:{}: bad count `{v}`", i + 1))?;
+                t.count = v.parse().map_err(|_| format!("{file}:{}: bad count `{v}`", i + 1))?;
                 continue;
             }
             if k == "half" {
@@ -65,7 +66,7 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
                             .parse::<usize>()
                             .ok()
                             .filter(|&n| n <= 31)
-                            .ok_or(format!("templates.txt:{}: bad vreg `{r}`", i + 1))
+                            .ok_or(format!("{file}:{}: bad vreg `{r}`", i + 1))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 continue;
@@ -73,7 +74,7 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
             if k == "fpcr" {
                 t.fpcr = Some(
                     u32::from_str_radix(v.trim_start_matches("0x"), 16)
-                        .map_err(|_| format!("templates.txt:{}: bad fpcr `{v}`", i + 1))?,
+                        .map_err(|_| format!("{file}:{}: bad fpcr `{v}`", i + 1))?,
                 );
                 continue;
             }
@@ -85,14 +86,14 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
                 let val = if let Some((hi, lo)) = v.split_once(':') {
                     [
                         u64::from_str_radix(lo.trim_start_matches("0x"), 16)
-                            .map_err(|_| format!("templates.txt:{}: bad vreg `{v}`", i + 1))?,
+                            .map_err(|_| format!("{file}:{}: bad vreg `{v}`", i + 1))?,
                         u64::from_str_radix(hi.trim_start_matches("0x"), 16)
-                            .map_err(|_| format!("templates.txt:{}: bad vreg `{v}`", i + 1))?,
+                            .map_err(|_| format!("{file}:{}: bad vreg `{v}`", i + 1))?,
                     ]
                 } else {
                     [
                         u64::from_str_radix(v.trim_start_matches("0x"), 16)
-                            .map_err(|_| format!("templates.txt:{}: bad vreg `{v}`", i + 1))?,
+                            .map_err(|_| format!("{file}:{}: bad vreg `{v}`", i + 1))?,
                         0,
                     ]
                 };
@@ -103,12 +104,12 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
                 .strip_prefix('x')
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|&n| n <= 30)
-                .ok_or(format!("templates.txt:{}: bad register `{v}`", i + 1))?;
+                .ok_or(format!("{file}:{}: bad register `{v}`", i + 1))?;
             if !matches!(
                 k,
                 "addr" | "uaddr" | "small" | "ssmall" | "code" | "fpcr_bits" | "fpcr16_bits" | "fpsr_bits"
             ) {
-                return Err(format!("templates.txt:{}: unknown annotation `{k}`", i + 1));
+                return Err(format!("{file}:{}: unknown annotation `{k}`", i + 1));
             }
             t.constraints.push((reg, k.to_string()));
         }
@@ -117,13 +118,47 @@ fn parse_templates(text: &str) -> Result<Vec<Template>> {
     Ok(out)
 }
 
+/// The template files: `tests/a64/templates.txt`, then `tests/a64/features/*.txt`, each with its vector file.
+fn template_files(root: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let a64 = root.join("tests/a64");
+    let mut files = vec![(a64.join("templates.txt"), a64.join("vectors.txt"))];
+    let features = a64.join("features");
+    let entries = std::fs::read_dir(&features).map_err(|e| format!("{}: {e}", features.display()))?;
+    let mut names: Vec<PathBuf> = entries
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "txt"))
+        .collect();
+    names.sort();
+    files.extend(names.into_iter().map(|p| {
+        let vectors = p.with_extension("vectors");
+        (p, vectors)
+    }));
+    Ok(files)
+}
+
+fn read_templates(path: &Path) -> Result<Vec<Template>> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    parse_templates(&name, &text)
+}
+
+/// The templates of all files.
+pub(crate) fn all_templates(root: &Path) -> Result<Vec<Template>> {
+    let mut all = Vec::new();
+    for (path, _) in template_files(root)? {
+        all.extend(read_templates(&path)?);
+    }
+    Ok(all)
+}
+
 /// Assembles every template with one `llvm-mc` run.
-fn assemble(templates: &[Template]) -> Result<Vec<u32>> {
+pub(crate) fn assemble(templates: &[Template]) -> Result<Vec<u32>> {
     let source: String = templates.iter().map(|t| format!("{}\n", t.asm)).collect();
     let mut child = Command::new("llvm-mc")
         .args([
             "--triple=aarch64",
-            "-mattr=+v8a,+lse,+crc,+fp-armv8,+neon,+aes,+sha2,+rcpc,+dotprod,+fullfp16",
+            "-mattr=+v8a,+lse,+crc,+fp-armv8,+neon,+aes,+sha2,+rcpc,+dotprod,+fullfp16,+rdm,+lor,+fp16fml,+sha3,+sm4,+bf16,\
+             +i8mm,+rcpc-immo,+flagm,+sb",
             "-show-encoding",
         ])
         .stdin(Stdio::piped())
@@ -247,12 +282,17 @@ fn half_edge_u64(rng: &mut Rng) -> u64 {
 }
 
 pub fn gen_vectors(root: &Path, target: &Path) -> Result {
-    let templates_path = root.join("tests/a64/templates.txt");
-    let text = std::fs::read_to_string(&templates_path).map_err(|e| format!("{}: {e}", templates_path.display()))?;
-    let templates = parse_templates(&text)?;
-    let words = assemble(&templates)?;
     let runner = target.join("luigi/vecgen/runner");
     build_runner(root, &runner)?;
+    for (templates, vectors) in template_files(root)? {
+        gen_file(&runner, &templates, &vectors)?;
+    }
+    Ok(())
+}
+
+fn gen_file(runner: &Path, templates_path: &Path, out: &Path) -> Result {
+    let templates = read_templates(templates_path)?;
+    let words = assemble(&templates)?;
 
     let mut rng = Rng(0x4c75_6967_6956_6563);
     let mut jobs: Vec<Job> = Vec::new();
@@ -290,7 +330,7 @@ pub fn gen_vectors(root: &Path, target: &Path) -> Result {
     eprintln!("$ qemu-aarch64 {} ({} vectors)", runner.display(), jobs.len());
     let mut child = Command::new("qemu-aarch64")
         .args(["-cpu", "max"])
-        .arg(&runner)
+        .arg(runner)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -320,9 +360,12 @@ pub fn gen_vectors(root: &Path, target: &Path) -> Result {
         ));
     }
 
-    let mut file = String::from(
-        "# Generated by `cargo xtask gen-vectors` from tests/a64/templates.txt under qemu-aarch64. Do not edit.\n",
-    );
+    let name = match templates_path.parent().and_then(Path::file_name) {
+        Some(dir) if dir == "features" => format!("features/{}", templates[0].file),
+        _ => templates[0].file.clone(),
+    };
+    let mut file =
+        format!("# Generated by `cargo xtask gen-vectors` from tests/a64/{name} under qemu-aarch64. Do not edit.\n");
     let mut problems = Vec::new();
     let mut last_template = usize::MAX;
     for (record, (ti, seed, overrides, v_overrides, input)) in raw.chunks(OUTPUT_SIZE).zip(&jobs) {
@@ -347,8 +390,8 @@ pub fn gen_vectors(root: &Path, target: &Path) -> Result {
         let mem = &record[fp_off + 8..];
         if signal != SIGTRAP || !(CODE_BASE..CODE_BASE + CODE_SIZE).contains(&pc) || pc == SLOT {
             problems.push(format!(
-                "templates.txt:{}: `{}`: signal {signal} at pc {pc:#x}",
-                t.line, t.asm
+                "{}:{}: `{}`: signal {signal} at pc {pc:#x}",
+                t.file, t.line, t.asm
             ));
             continue;
         }
@@ -377,8 +420,7 @@ pub fn gen_vectors(root: &Path, target: &Path) -> Result {
             problems.join("\n  ")
         ));
     }
-    let out = root.join("tests/a64/vectors.txt");
-    std::fs::write(&out, file).map_err(|e| format!("{}: {e}", out.display()))?;
+    std::fs::write(out, file).map_err(|e| format!("{}: {e}", out.display()))?;
     println!(
         "wrote {} vectors from {} templates to {}",
         jobs.len(),

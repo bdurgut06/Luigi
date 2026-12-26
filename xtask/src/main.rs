@@ -8,11 +8,13 @@ use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 
 mod alpine;
+mod arch_reference;
 mod coremark;
 mod firmware;
 mod fuzz_decoder;
 mod guest;
 mod install;
+mod isa_coverage;
 mod libvirt;
 mod linux;
 mod qemu;
@@ -41,8 +43,13 @@ commands:
                       boot Alpine once per accelerator and run the guest benchmark suite three times each
   guest-build [--accel <luigi|tcg>] [--smp N] [--jobs J]
                       parallel arm64 Linux kernel build inside the Alpine guest (M7)
-  gen-vectors         regenerate tests/a64/vectors.txt (needs llvm-mc, clang, qemu-aarch64)
+  gen-vectors         regenerate the vector files in tests/a64 (needs llvm-mc, clang, qemu-aarch64)
   fuzz-decoder [N]    compare the A64 decoder with llvm-mc on N random words (default 200000)
+  arch-reference      run the bare-metal architecture suite on QEMU's CPU models, to check the tests themselves
+                      (needs clang, ld.lld, qemu-system-aarch64)
+  isa-coverage [--suggest]
+                      list the A64 instruction forms without a test template and those Luigi rejects (needs llvm-mc);
+                      --suggest prints templates for the missing ones
   coremark [--iterations N] [-- HARNESS-OPTIONS]
                       fetch, build and run CoreMark hosted in luigi-harness (needs git, clang, ld.lld);
                       N = 0 (default) runs for at least 10 s, as a valid result needs
@@ -83,6 +90,15 @@ fn main() -> ExitCode {
                 .map_err(|_| format!("bad count `{n}`"))
                 .and_then(fuzz_decoder::fuzz_decoder),
             _ => Err("usage: cargo xtask fuzz-decoder [count]".into()),
+        },
+        "arch-reference" => no_options(rest).and_then(|()| {
+            let root = workspace_root();
+            arch_reference::arch_reference(&root, &target_dir(&root))
+        }),
+        "isa-coverage" => match rest {
+            [] => isa_coverage::isa_coverage(&workspace_root(), false),
+            [flag] if flag == "--suggest" => isa_coverage::isa_coverage(&workspace_root(), true),
+            _ => Err("usage: cargo xtask isa-coverage [--suggest]".into()),
         },
         "coremark" => coremark::parse(rest).and_then(|args| {
             let root = workspace_root();
@@ -421,7 +437,7 @@ fn parse_test_binaries(json: &str) -> Result<Vec<TestBinary>> {
         let name = json_string(target, "name").unwrap_or_default();
         let ignored = package == "luigi-ffi"
             || (package == "luigi-vmm" && name == "m3_kvm")
-            || (package == "luigi-harness" && name == "m4_system");
+            || (package == "luigi-harness" && matches!(name.as_str(), "m4_system" | "arch_kvm"));
         out.push(TestBinary {
             label: format!("{package}/{name}"),
             package_dir,

@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 cbindgen = { version = "0.29.4", default-features = false }
 luigi-a64.workspace = true
+luigi-ir.workspace = true
 luigi-testvec.workspace = true
 
 [lints]

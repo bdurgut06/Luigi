@@ -344,7 +344,7 @@ yielding. `DMB` does not wait, because the architecture does not require it to.
 ## 9. Unaligned and special accesses
 
 - x86 tolerates unaligned plain accesses, which matches arm64 Normal memory with `SCTLR_EL1.A = 0` (the Linux
-  default). If `A = 1`, alignment checks are emitted.
+  default). `A = 1` has no effect yet, and unaligned exclusives, `LDAR` and `STLR` do not fault either (M10, issue #27).
 - Device-type mappings that point at RAM are treated as Normal memory. Real device memory is MMIO and always traps.
 - `DC ZVA` → eight 8-byte stores in the translated code. Other data cache maintenance is a no-op. At EL0 both trap if
   `SCTLR_EL1.DZE` or `UCI` is clear.

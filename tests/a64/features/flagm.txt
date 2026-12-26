@@ -1,0 +1,11 @@
+# FEAT_FlagM. Until the ID registers advertise it, the tests check that these instructions are UNDEFINED.
+# One template at least for each instruction form of `cargo xtask isa-coverage`. The syntax is that of templates.txt.
+
+cfinv ; n=8
+rmif x1, #4, #0 ; n=4
+rmif x1, #63, #15 ; n=16
+rmif x1, #17, #5 ; n=16
+rmif x2, #0, #10 ; n=16
+setf8 w1 ; n=16
+setf16 w1 ; n=16
+setf8 wzr ; n=4

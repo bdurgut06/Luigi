@@ -1,0 +1,35 @@
+# FEAT_FHM. Until the ID registers advertise it, the tests check that these instructions are UNDEFINED.
+# One template at least for each instruction form of `cargo xtask isa-coverage`. The syntax is that of templates.txt.
+
+fmlal2 v0.2s, v1.2h, v2.h[2] ; n=4
+fmlal2 v24.2s, v1.2h, v2.h[4] ; n=4 fpcr=03c00000
+fmlal2 v0.4s, v1.4h, v2.h[2] ; n=4
+fmlal2 v24.4s, v1.4h, v2.h[2] ; n=4 fpcr=03c00000
+fmlal2 v0.2s, v1.2h, v2.2h ; n=4
+fmlal2 v24.2s, v1.2h, v2.2h ; n=4 fpcr=03c00000
+fmlal2 v0.4s, v1.4h, v2.4h ; n=4
+fmlal2 v24.4s, v1.4h, v2.4h ; n=4 fpcr=03c00000
+fmlal v0.2s, v1.2h, v2.h[2] ; n=4
+fmlal v24.2s, v1.2h, v2.h[2] ; n=4 fpcr=03c00000
+fmlal v0.4s, v1.4h, v2.h[0] ; n=4
+fmlal v24.4s, v1.4h, v2.h[2] ; n=4 fpcr=03c00000
+fmlal v0.2s, v1.2h, v2.2h ; n=4
+fmlal v24.2s, v1.2h, v2.2h ; n=4 fpcr=03c00000
+fmlal v0.4s, v1.4h, v2.4h ; n=4
+fmlal v24.4s, v1.4h, v2.4h ; n=4 fpcr=03c00000
+fmlsl2 v0.2s, v1.2h, v2.h[4] ; n=4
+fmlsl2 v24.2s, v1.2h, v2.h[4] ; n=4 fpcr=03c00000
+fmlsl2 v0.4s, v1.4h, v2.h[2] ; n=4
+fmlsl2 v24.4s, v1.4h, v2.h[2] ; n=4 fpcr=03c00000
+fmlsl2 v0.2s, v1.2h, v2.2h ; n=4
+fmlsl2 v24.2s, v1.2h, v2.2h ; n=4 fpcr=03c00000
+fmlsl2 v0.4s, v1.4h, v2.4h ; n=4
+fmlsl2 v24.4s, v1.4h, v2.4h ; n=4 fpcr=03c00000
+fmlsl v0.2s, v1.2h, v2.h[2] ; n=4
+fmlsl v24.2s, v1.2h, v2.h[4] ; n=4 fpcr=03c00000
+fmlsl v0.4s, v1.4h, v2.h[2] ; n=4
+fmlsl v24.4s, v1.4h, v2.h[2] ; n=4 fpcr=03c00000
+fmlsl v0.2s, v1.2h, v2.2h ; n=4
+fmlsl v24.2s, v1.2h, v2.2h ; n=4 fpcr=03c00000
+fmlsl v0.4s, v1.4h, v2.4h ; n=4
+fmlsl v24.4s, v1.4h, v2.4h ; n=4 fpcr=03c00000

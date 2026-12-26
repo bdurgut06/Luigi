@@ -3,6 +3,9 @@
 Personal project: milestones are ordered and have no dates. Each milestone has an **exit criterion** that must
 pass before moving on.
 
+**Direction (2026-12-26):** first a complete ARMv8.0-A CPU (M10), then the performance targets (M11), then ARMv8.2-A (M12).
+[Arm features](arm-features.md) lists what each version needs and what is missing.
+
 ## M0: Foundation
 - Cargo workspace, crate skeletons, CI (fmt, clippy, tests), `xtask`
 - Documentation (this set)
@@ -91,10 +94,34 @@ pass before moving on.
   - `cargo xtask libvirt test` boots the Alpine ISO through libvirt and checks that it runs on Luigi.
   - `savevm`/`loadvm`, live migration on one host, and gdb breakpoints and single step work with a Linux guest.
 
+## M10: Complete ARMv8.0-A
+- Fix the known gaps of the architecture suite: `HLT`, `PSTATE.IL`, PC, SP and data alignment faults, `ISR_EL1`, EL0 with the
+  MMU off, address size faults, `PAR_EL1`, unallocated `SYS` encodings
+- Debug for software inside the guest: software step, breakpoints, watchpoints (#25)
+- Event register and event stream for `WFE` (#26)
+- `kvm-unit-tests`, which also completes M4 (#28)
+- **Exit:** no ARMv8.0-A entry is left in the lists of [known gaps](arm-features.md#3-known-gaps); `cargo xtask isa-coverage`
+  and `cargo xtask arch-reference` pass; the `kvm-unit-tests` that apply pass.
+- **Status:** the tests exist. All 2,289 ARMv8.0-A instruction forms (with CRC32 and crypto) have vectors and pass in the
+  interpreter, the JIT and KVM. In the bare-metal suite 32 of 113 tests are known gaps, three of them about later features.
+
+## M11: Performance targets
+- The open part of M8, on a CPU that is complete: checks added in M10 (alignment, `PSTATE.IL`) must not cost speed where Linux
+  does not use them
+- **Exit:** all [performance targets](#performance-targets) met, or revised with a measured reason.
+
+## M12: ARMv8.2-A
+- The mandatory features of ARMv8.1-A and ARMv8.2-A that are missing: RDM, LOR, HPDS, DPB, PAN2, UAO, TTCNP, RAS and the
+  debug architecture versions
+- Then the optional ones, by use: SHA512, SHA3, FHM, BF16, I8MM, FlagM, LRCPC2, SM3, SM4, PMUv3, 16-bit ASIDs, HAFDBS
+- **Exit:** every feature marked "yes" for ARMv8.1-A and ARMv8.2-A is advertised and passes its tests.
+- **Status:** later. The vectors and tests for these features exist and start to count when the ID registers advertise them.
+  LSE, PAN, FP16, DotProd and LRCPC are done.
+
 ## Later / ideas
 - User-mode front end (run arm64 Linux binaries directly)
 - SVE/SVE2 on AVX-512
-- 16K/64K granules, 52-bit addressing, more v8.x/v9 features
+- 16K/64K granules, 52-bit addressing, features after ARMv8.2-A
 
 ## Performance targets
 
