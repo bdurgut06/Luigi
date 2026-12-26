@@ -1,7 +1,7 @@
 //! IR instructions.
 
 use crate::types::{
-    AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp,
+    AlignCheck, AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp,
 };
 
 /// Expands to a match over every instruction that calls `$f` on each value operand, in order.
@@ -36,6 +36,7 @@ macro_rules! visit_args {
             | Inst::Cond { flags: a, .. }
             | Inst::FlagsPack { flags: a }
             | Inst::Load { addr: a, .. }
+            | Inst::CheckAlign { addr: a, .. }
             | Inst::CondBr { cond: a, .. }
             | Inst::ExitIndirect { target: a } => f(a),
             Inst::Binary { lhs: a, rhs: b, .. }
@@ -350,6 +351,12 @@ pub enum Inst {
     Fence {
         kind: FenceKind,
     },
+    /// Raises the exception of `check` if guest address `addr` (`i64`) does not pass it. Emitted before the access
+    /// that it belongs to.
+    CheckAlign {
+        addr: Value,
+        check: AlignCheck,
+    },
 
     // Terminators.
     Br {
@@ -409,6 +416,7 @@ impl Inst {
                 | Inst::Store { .. }
                 | Inst::Fence { .. }
                 | Inst::Load { .. }
+                | Inst::CheckAlign { .. }
         ) || self.is_terminator()
     }
 
@@ -422,6 +430,7 @@ impl Inst {
                 | Inst::AtomicRmw { .. }
                 | Inst::CmpXchg { .. }
                 | Inst::CasPair { .. }
+                | Inst::CheckAlign { .. }
         )
     }
 
@@ -497,6 +506,7 @@ impl Inst {
             Inst::Load { .. } => "load",
             Inst::Store { .. } => "store",
             Inst::Fence { .. } => "fence",
+            Inst::CheckAlign { .. } => "check_align",
             Inst::Br { .. } => "br",
             Inst::CondBr { .. } => "cond_br",
             Inst::ExitDirect { .. } => "exit_direct",

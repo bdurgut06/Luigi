@@ -225,8 +225,9 @@ When the vCPU needs a translation for `(view, ASID, EL, PC)`, the host:
 4. On success, it reuses an existing translation for that PC and **physical** address if one exists, and otherwise
    translates.
 
-Translations are keyed by `(guest PC, guest PA, EL, MMU enabled, TBI0, FPEN)`, and at EL0 also by `SCTLR_EL1.DZE` and
-`UCI`, because translated code runs `DC` instructions itself. For EL0 the key holds only the PC's
+Translations are keyed by `(guest PC, guest PA, EL, MMU enabled, TBI0, FPEN)` and by the alignment checks that
+`SCTLR_EL1` asks for (§9), and at EL0 also by `SCTLR_EL1.DZE` and `UCI`, because translated code runs `DC`
+instructions itself. For EL0 the key holds only the PC's
 page offset: user code is **relocatable**, so all virtual addresses that map a physical page share its translations.
 Without this, address randomization makes every new process translate the same libraries again. Relocatable code
 reads its page's address from `ctx.pc_page`, fault entries hold page offsets, and a direct branch to another page
@@ -344,8 +345,23 @@ yielding. `DMB` does not wait, because the architecture does not require it to.
 ## 9. Unaligned and special accesses
 
 - x86 tolerates unaligned plain accesses, which matches arm64 Normal memory with `SCTLR_EL1.A = 0` (the Linux
-  default). `A = 1` has no effect yet, and unaligned exclusives, `LDAR` and `STLR` do not fault either (M10, issue #27).
-- Device-type mappings that point at RAM are treated as Normal memory. Real device memory is MMIO and always traps.
+  default). Those accesses have no check. Everything else is checked, and a failed check raises a Data Abort with an
+  alignment fault (`DFSC 0x21`):
+  - Exclusives, `LDAR`, `STLR`, `LDAPR` and LSE atomics must always be aligned to the access size (a pair: both
+    registers). There is no FEAT_LSE2.
+  - With `SCTLR_EL1.A = 1`, or with the MMU off (all data accesses are then Device accesses), every load and store is
+    checked against its element size: one register of a pair, 16 bytes for a `Q` register, the element of
+    `LD1`–`LD4`. `DC ZVA` with the MMU off always faults.
+  - With the MMU on, RAM that `MAIR_EL1` maps as Device memory gets no shadow PTE and no software-TLB entry, so every
+    access takes the slow path, and the stub checks it there. This is slow, but such mappings of RAM are rare. Not
+    covered: `LD1`/`ST1` of several registers are copied 8 bytes at a time, so to Device memory they need 8-byte
+    alignment; a `Q` load or store needs only 8 bytes instead of 16; and `DC ZVA` to Device memory does not fault.
+- With `SCTLR_EL1.SA` (EL1) or `SA0` (EL0), a load or store with SP as its base register, but SP not 16-byte aligned,
+  raises an SP alignment fault (`EC 0x26`), which has priority over the faults of the address. A block checks SP once,
+  and again only after SP may have changed by something else than a multiple of 16.
+- The checks are part of the translation: a `test` and a branch in front of the access, to a cold stub with a fault
+  entry. Whether a block has them is part of its translation key, and a change of `A`, `SA` or `SA0` drops the lookup
+  tables. Real device memory is MMIO and always traps.
 - `DC ZVA` → eight 8-byte stores in the translated code. Other data cache maintenance is a no-op. At EL0 both trap if
   `SCTLR_EL1.DZE` or `UCI` is clear.
 - `CTR_EL0.IDC = 1`: the guest need not clean the data cache for instruction fetches. `DIC` stays 0, so it still issues

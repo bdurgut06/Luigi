@@ -3,6 +3,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use crate::el0::DcOps;
+use crate::walk::AlignChecks;
 
 /// I/O port used by `luigi-stub` for synchronous hypercalls (`out dx, al`).
 ///
@@ -250,7 +251,7 @@ pub struct FaultEntry {
     /// Access width in bytes: `1`, `2`, `4`, or `8`; `16` only for the atomic pair operation `CMPXCHG16B`.
     pub size: u8,
     pub flags: u8,
-    /// `FAULT_ATOMIC_*` kind (`0` = plain load/store).
+    /// `FAULT_ATOMIC_*` or `FAULT_*_CHECK` kind (`0` = plain load/store).
     pub atomic_op: u8,
     /// Auxiliary register (e.g. `expected` register for `FAULT_ATOMIC_CMPXCHG`).
     pub aux_reg: u8,
@@ -275,6 +276,13 @@ pub const FAULT_ATOMIC_CMPXCHG8B: u8 = 5;
 pub const FAULT_ATOMIC_CMPXCHG16B: u8 = 6;
 /// The load that starts a `cmpxchg` loop. It needs write permission, like the whole operation, but only reads.
 pub const FAULT_ATOMIC_LOAD: u8 = 7;
+// Entries of the trapping instruction behind a failed check. It accesses no guest memory.
+/// The address in `RDX` is not `size`-byte aligned.
+pub const FAULT_ALIGN_CHECK: u8 = 8;
+/// SP is not 16-byte aligned.
+pub const FAULT_SP_CHECK: u8 = 9;
+/// `DC ZVA` to Device memory, with the address in `RDX`.
+pub const FAULT_ZVA_CHECK: u8 = 10;
 
 pub const MAX_FAULT_ENTRIES: usize = crate::views::CTRL_FAULT_HALF_SIZE / core::mem::size_of::<FaultEntry>();
 
@@ -321,7 +329,17 @@ pub fn unpack_block_host(word: u64, pc: u64, pa_key: u64) -> Option<u64> {
 
 /// Packs the full guest physical address (`pa < 2^48`) with the translation view fields in the free high bits.
 #[inline]
-pub const fn block_pa_key(pa: u64, el: u8, mmu_on: bool, tbi: bool, fp_en: bool, direct: bool, dc: DcOps) -> u64 {
+#[allow(clippy::too_many_arguments, reason = "one argument for each field of the key")]
+pub const fn block_pa_key(
+    pa: u64,
+    el: u8,
+    mmu_on: bool,
+    tbi: bool,
+    fp_en: bool,
+    direct: bool,
+    dc: DcOps,
+    align: AlignChecks,
+) -> u64 {
     (pa & 0x0000_FFFF_FFFF_FFFF)
         | ((el as u64) << 48)
         | ((mmu_on as u64) << 56)
@@ -330,11 +348,13 @@ pub const fn block_pa_key(pa: u64, el: u8, mmu_on: bool, tbi: bool, fp_en: bool,
         | ((direct as u64) << 59)
         | ((dc.zva as u64) << 60)
         | ((dc.clean as u64) << 61)
+        | ((align.data as u64) << 62)
+        | ((align.sp as u64) << 63)
 }
 
 /// Added to the [`block_pa_key`] of an EL1 block translated for `PSTATE.SP = 0`, where `SP_EL0` is the stack pointer
 /// in use and so is not accessible as a system register.
-pub const BLOCK_KEY_SP_EL0: u64 = 1 << 62;
+pub const BLOCK_KEY_SP_EL0: u64 = 1 << 49;
 
 /// The PC that identifies a translation next to its [`block_pa_key`]. EL0 translations are relocatable: every
 /// virtual address that maps the same physical page shares them, so only the offset in the page counts.

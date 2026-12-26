@@ -239,7 +239,10 @@ acquire, a release, a fence or an atomic.
 Alignment: locked instructions are emitted only after an inline alignment test of the raw guest VA (of 2 bytes and
 up). On a misaligned value it branches to a cold stub that executes a non-canonical load; the resulting `#GP` finds
 the stub's fault entry, the handler reads the original VA from `RDX` and raises the arm64 alignment fault before any
-memory or locked instruction runs. Hosted mode omits the check because it has no fault handler. `DC ZVA` lowers to
+memory or locked instruction runs. The lifter's `check_align` puts the same kind of check in front of exclusive
+and ordered accesses, and in front of every access where `SCTLR_EL1` asks for it
+([memory §9](memory-and-mmu.md#9-unaligned-and-special-accesses)). Hosted mode omits the checks because it has no
+fault handler. `DC ZVA` lowers to
 eight plain 8-byte zero stores; `LDP`/`STP` and 16-byte SIMD loads/stores are sequences of plain accesses. Armv8.4
 FEAT_LS64 single-copy atomicity is not needed (and not advertised).
 

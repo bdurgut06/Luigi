@@ -2,7 +2,8 @@
 
 use crate::inst::{Block, Inst, InstData, Value};
 use crate::types::{
-    AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp, mask,
+    AlignCheck, AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp,
+    mask,
 };
 
 /// One translation unit: basic blocks of SSA instructions with a single entry (block 0) and one or more exits.
@@ -365,6 +366,10 @@ impl Builder {
 
     pub fn sev(&mut self) {
         self.push_void(Inst::Sev);
+    }
+
+    pub fn check_align(&mut self, addr: Value, check: AlignCheck) {
+        self.push_void(Inst::CheckAlign { addr, check });
     }
 
     pub fn clrex(&mut self) {

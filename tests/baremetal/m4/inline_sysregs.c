@@ -94,8 +94,7 @@ static void check_zva(uint64_t offset, uint64_t code)
 
 int main(void)
 {
-    /* With the MMU off. */
-    check_zva(0x80, 1);
+    /* With the MMU off. (DC ZVA would fault: all memory is Device memory then.) */
     CHECK_REG("sp_el0", 2);
 
     uint64_t *l0 = alloc_page();
@@ -125,6 +124,7 @@ int main(void)
     CHECK_REG("far_el1", 17);
     CHECK_EQ("registers are separate", read_sysreg("sp_el0"), 0x123456780000000AUL, 18);
 
+    check_zva(0x80, 19);
     check_zva(0, 20);
     check_zva(0x7F, 21);
     check_zva(4095, 22);

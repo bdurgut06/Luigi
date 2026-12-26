@@ -5,8 +5,8 @@ use core::sync::atomic::Ordering;
 use luigi_mmu::proto::{
     ExitCmd, FAULT_ATOMIC_CMPXCHG, FAULT_ATOMIC_CMPXCHG_SET_ZF, FAULT_ATOMIC_CMPXCHG8B, FAULT_ATOMIC_CMPXCHG16B,
     FAULT_ATOMIC_LOAD, FAULT_ATOMIC_NONE, FAULT_ATOMIC_XADD, FAULT_ATOMIC_XCHG, FAULT_IMM, FAULT_NO_REG,
-    FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_SEXT32, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, PSTATE_PAN,
-    SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent, VcpuPrivState, soft_tlb_tag,
+    FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_SEXT32, FAULT_SP_CHECK, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE,
+    FAULT_ZVA_CHECK, PSTATE_PAN, SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent, VcpuPrivState, soft_tlb_tag,
 };
 use luigi_mmu::views::{
     CODE_EL0_VA_BASE, CTRL_FAULT_HALF_SIZE, in_window, kernel_va_to_x86, pa_to_physmap, user_va_is_direct,
@@ -180,6 +180,11 @@ fn inject_data_abort(
         a: va,
         b: guest_pc,
     });
+    inject_exception(priv_state, frame, esr, guest_pc);
+}
+
+/// Takes a synchronous exception at `guest_pc` and abandons the translated block that was running.
+fn inject_exception(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame, esr: u64, guest_pc: u64) {
     let off = sysreg::sync_vec_offset(priv_state);
     sysreg::take_exception(priv_state, off, esr, guest_pc);
 
@@ -191,29 +196,34 @@ fn inject_data_abort(
     frame.rflags = 0x002;
 }
 
-/// Raises an alignment fault and returns true if `entry` is an unaligned atomic access.
-fn abort_unaligned_atomic(
+fn inject_alignment_abort(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame, va: u64, pc: u64, is_write: bool) {
+    let fault = WalkFault {
+        kind: WalkFaultKind::Alignment,
+        level: 1,
+    };
+    inject_data_abort(priv_state, frame, va, pc, is_write, fault.fsc());
+}
+
+/// Raises the exception and returns true if `entry` is a failed check or an unaligned atomic access.
+fn abort_unaligned(
     priv_state: &mut VcpuPrivState,
     frame: &mut TrapFrame,
     entry: &luigi_mmu::proto::FaultEntry,
     va: u64,
     is_write: bool,
 ) -> bool {
-    if entry.atomic_op == FAULT_ATOMIC_NONE || (va & (entry.size as u64 - 1)) == 0 {
-        return false;
-    }
-    inject_data_abort(
-        priv_state,
-        frame,
-        va,
-        entry.guest_pc,
-        is_write,
-        WalkFault {
-            kind: WalkFaultKind::Alignment,
-            level: 1,
+    match entry.atomic_op {
+        FAULT_ATOMIC_NONE => return false,
+        FAULT_SP_CHECK => {
+            // SP alignment fault: EC 0x26, IL, no syndrome, and `FAR_EL1` keeps its value.
+            inject_exception(priv_state, frame, 0x26 << 26 | 1 << 25, entry.guest_pc);
+            return true;
         }
-        .fsc(),
-    );
+        FAULT_ZVA_CHECK => {}
+        _ if va & (entry.size as u64 - 1) == 0 => return false,
+        _ => {}
+    }
+    inject_alignment_abort(priv_state, frame, va, entry.guest_pc, is_write);
     true
 }
 
@@ -230,7 +240,7 @@ fn emulate_slow_access(
     let unpriv = (entry.flags & FAULT_UNPRIV) != 0;
     let size = entry.size;
     // Alignment faults take priority over translation faults.
-    if abort_unaligned_atomic(priv_state, frame, entry, va, is_write) {
+    if abort_unaligned(priv_state, frame, entry, va, is_write) {
         return;
     }
     let pan = (priv_state.pstate & PSTATE_PAN) != 0 && !unpriv;
@@ -251,6 +261,14 @@ fn emulate_slow_access(
                 return;
             }
         };
+
+        // The memory type is only known after the walk. Accesses that translated code does not check itself
+        // (`SCTLR_EL1.A` clear) get here because no mapping or soft-TLB entry is made for Device memory.
+        let device = cfg.mmu_enabled() && walk_res.perms.is_device();
+        if device && va & (size as u64 - 1) != 0 {
+            inject_alignment_abort(priv_state, frame, va, entry.guest_pc, is_write);
+            return;
+        }
 
         let is_writable_ram = priv_state.is_ram_writable(walk_res.pa, size as u64);
 
@@ -274,7 +292,7 @@ fn emulate_slow_access(
 
         // Cache single-page RAM translations in the software TLB. Whether a privileged access to a page that EL0 can
         // access is allowed depends on PAN, which may change at any time, so those are not cached.
-        let cacheable = unpriv || !walk_res.perms.el0_accessible;
+        let cacheable = !device && (unpriv || !walk_res.perms.el0_accessible);
         if fill_soft_tlb && cacheable && (if is_write { is_writable_ram } else { is_any_ram }) {
             let idx = ((va >> 12) & 0xFF) as usize;
             let table = priv_state.soft_tlb_va as *mut SoftTlbEntry;
@@ -332,6 +350,11 @@ fn emulate_slow_access(
                 return;
             }
         };
+        // Only unaligned accesses cross a page.
+        if cfg.mmu_enabled() && walk_res.perms.is_device() {
+            inject_alignment_abort(priv_state, frame, bva, entry.guest_pc, is_write);
+            return;
+        }
         if priv_state.is_ram(walk_res.pa, 1) && (!is_write || priv_state.is_ram_writable(walk_res.pa, 1)) {
             if is_write {
                 write_physmap(walk_res.pa, 1, (val_out >> (i * 8)) & 0xFF);
@@ -371,7 +394,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
 
     let va = reconstruct_va(frame, &entry);
     let is_write = (entry.flags & FAULT_WRITE) != 0;
-    if abort_unaligned_atomic(priv_state, frame, &entry, va, is_write) {
+    if abort_unaligned(priv_state, frame, &entry, va, is_write) {
         return;
     }
     let mmu_on = priv_state.active_mmu != 0;
@@ -419,9 +442,13 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
         }
     };
 
-    // If not RAM (MMIO), write to ROM, or crosses a 4 KiB page boundary, emulate on the slow path.
+    // If not RAM (MMIO), write to ROM, Device memory (every access is checked for alignment, so it gets no mapping),
+    // or crosses a 4 KiB page boundary, emulate on the slow path.
     let ro = priv_state.is_ram_readonly(walk_res.pa);
-    if !priv_state.is_ram(walk_res.pa, entry.size as u64) || (is_write && ro) || (va & 0xFFF) + entry.size as u64 > 4096
+    if !priv_state.is_ram(walk_res.pa, entry.size as u64)
+        || (is_write && ro)
+        || walk_res.perms.is_device()
+        || (va & 0xFFF) + entry.size as u64 > 4096
     {
         emulate_slow_access(priv_state, frame, &entry, va, el, false);
         return;

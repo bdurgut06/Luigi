@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use crate::inst::{Block, Inst, Value};
 use crate::region::Region;
 use crate::types::{
-    AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp,
+    AlignCheck, AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp,
 };
 
 /// Prints `region` in the text format.
@@ -101,6 +101,7 @@ fn format_inst(inst: &Inst, name: &dyn Fn(Value) -> String) -> String {
             ops.extend([name(*addr), name(*value)]);
         }
         Inst::Fence { kind } => ops.push(kind.to_string()),
+        Inst::CheckAlign { addr, check } => ops.extend([name(*addr), check.to_string()]),
         Inst::GetVregHalf { reg, hi } => ops.extend([format!("v{reg}"), if *hi { "1" } else { "0" }.into()]),
         Inst::SetVregHalf { reg, hi, value } => {
             ops.extend([format!("v{reg}"), if *hi { "1" } else { "0" }.into(), name(*value)])
@@ -652,6 +653,13 @@ fn parse_inst(body: &str, values: &HashMap<&str, Value>, blocks: &HashMap<&str, 
             want(1)?;
             Inst::Fence {
                 kind: FenceKind::from_name(ops[0]).ok_or_else(|| format!("bad fence `{}`", ops[0]))?,
+            }
+        }
+        "check_align" => {
+            want(2)?;
+            Inst::CheckAlign {
+                addr: val(ops[0])?,
+                check: AlignCheck::from_name(ops[1]).ok_or_else(|| format!("bad alignment check `{}`", ops[1]))?,
             }
         }
         "br" => {

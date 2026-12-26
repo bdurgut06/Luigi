@@ -13,7 +13,7 @@ use luigi_mmu::proto::{
 };
 use luigi_mmu::sys::{SysOp, TlbiScope, sys_op};
 use luigi_mmu::views::pa_to_physmap;
-use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, SCTLR_M, SCTLR_SPAN, TCR_A1, par_el1, walk};
+use luigi_mmu::walk::{AccessCtx, AccessKind, AlignChecks, MmuConfig, SCTLR_M, SCTLR_SPAN, TCR_A1, par_el1, walk};
 
 use crate::arch::{host_exit, rdtsc};
 use crate::shadow::{self, PhysmapReader};
@@ -527,6 +527,8 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             let old_m = (priv_state.sctlr_el1 & SCTLR_M) != 0;
             let old_wxn = (priv_state.sctlr_el1 & (1 << 19)) != 0;
             let old_dc = DcOps::new(priv_state.sctlr_el1, 0);
+            let checks = |sctlr| [AlignChecks::new(sctlr, 0), AlignChecks::new(sctlr, 1)];
+            let old_checks = checks(priv_state.sctlr_el1);
             priv_state.sctlr_el1 = val;
             let new_m = (val & SCTLR_M) != 0;
             let new_wxn = (val & (1 << 19)) != 0;
@@ -535,7 +537,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
                 let shadow = unsafe { shadow::get() };
                 shadow.flush_everything(priv_state);
-            } else if old_dc != DcOps::new(val, 0) {
+            } else if old_dc != DcOps::new(val, 0) || old_checks != checks(val) {
                 // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
                 unsafe { shadow::get() }.flush_code();
             }

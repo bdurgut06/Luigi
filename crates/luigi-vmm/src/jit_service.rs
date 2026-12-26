@@ -15,7 +15,7 @@ use luigi_mmu::views::{
     CTRL_OFF_BLOCK_MAP, CTRL_OFF_EL0_LOOKUP, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE, CTRL_OFF_SHARED,
     LOOKUP_ENTRIES,
 };
-use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, PhysReader, walk};
+use luigi_mmu::walk::{AccessCtx, AccessKind, AlignChecks, MmuConfig, PhysReader, walk};
 use luigi_x86::{Config, HostFeatures, MemMode};
 
 use crate::pcache::{Entry, Store, StoreStats};
@@ -75,6 +75,8 @@ fn cache_key(mode: BlockMode, pc: u64, cfg: &CompileConfig, host: &HostFeatures)
     data.push(mode.dc.zva as u8);
     data.push(mode.dc.clean as u8);
     data.push(mode.sp_el0 as u8);
+    data.push(mode.align.data as u8);
+    data.push(mode.align.sp as u8);
     let pc_key = if mode.el == 0 { pc & 0xFFF } else { pc };
     data.extend_from_slice(&pc_key.to_le_bytes());
     data.extend_from_slice(&(cfg.max_insns as u64).to_le_bytes());
@@ -135,6 +137,8 @@ struct CacheKey {
     dc: DcOps,
     /// EL1: `PSTATE.SP` is 0 ([`BLOCK_KEY_SP_EL0`]).
     sp_el0: bool,
+    /// The alignment checks that `SCTLR_EL1` asks for.
+    align: AlignChecks,
 }
 
 impl CacheKey {
@@ -148,6 +152,7 @@ impl CacheKey {
             self.fp_en,
             self.direct,
             self.dc,
+            self.align,
         );
         if self.sp_el0 { key | BLOCK_KEY_SP_EL0 } else { key }
     }
@@ -551,6 +556,8 @@ pub(crate) struct BlockMode {
     dc: DcOps,
     /// EL1: `PSTATE.SP` is 0.
     sp_el0: bool,
+    /// The alignment checks that `SCTLR_EL1` asks for.
+    align: AlignChecks,
 }
 
 impl BlockMode {
@@ -564,6 +571,7 @@ impl BlockMode {
             direct,
             dc,
             sp_el0,
+            align,
         } = self;
         let key = CacheKey {
             pc: block_key_pc(pc, el),
@@ -575,6 +583,7 @@ impl BlockMode {
             direct,
             dc,
             sp_el0,
+            align,
         };
         (key, key.pa_key())
     }
@@ -989,6 +998,7 @@ impl JitService {
         let tbi = cfg.tbi0();
         let fp_en = fp_enabled(regs.cpacr, el);
         let dc = DcOps::new(regs.sctlr, el);
+        let align = AlignChecks::new(regs.sctlr, el);
 
         // Walk guest page tables and check execute permissions (P-1).
         let pa = if mmu_on {
@@ -1014,6 +1024,7 @@ impl JitService {
             direct,
             dc,
             sp_el0: el != 0 && regs.sp_el0,
+            align,
         };
         self.prepare_resolved(pc, pa, mode, smem, mem)
     }
@@ -1230,6 +1241,7 @@ impl JitService {
         let tbi = cfg.tbi0();
         let fp_en = fp_enabled(regs.cpacr, el);
         let dc = DcOps::new(regs.sctlr, el);
+        let align = AlignChecks::new(regs.sctlr, el);
         let pa = if mmu_on {
             let ctx = AccessCtx {
                 el,
@@ -1253,6 +1265,7 @@ impl JitService {
             direct,
             dc,
             sp_el0: el != 0 && regs.sp_el0,
+            align,
         };
         let page = mem.read_page(pa & !0xFFF);
         let mut cfg = self.compile_cfg.clone();
@@ -1359,6 +1372,7 @@ fn compile_page(
         direct,
         dc,
         sp_el0,
+        align,
     } = mode;
     let (key, pa_key) = mode.keys(pc, pa);
     let stats_t0 = cfg.stats_on.then(std::time::Instant::now);
@@ -1447,6 +1461,9 @@ fn compile_page(
         smp: cfg.smp,
         dc_zva: dc.zva,
         dc_clean: dc.clean,
+        check_align: align.data,
+        check_sp: align.sp,
+        zva_faults: !mmu_on,
     };
     let mut region = if relocatable {
         luigi_a64::lift_block_relocatable(pc, max_insns, config, fetch)
@@ -1682,7 +1699,7 @@ mod tests {
         ps.sctlr_el1 = 0; // MMU off
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
-        let code = 0xf9400020u32.to_le_bytes(); // ldr x0, [x1]
+        let code = 0x39400020u32.to_le_bytes(); // ldrb w0, [x1]
         let mem = SlicePhysMem {
             ram: &code,
             ram_base: 0,
@@ -1717,10 +1734,11 @@ mod tests {
         assert_eq!(jit.page_index.get(&0).map(Vec::len), Some(1));
     }
 
-    /// `ldr x0, [x1]` in every word.
+    /// `ldrb w0, [x1]` in every word. With the MMU off, wider loads would get a second fault entry, for their alignment
+    /// check.
     fn loads(ram_size: usize) -> Vec<u8> {
         let mut ram = vec![0u8; ram_size];
-        ram.as_chunks_mut::<4>().0.fill(0xf9400020u32.to_le_bytes());
+        ram.as_chunks_mut::<4>().0.fill(0x39400020u32.to_le_bytes());
         ram
     }
 
@@ -1740,7 +1758,7 @@ mod tests {
         ));
         assert_eq!(jit.translations, 1 + LOOKAHEAD as u64);
         let map_entry = |pc: u64| {
-            let pa_key = block_pa_key(pc, 1, false, false, false, false, DcOps::ALL);
+            let pa_key = block_pa_key(pc, 1, false, false, false, false, DcOps::ALL, AlignChecks::MMU_OFF);
             let (entry_pc, entry_pa_key, word) = smem.read_block_map_word(block_map_index(pc, pa_key));
             assert_eq!((entry_pc, entry_pa_key), (pc, pa_key));
             unpack_block_host(word, entry_pc, entry_pa_key)
@@ -1810,6 +1828,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            align: AlignChecks::MMU_OFF,
         };
         let page_a = 0x1000u64;
         let page_b = 0x2000u64;
@@ -1819,12 +1838,12 @@ mod tests {
         let host_of = |k: &CacheKey| CODE_EL1_VA_BASE + 0x8000 + k.pc;
         for k in [k1, k2, k3] {
             let pa_page = k.pa & !0xFFF;
-            let pa_key = block_pa_key(k.pa, k.el, k.mmu_on, k.tbi, k.fp_en, k.direct, k.dc);
+            let pa_key = block_pa_key(k.pa, k.el, k.mmu_on, k.tbi, k.fp_en, k.direct, k.dc, k.align);
             smem.write_block_map_entry(k.pc, pa_key, host_of(&k));
             jit.page_index.entry(pa_page).or_default().push(k);
             jit.cache.insert(k, CachedBlock { entry_va: host_of(&k) });
         }
-        let key_of = |k: &CacheKey| block_pa_key(k.pa, k.el, k.mmu_on, k.tbi, k.fp_en, k.direct, k.dc);
+        let key_of = |k: &CacheKey| block_pa_key(k.pa, k.el, k.mmu_on, k.tbi, k.fp_en, k.direct, k.dc, k.align);
         let idx1 = block_map_index(k1.pc, key_of(&k1));
         let idx2 = block_map_index(k2.pc, key_of(&k2));
         let idx3 = block_map_index(k3.pc, key_of(&k3));
@@ -1913,11 +1932,14 @@ mod tests {
                     for fp_en in [false, true] {
                         for direct in [false, true] {
                             for (zva, clean) in [(false, false), (false, true), (true, false), (true, true)] {
-                                for pa in [base_pa, base_pa | (1 << 47)] {
-                                    let dc = DcOps { zva, clean };
-                                    let key = block_pa_key(pa, el, mmu_on, tbi, fp_en, direct, dc);
-                                    assert_eq!(key & 0x0000_FFFF_FFFF_FFFF, pa & 0x0000_FFFF_FFFF_FFFF);
-                                    assert!(seen.insert(key), "duplicate packed key {key:#x}");
+                                for (data, sp) in [(false, false), (false, true), (true, false), (true, true)] {
+                                    for pa in [base_pa, base_pa | (1 << 47)] {
+                                        let dc = DcOps { zva, clean };
+                                        let align = AlignChecks { data, sp };
+                                        let key = block_pa_key(pa, el, mmu_on, tbi, fp_en, direct, dc, align);
+                                        assert_eq!(key & 0x0000_FFFF_FFFF_FFFF, pa & 0x0000_FFFF_FFFF_FFFF);
+                                        assert!(seen.insert(key), "duplicate packed key {key:#x}");
+                                    }
                                 }
                             }
                         }
@@ -1935,7 +1957,7 @@ mod tests {
         let (smem, pctrl) = test_mem();
         let mut ram = vec![0u8; 0x2000];
         let mut put = |at: usize, w: u32| ram[at..at + 4].copy_from_slice(&w.to_le_bytes());
-        put(0x1000, 0xf940_0020); // ldr x0, [x1]
+        put(0x1000, 0x3940_0020); // ldrb w0, [x1]
         put(0x1004, 0xd65f_03c0); // ret
         put(0x1008, 0x17ff_fffe); // b 0x1000
         let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
@@ -1950,6 +1972,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            align: AlignChecks::MMU_OFF,
         };
         assert!(jit.cache.contains_key(&mode.keys(0x1008, 0x1008).0));
         // Lifting continued at 0x1000 below the entry PC and emitted the load's fault entry.
@@ -1964,7 +1987,7 @@ mod tests {
         let (smem, pctrl) = test_mem();
         let mut ram = vec![0u8; 0x2000];
         let mut put = |at: usize, w: u32| ram[at..at + 4].copy_from_slice(&w.to_le_bytes());
-        put(0x1000, 0xf940_0020); // ldr x0, [x1]
+        put(0x1000, 0x3940_0020); // ldrb w0, [x1]
         put(0x1008, 0xeb02_003f); // cmp x1, x2
         let imm19 = (-3i32 as u32) & 0x7ffff;
         put(0x100c, 0x5400_0000 | imm19 << 5); // b.eq 0x1000
@@ -1981,6 +2004,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            align: AlignChecks::MMU_OFF,
         };
         assert!(
             jit.cache.contains_key(&mode.keys(0x1000, 0x1000).0),
@@ -1996,7 +2020,7 @@ mod tests {
         let (smem, pctrl) = test_mem();
         let mut ram = vec![0u8; 0x2000];
         for w in ram.as_chunks_mut::<4>().0.iter_mut() {
-            *w = 0xf940_0020u32.to_le_bytes(); // ldr x0, [x1]
+            *w = 0x3940_0020u32.to_le_bytes(); // ldrb w0, [x1]
         }
         let mut jit = JitService::new(8, false, luigi_x86::ALLOCATABLE.len(), false);
         // b +8 from the last instruction of the page targets the next page and must not be lifted.
@@ -2016,6 +2040,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            align: AlignChecks::MMU_OFF,
         };
         assert!(jit.cache.contains_key(&mode.keys(0xffc, 0xffc).0));
         assert!(
@@ -2030,13 +2055,13 @@ mod tests {
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
-        let code = 0xf9400020u32.to_le_bytes(); // ldr x0, [x1]
+        let code = 0x39400020u32.to_le_bytes(); // ldrb w0, [x1]
         let mem = SlicePhysMem {
             ram: &code,
             ram_base: 0,
         };
         let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len(), false);
-        let pa_key = block_pa_key(0, 1, false, false, false, false, DcOps::ALL);
+        let pa_key = block_pa_key(0, 1, false, false, false, false, DcOps::ALL, AlignChecks::MMU_OFF);
         let idx = block_map_index(0, pa_key);
 
         let Translated::Ok(entry_va) = jit.translate(0, 1, &regs, smem, pctrl, &mem) else {
@@ -2182,7 +2207,7 @@ mod tests {
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
-        let code = 0xf9400020u32.to_le_bytes(); // ldr x0, [x1]
+        let code = 0x39400020u32.to_le_bytes(); // ldrb w0, [x1]
         let mem = SlicePhysMem {
             ram: &code,
             ram_base: 0,
@@ -2191,7 +2216,7 @@ mod tests {
         let Translated::Ok(entry_va) = jit.translate(0, 1, &regs, smem, pctrl, &mem) else {
             panic!("translation failed");
         };
-        let pa_key = block_pa_key(0, 1, false, false, false, false, DcOps::ALL);
+        let pa_key = block_pa_key(0, 1, false, false, false, false, DcOps::ALL, AlignChecks::MMU_OFF);
         let el1_fault = CTRL_OFF_FAULT_TABLE + CTRL_FAULT_HALF_SIZE;
         let fault_count = smem.state().fault_count[1].load(Ordering::Acquire);
         let epoch = smem.state().jit_epoch.load(Ordering::Acquire);
@@ -2227,13 +2252,13 @@ mod tests {
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
-        let code = 0xf9400020u32.to_le_bytes(); // ldr x0, [x1]
+        let code = 0x39400020u32.to_le_bytes(); // ldrb w0, [x1]
         let mem = SlicePhysMem {
             ram: &code,
             ram_base: 0,
         };
         let mut jit = JitService::new(1, false, luigi_x86::ALLOCATABLE.len(), false);
-        let pa_key = block_pa_key(0, 1, false, false, false, false, DcOps::ALL);
+        let pa_key = block_pa_key(0, 1, false, false, false, false, DcOps::ALL, AlignChecks::MMU_OFF);
         let el1_fault = CTRL_OFF_FAULT_TABLE + CTRL_FAULT_HALF_SIZE;
         let code_before: Vec<u8> = (0..64).map(|i| byte_at(smem.code, i)).collect();
 
@@ -2400,14 +2425,18 @@ mod tests {
         assert_eq!(guard.cache.len(), expected as usize);
         for i in 0..=WORKER_DEPTH as u64 {
             let pc = i * 4;
-            let pa_key = block_pa_key(pc, 1, false, false, false, false, DcOps::ALL);
+            let pa_key = block_pa_key(pc, 1, false, false, false, false, DcOps::ALL, AlignChecks::MMU_OFF);
             assert_ne!(block_map_lookup(smem, pc, pa_key), None, "block {pc:#x} is mapped");
         }
         let beyond = (WORKER_DEPTH as u64 + 1) * 4;
-        let beyond_key = block_pa_key(beyond, 1, false, false, false, false, DcOps::ALL);
+        let beyond_key = block_pa_key(beyond, 1, false, false, false, false, DcOps::ALL, AlignChecks::MMU_OFF);
         assert_eq!(block_map_lookup(smem, beyond, beyond_key), None);
         assert_eq!(
-            block_map_lookup(smem, 0, block_pa_key(0, 1, false, false, false, false, DcOps::ALL)),
+            block_map_lookup(
+                smem,
+                0,
+                block_pa_key(0, 1, false, false, false, false, DcOps::ALL, AlignChecks::MMU_OFF)
+            ),
             Some(first_va)
         );
         // The worker publishes only into the block map; the lookup entry for pc=4 stays untouched.
@@ -2463,7 +2492,7 @@ mod tests {
         let guard = jit.lock().unwrap_or_else(|e| e.into_inner());
         assert!(guard.cache.is_empty(), "stale lookahead block was published");
         assert_eq!(guard.translations, 1, "only the requested block was published");
-        let key4 = block_pa_key(4, 1, false, false, false, false, DcOps::ALL);
+        let key4 = block_pa_key(4, 1, false, false, false, false, DcOps::ALL, AlignChecks::MMU_OFF);
         assert_eq!(block_map_lookup(smem, 4, key4), None);
         drop(guard);
         drop(pool);
@@ -2496,10 +2525,10 @@ mod tests {
         let guard = jit.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(guard.translations, 1 + WORKER_DEPTH as u64);
         let last = WORKER_DEPTH as u64 * 4;
-        let pa_key = block_pa_key(last, 1, false, false, false, false, DcOps::ALL);
+        let pa_key = block_pa_key(last, 1, false, false, false, false, DcOps::ALL, AlignChecks::MMU_OFF);
         assert_ne!(block_map_lookup(smem, last, pa_key), None);
         let past = (WORKER_DEPTH as u64 + 1) * 4;
-        let past_key = block_pa_key(past, 1, false, false, false, false, DcOps::ALL);
+        let past_key = block_pa_key(past, 1, false, false, false, false, DcOps::ALL, AlignChecks::MMU_OFF);
         assert_eq!(block_map_lookup(smem, past, past_key), None);
         assert_eq!(guard.cache.len(), 1 + WORKER_DEPTH as usize);
         assert!(
@@ -2531,6 +2560,7 @@ mod tests {
                 direct: false,
                 dc: DcOps::ALL,
                 sp_el0: false,
+                align: AlignChecks::MMU_OFF,
             },
             generation: 0,
             depth: WORKER_DEPTH,
@@ -2618,6 +2648,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            align: AlignChecks::MMU_OFF,
         };
         let done = Arc::new(AtomicBool::new(false));
 
@@ -2681,7 +2712,7 @@ mod tests {
                         "stale code in cache for pc={pc:#x}, version={version}"
                     );
                 }
-                let pa_key = block_pa_key(pc, 1, false, false, false, false, DcOps::ALL);
+                let pa_key = block_pa_key(pc, 1, false, false, false, false, DcOps::ALL, AlignChecks::MMU_OFF);
                 if let Some(host_va) = block_map_lookup(smem, pc, pa_key) {
                     let off = (host_va - CODE_EL1_VA_BASE) as usize;
                     let actual: Vec<u8> = (0..expected.len()).map(|i| byte_at(smem.code, off + i)).collect();
@@ -2735,7 +2766,7 @@ mod tests {
     fn persistent_cache_gives_identical_code_fault_table_and_exits_across_services() {
         let store = test_store();
         let mut ram = vec![0u8; 4096];
-        ram[0..4].copy_from_slice(&0xf9400020u32.to_le_bytes()); // ldr x0, [x1]
+        ram[0..4].copy_from_slice(&0x39400020u32.to_le_bytes()); // ldrb w0, [x1]
         let mut ps = el1_priv();
         ps.sctlr_el1 = 0; // MMU off
         let regs = TransRegs::from_priv(&ps);
@@ -2776,11 +2807,12 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            align: AlignChecks::MMU_OFF,
         };
         let mut ram1 = vec![0u8; 4096];
-        ram1[0..4].copy_from_slice(&0xf9400020u32.to_le_bytes()); // ldr x0, [x1]
+        ram1[0..4].copy_from_slice(&0x39400020u32.to_le_bytes()); // ldrb w0, [x1]
         let mut ram2 = ram1.clone();
-        ram2[0..4].copy_from_slice(&0xf9400040u32.to_le_bytes()); // ldr x0, [x2]
+        ram2[0..4].copy_from_slice(&0x39400040u32.to_le_bytes()); // ldrb w0, [x2]
         let page1 = page_from_bytes(&ram1);
         let page2 = page_from_bytes(&ram2);
 
@@ -2811,6 +2843,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            align: AlignChecks::MMU_OFF,
         };
         let mut ram = vec![0u8; 4096];
         ram[0x10..0x14].copy_from_slice(&0x1400_0002u32.to_le_bytes()); // b +8
@@ -2845,6 +2878,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            align: AlignChecks::MMU_OFF,
         };
         let mut ram = vec![0u8; 4096];
         ram[0..4].copy_from_slice(&0xd65f03c0u32.to_le_bytes()); // ret
@@ -2870,6 +2904,7 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            align: AlignChecks::MMU_OFF,
         };
         let variants = [
             base,
@@ -2891,6 +2926,14 @@ mod tests {
                 ..base
             },
             BlockMode { mmu_on: false, ..base },
+            BlockMode {
+                align: AlignChecks::NONE,
+                ..base
+            },
+            BlockMode {
+                align: AlignChecks { data: true, sp: true },
+                ..base
+            },
         ];
         for (i, mode) in variants.iter().enumerate() {
             compile_page(&cfg, 0x1000, 0x2000, *mode, &page).unwrap();
@@ -2915,9 +2958,10 @@ mod tests {
             direct: false,
             dc: DcOps::ALL,
             sp_el0: false,
+            align: AlignChecks::MMU_OFF,
         };
         let mut page = GuestPage::new();
-        page.set_word(0, 0xf9400020); // ldr x0, [x1]; the next fetch finds no word
+        page.set_word(0, 0x39400020); // ldrb w0, [x1]; the next fetch finds no word
         compile_page(&cfg, 0, 0, mode, &page).unwrap();
         let stats = store.stats();
         assert_eq!((stats.misses, stats.hits, stats.inserted), (1, 0, 0));

@@ -20,8 +20,6 @@ use luigi_vmm::{Machine, MachineConfig, StopReason};
 /// Tests that fail on Luigi: name and reason.
 const KNOWN_GAPS: &[(&str, &str)] = &[
     // Exceptions.
-    ("exc.sp_alignment_el1", "SCTLR_EL1.SA has no effect (issue #27)"),
-    ("exc.sp_alignment_el0", "SCTLR_EL1.SA0 has no effect (issue #27)"),
     // System registers and instructions.
     // Debug (issue #25).
     (
@@ -32,14 +30,6 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
     ("dbg.hardware_breakpoint", "not implemented"),
     ("dbg.hardware_watchpoint", "not implemented"),
     // Memory.
-    ("align.exclusive", "unaligned load-exclusives do not fault"),
-    ("align.ordered", "unaligned LDAR and STLR do not fault"),
-    ("align.sctlr_a", "SCTLR_EL1.A has no effect (issue #27)"),
-    (
-        "align.device_memory",
-        "RAM that is mapped as Device memory is treated as Normal memory",
-    ),
-    ("align.mmu_off", "the same with the MMU off"),
     // Features that work although the ID registers do not advertise them.
 ];
 

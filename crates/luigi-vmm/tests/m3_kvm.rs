@@ -27,6 +27,29 @@ fn m3_machine_with_cpacr(max_insns: usize, optimize: bool, max_regs: usize, cpac
     .expect("failed to create KVM machine")
 }
 
+/// An [`m3_machine`] with the MMU on and the RAM mapped as Normal memory. Some vectors access unaligned addresses, which
+/// fault with the MMU off.
+fn vector_machine(optimize: bool, max_regs: usize) -> Machine {
+    /// Level 1 and level 2 tables, in RAM that the vectors do not use.
+    const TABLES: u64 = 0x5200_0000;
+    let mut vm = m3_machine(1, optimize, max_regs);
+    let level2 = TABLES + 0x1000;
+    vm.write_ram(TABLES + (RAM_BASE >> 30) * 8, &(level2 | 0b11).to_le_bytes());
+    for i in 0..512 {
+        let pa = RAM_BASE + (i << 21);
+        // `LDTR` and `STTR` need data that EL0 can access, and EL1 cannot run code that EL0 can write.
+        let el0 = (pa >= DATA_BASE) as u64;
+        let block = pa | 1 << 10 | 0b11 << 8 | el0 << 6 | 0b01; // AF, Inner Shareable, AP[1], `AttrIndx` 0
+        vm.write_ram(level2 + i * 8, &block.to_le_bytes());
+    }
+    let ps = vm.priv_state_mut();
+    ps.mair_el1 = 0xFF;
+    ps.tcr_el1 = 25 | 1 << 23; // T0SZ: 39 bits, so level 1 is the root. EPD1.
+    ps.ttbr0_el1 = TABLES;
+    ps.sctlr_el1 |= 1;
+    vm
+}
+
 #[test]
 #[ignore = "requires /dev/kvm"]
 fn m3_vectors_in_kvm_optimized() {
@@ -48,7 +71,7 @@ fn m3_vectors_in_kvm_one_register() {
 fn run_vectors_in_kvm(name: &str, optimize: bool, max_regs: usize) {
     let watchdog = Watchdog::new(name);
     let vectors = shipped_vectors();
-    let mut vm = m3_machine(1, optimize, max_regs);
+    let mut vm = vector_machine(optimize, max_regs);
     let mut data_out = vec![0u8; DATA_SIZE as usize];
     let mut failures = Vec::new();
 
@@ -99,7 +122,7 @@ fn m3_feature_vectors_in_kvm() {
     luigi_testvec::features::check_advertised(
         || {
             (
-                m3_machine(1, true, luigi_x86::ALLOCATABLE.len()),
+                vector_machine(true, luigi_x86::ALLOCATABLE.len()),
                 vec![0u8; DATA_SIZE as usize],
             )
         },

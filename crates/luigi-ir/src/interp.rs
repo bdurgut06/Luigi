@@ -427,6 +427,8 @@ fn step(region: &Region, v: Value, vals: &mut [u128], state: &mut GuestState, me
             return Step::Next;
         }
         Inst::Fence { .. } => return Step::Next,
+        // The interpreter has no system registers and no way to raise the exception.
+        Inst::CheckAlign { .. } => return Step::Next,
         Inst::Br { target } => return Step::Goto(target),
         Inst::CondBr { cond, then, els } => return Step::Goto(if get(vals, cond) != 0 { then } else { els }),
         Inst::ExitDirect { pc } => {

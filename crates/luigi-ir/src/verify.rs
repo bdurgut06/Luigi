@@ -4,7 +4,7 @@ use core::fmt;
 
 use crate::inst::{Block, Inst, Value};
 use crate::region::Region;
-use crate::types::{BinaryOp, ExtOp, Type, UnaryOp};
+use crate::types::{AlignCheck, BinaryOp, ExtOp, Type, UnaryOp};
 
 /// A verifier finding.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -302,6 +302,15 @@ fn check_types(r: &Region, v: Value) -> Result<(), String> {
             expect_result(None)
         }
         Inst::Clrex | Inst::Sev => expect_result(None),
+        Inst::CheckAlign { addr, check } => {
+            is_i64(addr)?;
+            if let AlignCheck::Data { size, .. } = check
+                && !matches!(size, 2 | 4 | 8 | 16)
+            {
+                return Err(format!("invalid alignment {size}"));
+            }
+            expect_result(None)
+        }
         Inst::StoreExcl {
             addr,
             val_lo,
