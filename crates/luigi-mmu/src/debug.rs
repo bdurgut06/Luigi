@@ -78,6 +78,7 @@ pub struct Breakpoint {
 }
 
 /// A watchpoint that can currently match.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Watchpoint {
     pub start: u64,
@@ -221,6 +222,99 @@ impl ActiveDebug {
     }
 }
 
+/// Breakpoints, and watchpoints, that the host's debugger can set on one vCPU.
+pub const MAX_HOST_POINTS: usize = 16;
+
+/// The breakpoints and watchpoints of the host's debugger. They match at both Exception levels, whatever the guest's
+/// registers say, and stop the vCPU instead of raising an exception.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostDebug {
+    breakpoints: [u64; MAX_HOST_POINTS],
+    watchpoints: [Watchpoint; MAX_HOST_POINTS],
+    num_breakpoints: u32,
+    num_watchpoints: u32,
+}
+
+/// A range that the host watches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostWatch {
+    pub addr: u64,
+    pub len: u64,
+    pub load: bool,
+    pub store: bool,
+}
+
+impl HostDebug {
+    /// The lists, or `None` if one is too long or a watched range is empty, too long or watches nothing.
+    pub fn new(breakpoints: &[u64], watchpoints: &[HostWatch]) -> Option<HostDebug> {
+        let mut host = HostDebug::default();
+        host.breakpoints
+            .get_mut(..breakpoints.len())?
+            .copy_from_slice(breakpoints);
+        for (slot, w) in host
+            .watchpoints
+            .get_mut(..watchpoints.len())?
+            .iter_mut()
+            .zip(watchpoints)
+        {
+            if w.len == 0 || w.len > 1 << 32 || !(w.load || w.store) {
+                return None;
+            }
+            *slot = Watchpoint {
+                start: w.addr,
+                len: w.len,
+                bas: 0,
+                lsc: w.load as u8 | (w.store as u8) << 1,
+                els: 3,
+            };
+        }
+        host.num_breakpoints = breakpoints.len() as u32;
+        host.num_watchpoints = watchpoints.len() as u32;
+        Some(host)
+    }
+
+    fn breakpoints(&self) -> &[u64] {
+        &self.breakpoints[..(self.num_breakpoints as usize).min(MAX_HOST_POINTS)]
+    }
+
+    fn watchpoints(&self) -> &[Watchpoint] {
+        &self.watchpoints[..(self.num_watchpoints as usize).min(MAX_HOST_POINTS)]
+    }
+
+    /// The `debug_flags` bits: the lists count at both Exception levels.
+    pub fn flags(&self) -> u32 {
+        let mut flags = 0;
+        if !self.breakpoints().is_empty() {
+            flags |= dbg_breakpoints(0) | dbg_breakpoints(1);
+        }
+        if !self.watchpoints().is_empty() {
+            flags |= dbg_watchpoints(0) | dbg_watchpoints(1);
+        }
+        flags
+    }
+
+    pub fn breakpoint_in_page(&self, pc: u64) -> bool {
+        self.breakpoints().iter().any(|&b| (b ^ pc) & ADDR_MASK & !0xFFF == 0)
+    }
+
+    pub fn breakpoint_at(&self, pc: u64) -> bool {
+        self.breakpoints().iter().any(|&b| (b ^ pc) & ADDR_MASK == 0)
+    }
+
+    pub fn watchpoint_in_page(&self, va: u64) -> bool {
+        self.watchpoints().iter().any(|w| w.overlaps(va & !0xFFF, 4096))
+    }
+
+    /// The watchpoint that an access of `size` bytes at `va` hits.
+    pub fn watchpoint_hit(&self, va: u64, size: u64, load: bool, store: bool) -> Option<&Watchpoint> {
+        let kind = load as u8 | (store as u8) << 1;
+        self.watchpoints()
+            .iter()
+            .find(|w| w.lsc & kind != 0 && w.hits(va, size))
+    }
+}
+
 /// Whether `PSTATE` lets a debug exception that is enabled for `el` be taken. `PSTATE.D` only masks EL1.
 pub const fn unmasked(el: u8, pstate: u64) -> bool {
     el == 0 || pstate & PSTATE_D == 0
@@ -294,6 +388,29 @@ mod tests {
         assert!(a.watchpoint_hit(0, 0x3FFF, 2, false, true));
         assert!(!a.watchpoint_hit(0, 0x6000, 8, true, true));
         assert!(a.watchpoint_in_page(0, 0x5000) && !a.watchpoint_in_page(0, 0x6000));
+    }
+
+    #[test]
+    fn host_points_match_at_both_els() {
+        let watch = HostWatch {
+            addr: 0x2003,
+            len: 2,
+            load: true,
+            store: false,
+        };
+        let h = HostDebug::new(&[0x1004], &[watch]).expect("in the limits");
+        assert_eq!(
+            h.flags(),
+            dbg_breakpoints(0) | dbg_breakpoints(1) | dbg_watchpoints(0) | dbg_watchpoints(1)
+        );
+        assert!(h.breakpoint_at(0x1004) && !h.breakpoint_at(0x1008) && h.breakpoint_in_page(0x1FFC));
+        assert!(h.watchpoint_hit(0x2004, 1, true, false).is_some());
+        assert!(h.watchpoint_hit(0x2000, 4, true, false).is_some());
+        assert!(h.watchpoint_hit(0x2005, 1, true, false).is_none());
+        assert!(h.watchpoint_hit(0x2004, 1, false, true).is_none());
+        assert_eq!(HostDebug::default().flags(), 0);
+        assert!(HostDebug::new(&[0; MAX_HOST_POINTS + 1], &[]).is_none());
+        assert!(HostDebug::new(&[], &[HostWatch { len: 0, ..watch }]).is_none());
     }
 
     #[test]

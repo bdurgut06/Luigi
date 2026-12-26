@@ -934,6 +934,8 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 walk(&cfg, line_va, ctx, &reader)
             };
             match res {
+                // The PC stays: the dispatcher exits for the host's debugger.
+                Ok(_) if crate::debug::host_watch_hit(priv_state, line_va, 64, false, true) => return,
                 Ok(_) if crate::debug::watch_hit(priv_state, el, line_va, 64, false, true) => {
                     let esr = crate::debug::watch_esr(priv_state, true);
                     plain(priv_state).far_el1 = line_va;

@@ -32,8 +32,9 @@ mod shared;
 pub use external::ExternalMachine;
 use jit_service::{JitService, PrivateCtrl, SharedMem, TransRegs, Translated, clear_lookups};
 use kvm::{Kvm, KvmExit, KvmRegs, KvmSegment, KvmUserspaceMemoryRegion, KvmXcr, KvmXcrs, Vcpu, Vm};
+pub use luigi_mmu::debug::{HostWatch, MAX_HOST_POINTS};
 pub use profile::ExitStats;
-pub use shared::{ExternalConfig, ExternalVcpu, ExternalVm, KickHandle, VcpuState, VmmExit};
+pub use shared::{ExternalConfig, ExternalVcpu, ExternalVm, KickHandle, VcpuState, VmmExit, WatchStop};
 
 /// The in-VM stub (`luigi-stub`) as an ELF64 x86-64 image, built by this crate's build script.
 pub static STUB_IMAGE: &[u8] = include_bytes!(env!("LUIGI_STUB_IMAGE"));

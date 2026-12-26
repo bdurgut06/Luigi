@@ -94,11 +94,11 @@ pflash firmware, unpacking `edk2-aarch64-code.fd` and `edk2-arm-vars.fd` from `t
 `/sys/firmware/efi` exists and `dmesg` has no `BUG:`/`Oops`/`panic`, powers off and prints PASS with the elapsed time.
 
 `cargo xtask snapshot-test` boots the same kernel and initramfs as `linux-boot` and prints one PASS line per check:
-`snapshot` (2 vCPUs, `savevm` to a qcow2 disk and three `loadvm`, checking files, uptime and console), `migration`
-(2 vCPUs, `migrate` between two QEMU processes over a unix socket) and `gdb` (1 vCPU started with `-S`: single steps,
-a software breakpoint and detach, spoken to the gdbstub by a small built-in client, so no gdb is needed). Disks and
-sockets are in `target/snapshot-test/<pid>`, which is kept when a check fails. It needs `qemu-img` from
-`target/qemu-build` or `PATH`.
+`snapshot` (2 vCPUs, `savevm` to a qcow2 disk and three `loadvm`, checking files, uptime and console), `migration` (2
+vCPUs, `migrate` between two QEMU processes over a unix socket) and `gdb` (1 vCPU started with `-S`: single steps,
+software and hardware breakpoints, a watchpoint and detach, spoken to the gdbstub by a small built-in client, so no gdb
+is needed). Disks and sockets are in `target/snapshot-test/<pid>`, which is kept when a check fails. It needs `qemu-img`
+from `target/qemu-build` or `PATH`.
 
 `cargo xtask install <alpine|debian|fedora>` performs an unattended arm64 install onto a fresh qcow2 disk under
 `target/install/<distro>/` through UEFI firmware, with a virtio-blk disk, virtio-net user networking, virtio-rng and

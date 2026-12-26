@@ -34,7 +34,7 @@ as QEMU requires for new files. It implements:
 | refused MMIO, sysreg and PSCI exits | `luigi_vcpu_fail_exit()`: raises an external abort or UNDEF in the guest |
 | `cpu_synchronize_state` / `post_reset` / `post_init` / `pre_loadvm` | `luigi_vcpu_get_state()` / `luigi_vcpu_set_state()` ↔ `CPUARMState`; `pre_loadvm` calls `luigi_vm_flush()` |
 | IRQ/FIQ line changes from the GIC | `luigi_vcpu_set_irq()` (per vCPU) |
-| gdbstub | software breakpoints via `BRK` + `luigi_vm_drop_guest_page()`, single step via `luigi_vcpu_set_debug()`; hardware breakpoints/watchpoints return `-ENOSYS` |
+| gdbstub | software breakpoints via `BRK` + `luigi_vm_drop_guest_page()`, single step via `luigi_vcpu_set_debug()`, hardware breakpoints and watchpoints via `luigi_vcpu_set_hw_debug()` |
 
 ## 2. C ABI (`luigi-ffi`)
 
@@ -216,8 +216,14 @@ flush if the current translation regime cannot map the address) and restore the 
 exit at an inserted breakpoint becomes `EXCP_DEBUG`; any other `BRK` is reinjected as the guest's Breakpoint
 exception. Single step advertises only `SSTEP_ENABLE` (interrupts/timers may still be taken): the stub resolves one
 uncached instruction with `max_insns=1`, no lookup/chaining, and stops with a precise PC after that instruction or
-its synchronous exception. Hardware breakpoints/watchpoints return `-ENOSYS`; breakpoints are per virtual address
-in the current translation regime, not per ASID.
+its synchronous exception. Breakpoints are per virtual address in the current translation regime, not per ASID.
+
+Hardware breakpoints (`Z1`) and watchpoints (`Z2` to `Z4`) use the mechanism of the guest's own (below), with lists
+that the host owns (`luigi_vcpu_set_hw_debug()`, at most 16 of each, watched ranges of 1 byte to 4 GiB). They match
+at EL0 and EL1 whatever the guest's debug registers say, do not change guest state, and stop with
+`LUIGI_EXIT_KIND_DEBUG` before the instruction or access. A watchpoint exit carries its flags, the start of its range
+and the address, from which the shim sets `CPUState::watchpoint_hit`. To resume, GDB removes the point and
+single-steps, as for other Arm targets; a single step ignores hardware breakpoints.
 
 **Debuggers inside the guest.** Software step (`MDSCR_EL1.SS`), 6 breakpoints and 4 watchpoints work at EL0, and at
 EL1 with `MDSCR_EL1.KDE` set and `PSTATE.D` clear. The stub keeps one word of flags per vCPU and tests it once per
@@ -252,5 +258,5 @@ guest's own still traps while gdb is attached.
 - [ ] virtio-blk, virtio-net, virtio-gpu, virtio-rng, virtio-console over PCIe and MMIO
 - [ ] `-smp N`, CPU hotplug (later)
 - [x] `savevm`/`loadvm` and live migration between two Luigi processes on one host (2 vCPUs under load; not tested between hosts)
-- [x] QEMU gdbstub (`-s`): software breakpoints and single step (1 vCPU); hardware breakpoints return `-ENOSYS`
+- [x] QEMU gdbstub (`-s`): software and hardware breakpoints, watchpoints and single step (1 vCPU)
 - [x] libvirt via phase 1 (`LUIGI_REPLACE_TCG`): `cargo xtask libvirt test`; the virt-manager GUI itself is not tested

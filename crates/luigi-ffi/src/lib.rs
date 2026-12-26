@@ -8,7 +8,7 @@ use std::ffi::{CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
-use luigi_vmm::{ExternalConfig, ExternalVcpu, ExternalVm, KickHandle, VcpuState, VmmExit};
+use luigi_vmm::{ExternalConfig, ExternalVcpu, ExternalVm, HostWatch, KickHandle, MAX_HOST_POINTS, VcpuState, VmmExit};
 
 /// Version of the C ABI described by `luigi.h`. Bump it on every incompatible change.
 pub const LUIGI_ABI_VERSION: u32 = 4;
@@ -50,6 +50,28 @@ fn catch_i32<F: FnOnce() -> Result<(), String>>(f: F) -> i32 {
             -1
         }
     }
+}
+
+/// Most hardware breakpoints of [`luigi_vcpu_set_hw_debug`].
+pub const LUIGI_MAX_HW_BREAKPOINTS: usize = 16;
+/// Most hardware watchpoints of [`luigi_vcpu_set_hw_debug`].
+pub const LUIGI_MAX_HW_WATCHPOINTS: usize = 16;
+/// [`LuigiWatchpoint::flags`]: stop before loads.
+pub const LUIGI_WATCH_READ: u32 = 1 << 0;
+/// [`LuigiWatchpoint::flags`]: stop before stores.
+pub const LUIGI_WATCH_WRITE: u32 = 1 << 1;
+
+const _: () = assert!(LUIGI_MAX_HW_BREAKPOINTS == MAX_HOST_POINTS && LUIGI_MAX_HW_WATCHPOINTS == MAX_HOST_POINTS);
+
+/// A range watched by [`luigi_vcpu_set_hw_debug`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LuigiWatchpoint {
+    pub addr: u64,
+    pub len: u64,
+    /// `LUIGI_WATCH_READ`, `LUIGI_WATCH_WRITE` or both.
+    pub flags: u32,
+    pub _pad: u32,
 }
 
 /// Opaque VM handle owned by the external VMM.
@@ -100,6 +122,9 @@ pub enum LuigiExitKind {
     /// Reserved and never returned: `HLT` is UNDEFINED in the guest.
     Hlt = 8,
     Error = 9,
+    /// A single step, breakpoint or watchpoint of the VMM's debugger. For a watchpoint, `extra` holds its
+    /// `LUIGI_WATCH_*` flags (else 0), `value` the start of its range, `addr_or_reg` an address in the range that was
+    /// accessed, and `is_write` whether the access stores.
     Debug = 10,
 }
 
@@ -560,6 +585,66 @@ pub unsafe extern "C" fn luigi_vcpu_set_debug(vcpu: *mut LuigiVcpu, single_step:
     })
 }
 
+/// Replaces the hardware breakpoints and watchpoints of the VMM's debugger on one vCPU; `(NULL, 0)` removes them. They
+/// match virtual addresses at EL0 and EL1, independently of the guest's own debug registers, and stop the vCPU with
+/// [`LuigiExitKind::Debug`] before the instruction runs or the access happens. To resume past one, remove it and
+/// single-step, as GDB does for Arm targets. While single-stepping, breakpoints do not stop.
+///
+/// At most [`LUIGI_MAX_HW_BREAKPOINTS`] breakpoints and [`LUIGI_MAX_HW_WATCHPOINTS`] watchpoints of 1 byte to 4 GiB.
+/// Returns -1 and changes nothing for longer lists or an invalid watchpoint.
+///
+/// # Safety
+/// `vcpu` must be a valid handle returned by [`luigi_vcpu_create`], and `breakpoints` and `watchpoints` must be
+/// readable for `num_breakpoints` and `num_watchpoints` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn luigi_vcpu_set_hw_debug(
+    vcpu: *mut LuigiVcpu,
+    breakpoints: *const u64,
+    num_breakpoints: usize,
+    watchpoints: *const LuigiWatchpoint,
+    num_watchpoints: usize,
+) -> i32 {
+    catch_i32(|| {
+        if vcpu.is_null()
+            || (breakpoints.is_null() && num_breakpoints != 0)
+            || (watchpoints.is_null() && num_watchpoints != 0)
+        {
+            return Err("luigi_vcpu_set_hw_debug: null pointer".into());
+        }
+        if num_breakpoints > LUIGI_MAX_HW_BREAKPOINTS || num_watchpoints > LUIGI_MAX_HW_WATCHPOINTS {
+            return Err("luigi_vcpu_set_hw_debug: too many breakpoints or watchpoints".into());
+        }
+        let breakpoints = if num_breakpoints == 0 {
+            &[]
+        } else {
+            // SAFETY: checked non-null; the caller guarantees `num_breakpoints` readable elements.
+            unsafe { std::slice::from_raw_parts(breakpoints, num_breakpoints) }
+        };
+        let watchpoints = if num_watchpoints == 0 {
+            &[]
+        } else {
+            // SAFETY: checked non-null; the caller guarantees `num_watchpoints` readable elements.
+            unsafe { std::slice::from_raw_parts(watchpoints, num_watchpoints) }
+        };
+        let watchpoints: Vec<HostWatch> = watchpoints
+            .iter()
+            .map(|w| HostWatch {
+                addr: w.addr,
+                len: w.len,
+                load: w.flags & LUIGI_WATCH_READ != 0,
+                store: w.flags & LUIGI_WATCH_WRITE != 0,
+            })
+            .collect();
+        // SAFETY: checked non-null; caller guarantees valid `LuigiVcpu`.
+        let vcpu_ref = unsafe { &*vcpu };
+        let mut vcpu_state = lock_vcpu(vcpu_ref)?;
+        if !vcpu_state.set_hw_debug(breakpoints, &watchpoints) {
+            return Err("luigi_vcpu_set_hw_debug: invalid watchpoint".into());
+        }
+        Ok(())
+    })
+}
+
 /// Creates a vCPU handle for `index`, which must be below `max_vcpus` and not created before. Each index can be
 /// created once; errors are reported through [`luigi_last_error`] and return NULL. May be called from any thread.
 ///
@@ -702,9 +787,18 @@ pub unsafe extern "C" fn luigi_vcpu_run(vcpu: *mut LuigiVcpu, out_exit: *mut Lui
                 pc,
                 ..LuigiExit::default()
             },
-            VmmExit::Debug { pc } => LuigiExit {
+            VmmExit::Debug { pc, watch: None } => LuigiExit {
                 kind: LuigiExitKind::Debug,
                 pc,
+                ..LuigiExit::default()
+            },
+            VmmExit::Debug { pc, watch: Some(w) } => LuigiExit {
+                kind: LuigiExitKind::Debug,
+                is_write: w.is_store as u8,
+                addr_or_reg: w.addr,
+                value: w.start,
+                pc,
+                extra: (if w.load { LUIGI_WATCH_READ } else { 0 } | if w.store { LUIGI_WATCH_WRITE } else { 0 }) as u64,
                 ..LuigiExit::default()
             },
         };

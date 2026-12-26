@@ -1,6 +1,6 @@
 //! Shared VM↔host exit protocol, context layout, fault metadata, trace ring, and system register IDs.
 
-use crate::debug::{ActiveDebug, DBG_GUEST_STEP, DBG_HOST_STEP, DebugRegs, MDSCR_SS};
+use crate::debug::{ActiveDebug, DBG_GUEST_STEP, DBG_HOST_STEP, DebugRegs, HostDebug, MDSCR_SS};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::el0::DcOps;
@@ -471,6 +471,27 @@ pub struct PlainSysRegs {
 /// Offset of [`PlainSysRegs`] in the context block.
 pub const CTX_OFF_SYS: usize = 896;
 
+/// A stop for the host's debugger. All 0 for a single step.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DebugStop {
+    /// `DEBUG_STOP_*`.
+    pub kind: u32,
+    /// Watchpoint: bit 0, it watches loads; bit 1, stores.
+    pub lsc: u8,
+    /// Watchpoint: the access that hit it was a store.
+    pub is_store: u8,
+    pub _pad: [u8; 2],
+    /// Watchpoint: an address that the access and the watched range share.
+    pub addr: u64,
+    /// Watchpoint: where the watched range starts.
+    pub watch_start: u64,
+}
+
+pub const DEBUG_STOP_STEP: u32 = 0;
+pub const DEBUG_STOP_BREAKPOINT: u32 = 1;
+pub const DEBUG_STOP_WATCHPOINT: u32 = 2;
+
 /// Supervisor-only (`U=0`) per-vCPU private state living at [`crate::views::PRIV_VA`].
 ///
 /// Ring-3 EL0 translated code cannot read or write this struct.
@@ -550,6 +571,9 @@ pub struct VcpuPrivState {
     pub csselr_el1: u64,
     pub mdscr_el1: u64,
     pub debug_regs: DebugRegs,
+    pub host_debug: HostDebug,
+    /// Why the next `ExitCmd::Debug` stops.
+    pub debug_stop: DebugStop,
     pub cntfrq_el0: u64,
     pub cntkctl_el1: u64,
     pub cntvoff_el2: u64,
@@ -602,7 +626,7 @@ impl VcpuPrivState {
     /// Recomputes `debug_flags` after `MDSCR_EL1`, the OS lock or a breakpoint or watchpoint register changed.
     pub fn update_debug_flags(&self) {
         let mut flags = self.debug_flags.load(Ordering::Relaxed) & DBG_HOST_STEP;
-        flags |= self.active_debug().flags();
+        flags |= self.active_debug().flags() | self.host_debug.flags();
         if self.mdscr_el1 & MDSCR_SS != 0 && self.oslk == 0 {
             flags |= DBG_GUEST_STEP;
         }

@@ -185,17 +185,22 @@ fn inject_data_abort(
     inject_exception(priv_state, frame, esr, guest_pc);
 }
 
+/// Abandons the translated block that was running and returns to the dispatch loop.
+fn leave_block(priv_state: &VcpuPrivState, frame: &mut TrapFrame) {
+    frame.rip = priv_state.abort_rip;
+    frame.rsp = priv_state.abort_rsp;
+    frame.cs = SEL_KERNEL_CS as u64;
+    frame.ss = SEL_KERNEL_DS as u64;
+    frame.rflags = 0x002;
+}
+
 /// Takes a synchronous exception at `guest_pc` and abandons the translated block that was running.
 fn inject_exception(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame, esr: u64, guest_pc: u64) {
     let off = sysreg::sync_vec_offset(priv_state);
     sysreg::take_exception(priv_state, off, esr, guest_pc);
 
     // Unwind cleanly out of translated code back into the Rust dispatch loop.
-    frame.rip = priv_state.abort_rip;
-    frame.rsp = priv_state.abort_rsp;
-    frame.cs = SEL_KERNEL_CS as u64;
-    frame.ss = SEL_KERNEL_DS as u64;
-    frame.rflags = 0x002;
+    leave_block(priv_state, frame);
 }
 
 fn inject_alignment_abort(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame, va: u64, pc: u64, is_write: bool) {
@@ -229,7 +234,8 @@ fn abort_unaligned(
     true
 }
 
-/// Raises the Watchpoint exception and returns true if the access touches a watched byte.
+/// Abandons the access and returns true if it touches a watched byte: the guest takes the Watchpoint exception, or the
+/// vCPU stops for the host's debugger.
 fn abort_watched(
     priv_state: &mut VcpuPrivState,
     frame: &mut TrapFrame,
@@ -241,6 +247,12 @@ fn abort_watched(
         FAULT_ATOMIC_LOAD => (true, false),
         _ => (true, true),
     };
+    if debug::host_watch_hit(priv_state, va, entry.size as u64, load, store) {
+        // The instruction has not happened: it runs again when the debugger resumes.
+        crate::ctx_write_u64(priv_state.ctx_va, crate::CTX_PC, entry.guest_pc);
+        leave_block(priv_state, frame);
+        return true;
+    }
     let el = if entry.flags & FAULT_UNPRIV != 0 {
         0
     } else {

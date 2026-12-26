@@ -379,7 +379,29 @@ fn run_gdb(console: &mut Console, socket: &Path) -> Result {
     }
     gdb.remove_breakpoint(breakpoint)?;
 
-    // These also run the instruction that the breakpoint replaced.
+    let breakpoint = reset + 8;
+    gdb.insert_hw_breakpoint(breakpoint)?;
+    gdb.resume()?;
+    let pc = gdb.pc()?;
+    if pc != breakpoint {
+        return Err(format!(
+            "hardware breakpoint: stopped at {pc:#x}, expected {breakpoint:#x}"
+        ));
+    }
+    gdb.remove_hw_breakpoint(breakpoint)?;
+
+    // The fifth instruction loads the kernel's address from the literal at offset 32. Arm stops before the access.
+    let (load, literal) = (reset + 16, reset + 32);
+    gdb.insert_read_watchpoint(literal, 8)?;
+    gdb.resume_to_read_of(literal)?;
+    let pc = gdb.pc()?;
+    if pc != load {
+        return Err(format!("watchpoint: stopped at {pc:#x}, expected {load:#x}"));
+    }
+    gdb.remove_read_watchpoint(literal, 8)?;
+    gdb.set_pc(reset)?;
+
+    // These also run the instruction that the software breakpoint replaced.
     let mut pc = reset;
     for step in 1..=8 {
         let insn = gdb.read_u32(pc)?;

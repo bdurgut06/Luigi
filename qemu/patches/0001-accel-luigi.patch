@@ -14,10 +14,10 @@ index a60f114..4eedb90 100644
      select FSDEV_9P if VIRTFS
 diff --git a/accel/luigi/luigi-accel-ops.c b/accel/luigi/luigi-accel-ops.c
 new file mode 100644
-index 0000000..fd3e0b7
+index 0000000..451e9df
 --- /dev/null
 +++ b/accel/luigi/luigi-accel-ops.c
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,473 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator - vCPU thread and AccelOpsClass
@@ -96,7 +96,7 @@ index 0000000..fd3e0b7
 +    run_on_cpu(cpu, do_luigi_cpu_synchronize_set_dirty, RUN_ON_CPU_NULL);
 +}
 +
-+/* ---- GDB stub support (software breakpoints and single step) ---- */
++/* ---- GDB stub support (breakpoints, watchpoints and single step) ---- */
 +
 +typedef struct LuigiSwBreakpoint {
 +    uint64_t pc;
@@ -130,6 +130,124 @@ index 0000000..fd3e0b7
 +    return luigi_sw_breakpoints && luigi_sw_breakpoints->len > 0;
 +}
 +
++/*
++ * The debugger's hardware breakpoints and watchpoints, the same for all vCPUs. Each vCPU thread passes the lists to
++ * Luigi when the generation has changed, before it runs.
++ */
++static uint64_t luigi_hw_breakpoints[LUIGI_MAX_HW_BREAKPOINTS];
++static unsigned luigi_num_hw_breakpoints;
++/* cpu->watchpoint_hit points into this, so the entries are not allocated one by one. */
++static CPUWatchpoint luigi_hw_watchpoints[LUIGI_MAX_HW_WATCHPOINTS];
++static unsigned luigi_num_hw_watchpoints;
++static unsigned luigi_hw_generation;
++
++static uint32_t luigi_watch_flags(int bp_flags)
++{
++    return (bp_flags & BP_MEM_READ ? LUIGI_WATCH_READ : 0) |
++           (bp_flags & BP_MEM_WRITE ? LUIGI_WATCH_WRITE : 0);
++}
++
++static int luigi_watch_type_flags(int type)
++{
++    switch (type) {
++    case GDB_WATCHPOINT_WRITE:
++        return BP_MEM_WRITE;
++    case GDB_WATCHPOINT_READ:
++        return BP_MEM_READ;
++    case GDB_WATCHPOINT_ACCESS:
++        return BP_MEM_ACCESS;
++    default:
++        return 0;
++    }
++}
++
++static int luigi_insert_hw_point(int type, vaddr addr, vaddr len)
++{
++    if (type == GDB_BREAKPOINT_HW) {
++        if (luigi_num_hw_breakpoints == LUIGI_MAX_HW_BREAKPOINTS) {
++            return -ENOBUFS;
++        }
++        luigi_hw_breakpoints[luigi_num_hw_breakpoints++] = addr;
++    } else {
++        int flags = luigi_watch_type_flags(type);
++        if (!flags) {
++            return -ENOSYS;
++        }
++        if (luigi_num_hw_watchpoints == LUIGI_MAX_HW_WATCHPOINTS) {
++            return -ENOBUFS;
++        }
++        if (len == 0 || len > (1ULL << 32)) {
++            return -EINVAL;
++        }
++        luigi_hw_watchpoints[luigi_num_hw_watchpoints++] = (CPUWatchpoint) {
++            .vaddr = addr,
++            .len = len,
++            .flags = flags,
++        };
++    }
++    luigi_hw_generation++;
++    return 0;
++}
++
++static int luigi_remove_hw_point(int type, vaddr addr, vaddr len)
++{
++    if (type == GDB_BREAKPOINT_HW) {
++        for (unsigned i = 0; i < luigi_num_hw_breakpoints; i++) {
++            if (luigi_hw_breakpoints[i] == addr) {
++                luigi_hw_breakpoints[i] = luigi_hw_breakpoints[--luigi_num_hw_breakpoints];
++                luigi_hw_generation++;
++                return 0;
++            }
++        }
++        return -ENOENT;
++    }
++    int flags = luigi_watch_type_flags(type);
++    if (!flags) {
++        return -ENOSYS;
++    }
++    for (unsigned i = 0; i < luigi_num_hw_watchpoints; i++) {
++        CPUWatchpoint *wp = &luigi_hw_watchpoints[i];
++        if (wp->vaddr == addr && wp->len == len && wp->flags == flags) {
++            *wp = luigi_hw_watchpoints[--luigi_num_hw_watchpoints];
++            luigi_hw_generation++;
++            return 0;
++        }
++    }
++    return -ENOENT;
++}
++
++void luigi_sync_hw_debug(CPUState *cpu)
++{
++    if (cpu->accel->debug_hw_generation == luigi_hw_generation) {
++        return;
++    }
++    LuigiWatchpoint watchpoints[LUIGI_MAX_HW_WATCHPOINTS];
++    for (unsigned i = 0; i < luigi_num_hw_watchpoints; i++) {
++        watchpoints[i] = (LuigiWatchpoint) {
++            .addr = luigi_hw_watchpoints[i].vaddr,
++            .len = luigi_hw_watchpoints[i].len,
++            .flags = luigi_watch_flags(luigi_hw_watchpoints[i].flags),
++        };
++    }
++    if (luigi_vcpu_set_hw_debug(cpu->accel->vcpu, luigi_hw_breakpoints, luigi_num_hw_breakpoints,
++                                watchpoints, luigi_num_hw_watchpoints) != 0) {
++        error_report("luigi: vcpu_set_hw_debug failed: %s", luigi_last_error());
++    }
++    cpu->accel->debug_hw_generation = luigi_hw_generation;
++}
++
++CPUWatchpoint *luigi_find_hw_watchpoint(uint64_t start, uint64_t addr, uint32_t flags)
++{
++    for (unsigned i = 0; i < luigi_num_hw_watchpoints; i++) {
++        CPUWatchpoint *wp = &luigi_hw_watchpoints[i];
++        if (wp->vaddr == start && luigi_watch_flags(wp->flags) == flags) {
++            wp->hitaddr = addr;
++            return wp;
++        }
++    }
++    return NULL;
++}
++
 +static void luigi_drop_page_for_vaddr(CPUState *cpu, vaddr addr)
 +{
 +    if (!luigi_state || !luigi_state->vm) {
@@ -156,9 +274,8 @@ index 0000000..fd3e0b7
 +    LuigiSwBreakpoint bp;
 +
 +    if (type != GDB_BREAKPOINT_SW) {
-+        return -ENOSYS;
++        return luigi_insert_hw_point(type, addr, len);
 +    }
-+    (void)len;
 +    if (addr & 3) {
 +        return -EINVAL;
 +    }
@@ -185,7 +302,7 @@ index 0000000..fd3e0b7
 +static int luigi_remove_breakpoint(CPUState *cpu, int type, vaddr addr, vaddr len)
 +{
 +    if (type != GDB_BREAKPOINT_SW) {
-+        return -ENOSYS;
++        return luigi_remove_hw_point(type, addr, len);
 +    }
 +    LuigiSwBreakpoint *bp = luigi_find_sw_breakpoint(addr);
 +    if (!bp) {
@@ -208,6 +325,9 @@ index 0000000..fd3e0b7
 +
 +static void luigi_remove_all_breakpoints(CPUState *cpu)
 +{
++    luigi_num_hw_breakpoints = 0;
++    luigi_num_hw_watchpoints = 0;
++    luigi_hw_generation++;
 +    if (!luigi_sw_breakpoints) {
 +        return;
 +    }
@@ -1083,10 +1203,10 @@ index 0000000..003ac31
 +#endif
 diff --git a/include/system/luigi_int.h b/include/system/luigi_int.h
 new file mode 100644
-index 0000000..ce4fa0a
+index 0000000..a5ce371
 --- /dev/null
 +++ b/include/system/luigi_int.h
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,90 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator support (internal header)
@@ -1097,6 +1217,7 @@ index 0000000..ce4fa0a
 +
 +#include <luigi.h>
 +#include "accel/accel-ops.h"
++#include "exec/breakpoint.h"
 +#include "exec/cpu-common.h"
 +#include "qemu/timer.h"
 +#include "qemu/thread.h"
@@ -1148,6 +1269,8 @@ index 0000000..ce4fa0a
 +    bool debug_synced;
 +    bool debug_single;
 +    bool debug_brk;
++    /* Generation of the hardware breakpoints and watchpoints last pushed to the stub. */
++    unsigned debug_hw_generation;
 +};
 +
 +int luigi_arch_init_vcpu(CPUState *cpu);
@@ -1160,6 +1283,8 @@ index 0000000..ce4fa0a
 +void luigi_arch_handle_interrupt(CPUState *cpu, int mask);
 +bool luigi_arch_is_sw_breakpoint(uint64_t pc);
 +bool luigi_arch_sw_breakpoints_active(void);
++void luigi_sync_hw_debug(CPUState *cpu);
++CPUWatchpoint *luigi_find_hw_watchpoint(uint64_t start, uint64_t addr, uint32_t flags);
 +void luigi_arch_sync_timers(CPUState *cpu);
 +
 +#define LUIGI_MAX_CPUS 64
@@ -1389,10 +1514,10 @@ index ae84d8e..496c364 100644
          aarch64_host_initfn(obj);
 diff --git a/target/arm/luigi/luigi.c b/target/arm/luigi/luigi.c
 new file mode 100644
-index 0000000..3e2bbb8
+index 0000000..a712c61
 --- /dev/null
 +++ b/target/arm/luigi/luigi.c
-@@ -0,0 +1,730 @@
+@@ -0,0 +1,735 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator - AArch64 architecture backend
@@ -2013,6 +2138,7 @@ index 0000000..3e2bbb8
 +        cpu->accel->debug_single = want_single;
 +        cpu->accel->debug_brk = want_brk;
 +    }
++    luigi_sync_hw_debug(cpu);
 +
 +    cpu->accel->mid_insn = false;
 +    bql_unlock();
@@ -2094,6 +2220,10 @@ index 0000000..3e2bbb8
 +        return 0;
 +    case LUIGI_EXIT_KIND_DEBUG:
 +        cpu->accel->mid_insn = false;
++        if (exit.extra) {
++            /* What the gdbstub reports the stop with. */
++            cpu->watchpoint_hit = luigi_find_hw_watchpoint(exit.value, exit.addr_or_reg, exit.extra);
++        }
 +        return EXCP_DEBUG;
 +    case LUIGI_EXIT_KIND_HLT:
 +        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_PANIC);

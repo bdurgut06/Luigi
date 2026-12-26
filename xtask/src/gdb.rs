@@ -147,6 +147,32 @@ impl Gdb {
         self.expect_ok(&format!("z0,{address:x},4"))
     }
 
+    pub fn insert_hw_breakpoint(&mut self, address: u64) -> Result {
+        self.expect_ok(&format!("Z1,{address:x},4"))
+    }
+
+    pub fn remove_hw_breakpoint(&mut self, address: u64) -> Result {
+        self.expect_ok(&format!("z1,{address:x},4"))
+    }
+
+    pub fn insert_read_watchpoint(&mut self, address: u64, len: u64) -> Result {
+        self.expect_ok(&format!("Z3,{address:x},{len:x}"))
+    }
+
+    pub fn remove_read_watchpoint(&mut self, address: u64, len: u64) -> Result {
+        self.expect_ok(&format!("z3,{address:x},{len:x}"))
+    }
+
+    /// Continues, and checks that the guest stopped because it read the watched `address`.
+    pub fn resume_to_read_of(&mut self, address: u64) -> Result {
+        let reply = self.request("c")?;
+        if reply.starts_with("T05") && reply.contains(&format!("rwatch:{address:x};")) {
+            Ok(())
+        } else {
+            Err(format!("expected a stop for a read of {address:#x}, got `{reply}`"))
+        }
+    }
+
     pub fn detach(mut self) -> Result {
         self.expect_ok("D")
     }

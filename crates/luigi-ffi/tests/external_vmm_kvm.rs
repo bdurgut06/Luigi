@@ -1052,6 +1052,63 @@ fn watchpoint_on_a_mapped_page_stops_only_accesses_to_its_bytes() {
 
 #[test]
 #[ignore = "requires /dev/kvm"]
+fn host_breakpoint_and_watchpoint_stop_without_a_guest_exception() {
+    let t = TestVm::new();
+    let set = |breakpoints: &[u64], watchpoints: &[LuigiWatchpoint]| {
+        // SAFETY: valid vcpu handle and slices.
+        check(unsafe {
+            luigi_vcpu_set_hw_debug(
+                t.vcpu,
+                breakpoints.as_ptr(),
+                breakpoints.len(),
+                watchpoints.as_ptr(),
+                watchpoints.len(),
+            )
+        });
+    };
+    t.code(
+        RAM,
+        &[
+            0x9100_0400, // add x0, x0, #1
+            0xF900_0420, // str x0, [x1, #8]
+            0xF900_0020, // str x0, [x1]
+            HVC0,
+        ],
+    );
+    let watch = LuigiWatchpoint {
+        addr: DATA + 4,
+        len: 4,
+        flags: LUIGI_WATCH_WRITE,
+        _pad: 0,
+    };
+    set(&[RAM + 4], &[watch]);
+    t.start_at(RAM, &[(0, 0), (1, DATA)]);
+    let exit = t.run();
+    assert_eq!(
+        (exit.kind, exit.pc, exit.extra),
+        (LuigiExitKind::Debug, RAM + 4, 0),
+        "{exit:?}"
+    );
+    assert_eq!(t.state().x[0], 1);
+
+    // Without the breakpoint the store next to the watched bytes runs, and the one over them stops.
+    set(&[], &[watch]);
+    let exit = t.run();
+    assert_eq!(
+        (exit.kind, exit.pc, exit.addr_or_reg, exit.value),
+        (LuigiExitKind::Debug, RAM + 8, DATA + 4, DATA + 4),
+        "{exit:?}"
+    );
+    assert_eq!((exit.extra, exit.is_write), (LUIGI_WATCH_WRITE as u64, 1));
+    assert_eq!((t.read64(DATA), t.read64(DATA + 8)), (0, 1));
+
+    set(&[], &[]);
+    t.run_to_hvc(0);
+    assert_eq!(t.read64(DATA), 1);
+}
+
+#[test]
+#[ignore = "requires /dev/kvm"]
 fn breakpoint_brk_is_debug_and_guest_brk_is_an_exception() {
     let t = TestVm::new();
 

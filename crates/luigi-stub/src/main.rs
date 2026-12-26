@@ -14,9 +14,10 @@ use luigi_helpers::flags::{pack_nzcv, unpack_nzcv};
 use luigi_mmu::debug::{DBG_GUEST_STEP, DBG_HOST_STEP, dbg_breakpoints};
 use luigi_mmu::el0::{CNTKCTL_EVNTEN, DcOps, SCTLR_NTWE, SCTLR_NTWI, wfx_trap_esr};
 use luigi_mmu::proto::{
-    BLOCK_KEY_DEBUG, BLOCK_KEY_SP_EL0, BlockMapEntry, CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F,
-    PSTATE_I, SharedState, TRACE_TRANSLATE, TRANSLATE_INSN_ABORT, TRANSLATE_OK, TRANSLATE_RETRY, TraceEvent,
-    VcpuPrivState, block_key_pc, block_map_index, block_pa_key, fp_enabled, unpack_block_host,
+    BLOCK_KEY_DEBUG, BLOCK_KEY_SP_EL0, BlockMapEntry, CALL_RESUME, CALL_UNDEF, DEBUG_STOP_STEP, ExitCmd,
+    PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, SharedState, TRACE_TRANSLATE, TRANSLATE_INSN_ABORT, TRANSLATE_OK,
+    TRANSLATE_RETRY, TraceEvent, VcpuPrivState, block_key_pc, block_map_index, block_pa_key, fp_enabled,
+    unpack_block_host,
 };
 use luigi_mmu::views::{
     BLOCK_MAP_VA, EL0_HELPER_VA, KERNEL_GS_BASE, LOOKUP_ENTRIES, PRIV_VA, SHARED_VA, USER_GS_BASE, USER_HIGH_BASE,
@@ -343,10 +344,10 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         // a kick that is missed below leaves `pending` set and the next block exits straight away.
         ctx_clear_pending(ctx);
 
+        // A single step, or a breakpoint or watchpoint of the host's debugger.
         if step_report {
             step_report = false;
-            ps.exit_arg[0] = ctx_read_u64(ctx, CTX_PC);
-            arch::host_exit(ps, ExitCmd::Debug);
+            debug::report_stop(ps, ctx_read_u64(ctx, CTX_PC));
             continue;
         }
 
@@ -428,6 +429,10 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         }
         if one {
             // After the translation, so that an Instruction Abort has priority over a breakpoint.
+            if debug::host_breakpoint(ps, debug, pc) {
+                step_report = true;
+                continue;
+            }
             if debug::take_breakpoint(ps, debug, el, pc) {
                 continue;
             }
@@ -474,7 +479,9 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         };
 
         if run_status == trap::RUN_ABORTED {
-            // An arm64 Data Abort was already injected by `#PF`/`#GP`/`int 0x80`.
+            // An arm64 Data Abort was already injected by `#PF`/`#GP`/`int 0x80`, or a watchpoint of the host's
+            // debugger hit.
+            step_report |= ps.debug_stop.kind != DEBUG_STOP_STEP;
             continue;
         }
 
@@ -620,7 +627,11 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 EXC_MRS => sysreg::handle_mrs(ps, exit_pc, imm),
                 EXC_MSR => sysreg::handle_msr(ps, exit_pc, imm),
                 EXC_MSR_IMM => sysreg::handle_msr_imm(ps, exit_pc, imm),
-                EXC_SYS => sysreg::handle_sys(ps, exit_pc, imm),
+                EXC_SYS => {
+                    sysreg::handle_sys(ps, exit_pc, imm);
+                    // `DC ZVA` may hit a watchpoint.
+                    step_report |= ps.debug_stop.kind != DEBUG_STOP_STEP;
+                }
                 EXC_FP_TRAP => {
                     let esr = (0x07u64 << 26) | (1 << 25) | 0x01E0_0000;
                     let off = sysreg::sync_vec_offset(ps);

@@ -3,7 +3,7 @@
 //! All of it is behind `VcpuPrivState::debug_flags`, which the dispatch loop tests once per iteration.
 
 use luigi_mmu::debug::{DBG_GUEST_STEP, DBG_HOST_STEP, dbg_breakpoints, dbg_watchpoints, step_active, unmasked};
-use luigi_mmu::proto::{PSTATE_SS, VcpuPrivState};
+use luigi_mmu::proto::{DEBUG_STOP_BREAKPOINT, DEBUG_STOP_WATCHPOINT, DebugStop, ExitCmd, PSTATE_SS, VcpuPrivState};
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, walk};
 
 use crate::shadow::PhysmapReader;
@@ -39,7 +39,56 @@ pub fn take_pending_step(ps: &mut VcpuPrivState, flags: u32, pc: u64) -> bool {
 pub fn one_instruction(ps: &VcpuPrivState, flags: u32, el: u8, pc: u64) -> bool {
     flags & DBG_HOST_STEP != 0
         || guest_step_active(ps, flags)
-        || (flags & dbg_breakpoints(el) != 0 && ps.active_debug().breakpoint_in_page(el, pc))
+        || (flags & dbg_breakpoints(el) != 0
+            && (ps.active_debug().breakpoint_in_page(el, pc) || ps.host_debug.breakpoint_in_page(pc)))
+}
+
+/// Stops for the host if one of its breakpoints is at `pc`. Not while it single-steps: then it wants that instruction
+/// to run.
+pub fn host_breakpoint(ps: &mut VcpuPrivState, flags: u32, pc: u64) -> bool {
+    if flags & DBG_HOST_STEP != 0 || !ps.host_debug.breakpoint_at(pc) {
+        return false;
+    }
+    ps.debug_stop = DebugStop {
+        kind: DEBUG_STOP_BREAKPOINT,
+        ..DebugStop::default()
+    };
+    true
+}
+
+/// Records the stop if the access hits a watchpoint of the host. The access must not happen then, and the dispatcher
+/// has to exit ([`report_stop`]) before the instruction runs again.
+pub fn host_watch_hit(ps: &mut VcpuPrivState, va: u64, size: u64, load: bool, store: bool) -> bool {
+    let Some(w) = ps.host_debug.watchpoint_hit(va, size, load, store) else {
+        return false;
+    };
+    // The debugger looks the address up in its watched ranges, and the access may start below this one.
+    let addr = if (va.wrapping_sub(w.start) & 0x00FF_FFFF_FFFF_FFFF) < w.len {
+        va
+    } else {
+        w.start
+    };
+    ps.debug_stop = DebugStop {
+        kind: DEBUG_STOP_WATCHPOINT,
+        lsc: w.lsc,
+        is_store: store as u8,
+        _pad: [0; 2],
+        addr,
+        watch_start: w.start,
+    };
+    true
+}
+
+/// Exits to the host: a single step, breakpoint or watchpoint of its debugger.
+pub fn report_stop(ps: &mut VcpuPrivState, pc: u64) {
+    let stop = core::mem::take(&mut ps.debug_stop);
+    ps.exit_arg[0] = pc;
+    ps.exit_arg[1] = stop.kind as u64;
+    ps.exit_arg[2] = stop.addr;
+    ps.exit_arg[3] = stop.watch_start;
+    ps.exit_arg[4] = stop.lsc as u64;
+    ps.exit_arg[5] = stop.is_store as u64;
+    crate::arch::host_exit(ps, ExitCmd::Debug);
 }
 
 /// Takes the Breakpoint exception if an enabled breakpoint matches `pc`, before the instruction there runs.
@@ -97,7 +146,8 @@ fn read_insn(ps: &VcpuPrivState, el: u8, pc: u64) -> Option<u32> {
 /// Whether the page of `va` needs every access of `el` on the slow path.
 pub fn page_watched(ps: &VcpuPrivState, el: u8, va: u64) -> bool {
     let flags = ps.debug_flags.load(core::sync::atomic::Ordering::Relaxed);
-    flags & dbg_watchpoints(el) != 0 && ps.active_debug().watchpoint_in_page(el, va)
+    flags & dbg_watchpoints(el) != 0
+        && (ps.active_debug().watchpoint_in_page(el, va) || ps.host_debug.watchpoint_in_page(va))
 }
 
 /// Whether the access must raise a Watchpoint exception instead of happening. `el` is the one the access is made as
