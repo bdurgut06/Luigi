@@ -1,6 +1,8 @@
 //! arm64 exception entry/return, system registers (`MRS`/`MSR`/`MSR imm`), `SYS` (`TLBI`/`AT`/`DC`/`IC`),
 //! and generic timer calculations.
 
+use core::sync::atomic::Ordering;
+
 use luigi_helpers::flags::{pack_nzcv, unpack_nzcv};
 use luigi_mmu::el0::{DcOps, El0Access, el0_access, sysreg_trap_esr};
 use luigi_mmu::proto::{
@@ -9,6 +11,7 @@ use luigi_mmu::proto::{
     SHOOTDOWN_ASID, SHOOTDOWN_CODE, SHOOTDOWN_VA, TRACE_EXCEPTION, TRACE_SYSREG, TRACE_TLBI, TraceEvent, VcpuPrivState,
     sysreg,
 };
+use luigi_mmu::sys::{SysOp, TlbiScope, sys_op};
 use luigi_mmu::views::pa_to_physmap;
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, SCTLR_M, SCTLR_SPAN, TCR_A1, par_el1, walk};
 
@@ -71,6 +74,14 @@ pub fn timer_ppi_mask(priv_state: &VcpuPrivState) -> u64 {
         mask |= (reached(priv_state.cntp_cval_el0) as u64) << 1;
     }
     mask
+}
+
+/// The pending interrupts as `(IRQ, FIQ)`, whether `PSTATE` masks them or not.
+pub fn pending_interrupts(priv_state: &VcpuPrivState) -> (bool, bool) {
+    let word = priv_state.irq_pending.load(Ordering::Acquire);
+    let timer_en = ((word >> 8) & 3) as u64;
+    let irq = (word & 1) != 0 || (timer_ppi_mask(priv_state) & timer_en) != 0;
+    (irq, (word & 2) != 0)
 }
 
 /// Earliest remaining timer delay in nanoseconds (`u64::MAX` if no unmasked timer is armed).
@@ -312,7 +323,14 @@ fn check_access(priv_state: &mut VcpuPrivState, reg: u16, rt: u8, write: bool, p
     if current_el(priv_state) != 0 {
         return true;
     }
-    match el0_access(reg, write, priv_state.sctlr_el1, priv_state.cntkctl_el1) {
+    let access = el0_access(
+        reg,
+        write,
+        priv_state.sctlr_el1,
+        priv_state.cntkctl_el1,
+        priv_state.mdscr_el1,
+    );
+    match access {
         El0Access::Allowed => return true,
         El0Access::Trapped => {
             let off = sync_vec_offset(priv_state);
@@ -413,14 +431,19 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             sysreg::PAR_EL1 => priv_state.par_el1,
             sysreg::VBAR_EL1 => priv_state.vbar_el1,
             sysreg::CONTEXTIDR_EL1 => priv_state.contextidr_el1,
+            // Bit 8 (`A`): no SError is ever pending.
+            sysreg::ISR_EL1 => {
+                let (irq, fiq) = pending_interrupts(priv_state);
+                (irq as u64) << 7 | (fiq as u64) << 6
+            }
+            // EL1 is the highest Exception level, so this exists. The stub is not told the reset address.
+            sysreg::RVBAR_EL1 => 0,
             sysreg::TPIDR_EL0 => plain(priv_state).tpidr_el0,
             sysreg::TPIDRRO_EL0 => plain(priv_state).tpidrro_el0,
             sysreg::TPIDR_EL1 => plain(priv_state).tpidr_el1,
 
-            sysreg::SP_EL0 => {
-                save_active_sp(priv_state);
-                plain(priv_state).sp_el0
-            }
+            // While `SP_EL0` is the stack pointer in use, it is UNDEFINED as a system register.
+            sysreg::SP_EL0 if (priv_state.pstate & 1) != 0 => plain(priv_state).sp_el0,
             sysreg::SPSEL => priv_state.pstate & 1,
             sysreg::CURRENT_EL => (el as u64) << 2,
             sysreg::PAN => priv_state.pstate & PSTATE_PAN,
@@ -461,6 +484,8 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             sysreg::OSLSR_EL1 => 0x8 | ((priv_state.oslk as u64 & 1) << 1),
             sysreg::MDSCR_EL1 => priv_state.mdscr_el1,
             sysreg::OSDLR_EL1 => 0,
+            // There is no external debugger, so the Debug Comms Channel never holds data.
+            sysreg::MDCCSR_EL0 | sysreg::DBGDTR_EL0 | sysreg::DBGDTRRX_EL0 => 0,
             // Debug registers (op0=2, op1=0) RAZ at EL1. There is no PMU, so its registers are UNDEFINED.
             r if ((r >> 14) & 3) == 2 && ((r >> 11) & 7) == 0 => 0,
             _ => {
@@ -583,11 +608,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
         sysreg::TPIDR_EL0 => plain(priv_state).tpidr_el0 = val,
         sysreg::TPIDRRO_EL0 => plain(priv_state).tpidrro_el0 = val,
         sysreg::TPIDR_EL1 => plain(priv_state).tpidr_el1 = val,
-        sysreg::SP_EL0 => {
-            save_active_sp(priv_state);
-            plain(priv_state).sp_el0 = val;
-            load_active_sp(priv_state);
-        }
+        sysreg::SP_EL0 if (priv_state.pstate & 1) != 0 => plain(priv_state).sp_el0 = val,
         sysreg::SPSEL => {
             save_active_sp(priv_state);
             priv_state.pstate = (priv_state.pstate & !1) | (val & 1);
@@ -638,6 +659,7 @@ pub fn handle_msr(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
         sysreg::OSLAR_EL1 => priv_state.oslk = (val & 1) as u32,
         sysreg::MDSCR_EL1 => priv_state.mdscr_el1 = val,
         sysreg::ACTLR_EL1 => {}
+        sysreg::DBGDTR_EL0 | sysreg::DBGDTRRX_EL0 => {}
         r if ((r >> 14) & 3) == 2 && ((r >> 11) & 7) == 0 => {}
         _ => {
             take_undef(priv_state, pc);
@@ -738,36 +760,30 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
     if !check_access(priv_state, reg, rt, !l, pc) {
         return;
     }
-    if l {
-        // SYSL (not needed for M4).
+    // No `SYSL` instruction exists.
+    let Some(op) = sys_op(op1, crn, crm, op2).filter(|_| !l) else {
         take_undef(priv_state, pc);
         return;
-    }
+    };
 
-    match (crn, crm) {
-        // ---- TLBI (CRn = 8) ----
-        (8, 1..=7) => {
-            // CRm 3 (IS), 1 (OS) and the range forms 2/5 (IS/OS) are broadcast; CRm 7 is local and CRm 6 is a
-            // local range.
-            let broadcast = matches!(crm, 1 | 2 | 3 | 5);
+    match op {
+        SysOp::Tlbi { broadcast, scope } => {
             // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
             let shadow = unsafe { shadow::get() };
-            let (kind, arg) = match (crm, op2) {
-                // ASIDE1 / ASIDE1IS / ASIDE1OS
-                (1 | 3 | 7, 2) => {
+            let (kind, arg) = match scope {
+                TlbiScope::Asid => {
                     let asid = ((val >> 48) & 0xFF) as u8;
                     shadow.leave_user_space(priv_state);
                     shadow.flush_asid(asid);
                     (SHOOTDOWN_ASID, asid as u64)
                 }
-                // VAE1 / VAAE1 / VALE1 / VAALE1 and their IS and OS forms: bits 43:0 hold VA[55:12].
-                (1 | 3 | 7, 1 | 3 | 5 | 7) => {
+                // Bits 43:0 hold VA[55:12].
+                TlbiScope::Va => {
                     let va = ((val << 20) as i64 >> 8) as u64;
                     shadow.flush_va(priv_state, va);
                     (SHOOTDOWN_VA, va)
                 }
-                // VMALLE1 / VMALLE1IS / VMALLE1OS, and range operations: over-invalidating is always valid.
-                _ => {
+                TlbiScope::All => {
                     shadow.flush_everything(priv_state);
                     (SHOOTDOWN_ALL, 0)
                 }
@@ -783,18 +799,7 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 b: pc,
             });
         }
-        // ---- AT (CRn = 7, CRm = 8) ----
-        (7, 8) if op1 == 0 => {
-            let (at_el, unpriv, is_write) = match op2 {
-                0 => (1, false, false), // AT S1E1R
-                1 => (1, false, true),  // AT S1E1W
-                2 => (0, true, false),  // AT S1E0R
-                3 => (0, true, true),   // AT S1E0W
-                _ => {
-                    take_undef(priv_state, pc);
-                    return;
-                }
-            };
+        SysOp::At { el0, write } => {
             let cfg = MmuConfig {
                 sctlr: priv_state.sctlr_el1,
                 tcr: priv_state.tcr_el1,
@@ -802,12 +807,12 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 ttbr1: priv_state.ttbr1_el1,
                 mair: priv_state.mair_el1,
             };
-            let pan = !unpriv && (priv_state.pstate & PSTATE_PAN) != 0;
+            let pan = !el0 && (priv_state.pstate & PSTATE_PAN) != 0;
             let ctx = AccessCtx {
-                el: at_el,
-                unpriv,
+                el: if el0 { 0 } else { 1 },
+                unpriv: el0,
                 pan,
-                kind: if is_write { AccessKind::Write } else { AccessKind::Read },
+                kind: if write { AccessKind::Write } else { AccessKind::Read },
             };
             let res = {
                 let reader = PhysmapReader { priv_state };
@@ -815,9 +820,8 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             };
             priv_state.par_el1 = par_el1(res);
         }
-        // ---- IC (CRn = 7, CRm = 1 or 5) ----
-        (7, 1 | 5) => {
-            let mut is_all = !(crm == 5 && op2 == 1);
+        SysOp::IcAll | SysOp::IcIvau => {
+            let mut is_all = op == SysOp::IcAll;
             let mut target_pa = val;
             if !is_all {
                 let cfg = MmuConfig {
@@ -854,8 +858,7 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             }
             crate::shootdown::require_dsb_wait(priv_state);
         }
-        // ---- DC ZVA (CRn = 7, CRm = 4, op1 = 3, op2 = 1) ----
-        (7, 4) if op1 == 3 && op2 == 1 => {
+        SysOp::DcZva => {
             let line_va = val & !63;
             let cfg = MmuConfig {
                 sctlr: priv_state.sctlr_el1,
@@ -889,12 +892,8 @@ pub fn handle_sys(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
                 _ => {}
             }
         }
-        // ---- DC cache maintenance (no-op under host coherency) ----
-        (7, 6 | 10 | 11 | 12 | 14) => {}
-        _ => {
-            take_undef(priv_state, pc);
-            return;
-        }
+        // No-ops under host coherency.
+        SysOp::DcClean | SysOp::DcPrivileged => {}
     }
     set_pc(priv_state, pc.wrapping_add(4));
 }

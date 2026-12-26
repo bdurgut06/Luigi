@@ -332,6 +332,10 @@ pub const fn block_pa_key(pa: u64, el: u8, mmu_on: bool, tbi: bool, fp_en: bool,
         | ((dc.clean as u64) << 61)
 }
 
+/// Added to the [`block_pa_key`] of an EL1 block translated for `PSTATE.SP = 0`, where `SP_EL0` is the stack pointer
+/// in use and so is not accessible as a system register.
+pub const BLOCK_KEY_SP_EL0: u64 = 1 << 62;
+
 /// The PC that identifies a translation next to its [`block_pa_key`]. EL0 translations are relocatable: every
 /// virtual address that maps the same physical page shares them, so only the offset in the page counts.
 #[inline]
@@ -667,6 +671,8 @@ pub mod sysreg {
     pub const FAR_EL1: u16 = enc(3, 0, 6, 0, 0);
     pub const PAR_EL1: u16 = enc(3, 0, 7, 4, 0);
     pub const VBAR_EL1: u16 = enc(3, 0, 12, 0, 0);
+    pub const RVBAR_EL1: u16 = enc(3, 0, 12, 0, 1);
+    pub const ISR_EL1: u16 = enc(3, 0, 12, 1, 0);
     pub const CONTEXTIDR_EL1: u16 = enc(3, 0, 13, 0, 1);
     pub const TPIDR_EL0: u16 = enc(3, 3, 13, 0, 2);
     pub const TPIDRRO_EL0: u16 = enc(3, 3, 13, 0, 3);
@@ -694,7 +700,11 @@ pub mod sysreg {
     pub const CNTV_CTL_EL0: u16 = enc(3, 3, 14, 3, 1);
     pub const CNTV_CVAL_EL0: u16 = enc(3, 3, 14, 3, 2);
 
-    // Debug registers. `MDSCR_EL1` is stored but has no effect; the others read 0 / ignore writes.
+    // Debug registers. `MDSCR_EL1` has no effect except `TDCC`; the others read 0 / ignore writes.
+    pub const MDCCSR_EL0: u16 = enc(2, 3, 0, 1, 0);
+    pub const DBGDTR_EL0: u16 = enc(2, 3, 0, 4, 0);
+    /// `DBGDTRRX_EL0` when read, `DBGDTRTX_EL0` when written.
+    pub const DBGDTRRX_EL0: u16 = enc(2, 3, 0, 5, 0);
     pub const MDSCR_EL1: u16 = enc(2, 0, 0, 2, 2);
     pub const OSLAR_EL1: u16 = enc(2, 0, 1, 0, 4);
     pub const OSLSR_EL1: u16 = enc(2, 0, 1, 1, 4);

@@ -13,8 +13,11 @@ pub const SCTLR_UCT: u64 = 1 << 15;
 pub const SCTLR_NTWI: u64 = 1 << 16;
 /// `WFE` at EL0 is not trapped.
 pub const SCTLR_NTWE: u64 = 1 << 18;
-/// EL0 may use `DC CVAC`, `DC CVAU`, `DC CVAP`, `DC CIVAC` and `IC IVAU`.
+/// EL0 may use `DC CVAC`, `DC CVAU`, `DC CIVAC` and `IC IVAU`.
 pub const SCTLR_UCI: u64 = 1 << 26;
+
+/// `MDSCR_EL1.TDCC`: the Debug Comms Channel registers are trapped at EL0.
+pub const MDSCR_TDCC: u64 = 1 << 12;
 
 // `CNTKCTL_EL1` bits.
 pub const CNTKCTL_EL0PCTEN: u64 = 1 << 0;
@@ -26,7 +29,6 @@ const DC_ZVA: u16 = enc(1, 3, 7, 4, 1);
 const IC_IVAU: u16 = enc(1, 3, 7, 5, 1);
 const DC_CVAC: u16 = enc(1, 3, 7, 10, 1);
 const DC_CVAU: u16 = enc(1, 3, 7, 11, 1);
-const DC_CVAP: u16 = enc(1, 3, 7, 12, 1);
 const DC_CIVAC: u16 = enc(1, 3, 7, 14, 1);
 /// `MSR DAIFSet, #imm` and `MSR DAIFClr, #imm`; the immediate is in the `CRm` field.
 const MSR_DAIFSET: u16 = enc(0, 3, 4, 0, 6);
@@ -44,7 +46,7 @@ pub enum El0Access {
 }
 
 /// Decides about the EL0 access to `reg` (`op0:op1:CRn:CRm:op2`; `op0` is 1 for `SYS` and 0 for `MSR (immediate)`).
-pub const fn el0_access(reg: u16, write: bool, sctlr: u64, cntkctl: u64) -> El0Access {
+pub const fn el0_access(reg: u16, write: bool, sctlr: u64, cntkctl: u64, mdscr: u64) -> El0Access {
     let enabled = match reg {
         sysreg::NZCV | sysreg::FPCR | sysreg::FPSR | sysreg::TPIDR_EL0 => true,
         sysreg::TPIDRRO_EL0 | sysreg::DCZID_EL0 if !write => true,
@@ -55,8 +57,10 @@ pub const fn el0_access(reg: u16, write: bool, sctlr: u64, cntkctl: u64) -> El0A
         sysreg::CNTVCT_EL0 if !write => cntkctl & CNTKCTL_EL0VCTEN != 0,
         sysreg::CNTP_TVAL_EL0 | sysreg::CNTP_CTL_EL0 | sysreg::CNTP_CVAL_EL0 => cntkctl & CNTKCTL_EL0PTEN != 0,
         sysreg::CNTV_TVAL_EL0 | sysreg::CNTV_CTL_EL0 | sysreg::CNTV_CVAL_EL0 => cntkctl & CNTKCTL_EL0VTEN != 0,
+        sysreg::MDCCSR_EL0 if !write => mdscr & MDSCR_TDCC == 0,
+        sysreg::DBGDTR_EL0 | sysreg::DBGDTRRX_EL0 => mdscr & MDSCR_TDCC == 0,
         DC_ZVA if write => sctlr & SCTLR_DZE != 0,
-        IC_IVAU | DC_CVAC | DC_CVAU | DC_CVAP | DC_CIVAC if write => sctlr & SCTLR_UCI != 0,
+        IC_IVAU | DC_CVAC | DC_CVAU | DC_CIVAC if write => sctlr & SCTLR_UCI != 0,
         _ if matches!(reg & !CRM_MASK, MSR_DAIFSET | MSR_DAIFCLR) => sctlr & SCTLR_UMA != 0,
         _ => return El0Access::Undefined,
     };
@@ -95,7 +99,7 @@ pub const fn wfx_trap_esr(wfe: bool) -> u64 {
 pub struct DcOps {
     /// `DC ZVA`.
     pub zva: bool,
-    /// Cleaning by address (`DC CVAC`, `CVAU`, `CVAP`, `CIVAC`).
+    /// Cleaning by address (`DC CVAC`, `CVAU`, `CIVAC`).
     pub clean: bool,
 }
 
@@ -120,8 +124,8 @@ mod tests {
 
     /// Checks that `bit` alone decides between a trap and an access.
     fn check(reg: u16, write: bool, sctlr: u64, cntkctl: u64) {
-        assert_eq!(el0_access(reg, write, sctlr, cntkctl), Allowed, "{reg:#x}");
-        assert_eq!(el0_access(reg, write, !sctlr, !cntkctl), Trapped, "{reg:#x}");
+        assert_eq!(el0_access(reg, write, sctlr, cntkctl, 0), Allowed, "{reg:#x}");
+        assert_eq!(el0_access(reg, write, !sctlr, !cntkctl, 0), Trapped, "{reg:#x}");
     }
 
     #[test]
@@ -145,10 +149,16 @@ mod tests {
         }
         check(sysreg::CNTPCT_EL0, false, 0, CNTKCTL_EL0PCTEN);
         check(sysreg::CNTVCT_EL0, false, 0, CNTKCTL_EL0VCTEN);
-        assert_eq!(el0_access(sysreg::CNTFRQ_EL0, false, 0, CNTKCTL_EL0PCTEN), Allowed);
-        assert_eq!(el0_access(sysreg::CNTFRQ_EL0, false, 0, CNTKCTL_EL0VCTEN), Allowed);
+        assert_eq!(el0_access(sysreg::CNTFRQ_EL0, false, 0, CNTKCTL_EL0PCTEN, 0), Allowed);
+        assert_eq!(el0_access(sysreg::CNTFRQ_EL0, false, 0, CNTKCTL_EL0VCTEN, 0), Allowed);
         assert_eq!(
-            el0_access(sysreg::CNTFRQ_EL0, false, ALL, !(CNTKCTL_EL0PCTEN | CNTKCTL_EL0VCTEN)),
+            el0_access(
+                sysreg::CNTFRQ_EL0,
+                false,
+                ALL,
+                !(CNTKCTL_EL0PCTEN | CNTKCTL_EL0VCTEN),
+                0
+            ),
             Trapped
         );
     }
@@ -157,9 +167,24 @@ mod tests {
     fn cache_operations_need_sctlr() {
         check(sysreg::CTR_EL0, false, SCTLR_UCT, 0);
         check(DC_ZVA, true, SCTLR_DZE, 0);
-        for op in [IC_IVAU, DC_CVAC, DC_CVAU, DC_CVAP, DC_CIVAC] {
+        for op in [IC_IVAU, DC_CVAC, DC_CVAU, DC_CIVAC] {
             check(op, true, SCTLR_UCI, 0);
         }
+    }
+
+    #[test]
+    fn debug_comms_channel_obeys_tdcc() {
+        for (reg, write) in [
+            (sysreg::MDCCSR_EL0, false),
+            (sysreg::DBGDTR_EL0, false),
+            (sysreg::DBGDTR_EL0, true),
+            (sysreg::DBGDTRRX_EL0, false),
+            (sysreg::DBGDTRRX_EL0, true),
+        ] {
+            assert_eq!(el0_access(reg, write, 0, 0, !MDSCR_TDCC), Allowed, "{reg:#x}");
+            assert_eq!(el0_access(reg, write, ALL, ALL, MDSCR_TDCC), Trapped, "{reg:#x}");
+        }
+        assert_eq!(el0_access(sysreg::MDCCSR_EL0, true, 0, 0, 0), Undefined);
     }
 
     #[test]
@@ -178,15 +203,16 @@ mod tests {
             (enc(0, 0, 4, 1, 4), true),   // MSR PAN, #1
             (enc(1, 0, 7, 5, 0), true),   // IC IALLU
             (enc(1, 0, 7, 6, 2), true),   // DC ISW
+            (enc(1, 3, 7, 12, 1), true),  // DC CVAP, without FEAT_DPB
             (enc(1, 0, 8, 7, 0), true),   // TLBI VMALLE1
         ] {
-            assert_eq!(el0_access(reg, write, ALL, ALL), Undefined, "{reg:#x}");
+            assert_eq!(el0_access(reg, write, ALL, ALL, 0), Undefined, "{reg:#x}");
         }
         for reg in [sysreg::NZCV, sysreg::FPCR, sysreg::FPSR, sysreg::TPIDR_EL0] {
-            assert_eq!(el0_access(reg, true, 0, 0), Allowed);
+            assert_eq!(el0_access(reg, true, 0, 0, 0), Allowed);
         }
         for reg in [sysreg::TPIDRRO_EL0, sysreg::DCZID_EL0] {
-            assert_eq!(el0_access(reg, false, 0, 0), Allowed);
+            assert_eq!(el0_access(reg, false, 0, 0, 0), Allowed);
         }
     }
 

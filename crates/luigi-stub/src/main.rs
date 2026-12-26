@@ -13,9 +13,9 @@ use luigi_helpers as _;
 use luigi_helpers::flags::{pack_nzcv, unpack_nzcv};
 use luigi_mmu::el0::{CNTKCTL_EVNTEN, DcOps, SCTLR_NTWE, SCTLR_NTWI, wfx_trap_esr};
 use luigi_mmu::proto::{
-    BlockMapEntry, CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, SharedState, TRACE_TRANSLATE,
-    TRANSLATE_INSN_ABORT, TRANSLATE_OK, TRANSLATE_RETRY, TraceEvent, VcpuPrivState, block_key_pc, block_map_index,
-    block_pa_key, fp_enabled, unpack_block_host,
+    BLOCK_KEY_SP_EL0, BlockMapEntry, CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, SharedState,
+    TRACE_TRANSLATE, TRANSLATE_INSN_ABORT, TRANSLATE_OK, TRANSLATE_RETRY, TraceEvent, VcpuPrivState, block_key_pc,
+    block_map_index, block_pa_key, fp_enabled, unpack_block_host,
 };
 use luigi_mmu::views::{
     BLOCK_MAP_VA, EL0_HELPER_VA, KERNEL_GS_BASE, LOOKUP_ENTRIES, PRIV_VA, SHARED_VA, USER_GS_BASE, USER_HIGH_BASE,
@@ -206,7 +206,10 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8, skip_cache: bool, abor
         if let Some(pa) = pa {
             let fp_en = fp_enabled(ps.cpacr_el1, el);
             let direct = el == 0 && mmu_on && ps.user_direct != 0;
-            let pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en, direct, DcOps::new(ps.sctlr_el1, el));
+            let mut pa_key = block_pa_key(pa, el, mmu_on, tbi, fp_en, direct, DcOps::new(ps.sctlr_el1, el));
+            if el != 0 && ps.pstate & 1 == 0 {
+                pa_key |= BLOCK_KEY_SP_EL0;
+            }
             let key_pc = block_key_pc(pc, el);
             let first = block_map_index(key_pc, pa_key);
             for idx in [first, first ^ 1] {
@@ -352,17 +355,13 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         }
 
         // Check pending unmasked IRQ, FIQ, or GIC-enabled timer interrupt.
-        let irq_word = ps.irq_pending.load(Ordering::Acquire);
-        let external_irq = (irq_word & 1) != 0;
-        let external_fiq = (irq_word & 2) != 0;
-        let timer_en = ((irq_word >> 8) & 3) as u64;
-        let timer_irq = (sysreg::timer_ppi_mask(ps) & timer_en) != 0;
-        if (ps.pstate & PSTATE_I) == 0 && (external_irq || timer_irq) {
+        let (irq, fiq) = sysreg::pending_interrupts(ps);
+        if (ps.pstate & PSTATE_I) == 0 && irq {
             let pc = ctx_read_u64(ctx, CTX_PC);
             let off = sysreg::irq_vec_offset(ps);
             sysreg::take_exception(ps, off, 0, pc);
             next_code_va = None;
-        } else if (ps.pstate & PSTATE_F) == 0 && external_fiq {
+        } else if (ps.pstate & PSTATE_F) == 0 && fiq {
             let pc = ctx_read_u64(ctx, CTX_PC);
             let off = sysreg::sync_vec_offset(ps) + 0x100;
             sysreg::take_exception(ps, off, 0, pc);
@@ -377,6 +376,9 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
         if mmu_on && el == 0 {
             // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
             unsafe { shadow::get() }.select_user_form(ps);
+        } else if el != 0 {
+            // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
+            unsafe { shadow::get() }.select_kernel_form(ps);
         }
 
         let stepping = ps.single_step.load(Ordering::Acquire) != 0;
@@ -541,14 +543,11 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                             continue;
                         }
                     }
-                    let irq_word = ps.irq_pending.load(Ordering::Acquire);
-                    let external = (irq_word & 3) != 0;
-                    let timer_en = ((irq_word >> 8) & 3) as u64;
-                    let timer_pending = (sysreg::timer_ppi_mask(ps) & timer_en) != 0;
+                    let (irq, fiq) = sysreg::pending_interrupts(ps);
                     // Step over the instruction first: the host may read or replace the state while the vCPU waits.
                     ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
                     let no_trap = if wfe { SCTLR_NTWE } else { SCTLR_NTWI };
-                    if external || timer_pending {
+                    if irq || fiq {
                         // There is something to wake up for already.
                     } else if el == 0 && ps.sctlr_el1 & no_trap == 0 {
                         let off = sysreg::sync_vec_offset(ps);

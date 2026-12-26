@@ -6,9 +6,9 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use luigi_mmu::el0::DcOps;
 use luigi_mmu::proto::{
-    BLOCK_MAP_ENTRIES, BlockMapEntry, FAULT_IMM, FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_SEXT32, FAULT_UNPRIV,
-    FAULT_VA_IN_RDX, FAULT_WRITE, FaultEntry, MAX_FAULT_ENTRIES, SharedState, VcpuPrivState, block_key_pc,
-    block_map_index, block_pa_key, fp_enabled, pack_block_host,
+    BLOCK_KEY_SP_EL0, BLOCK_MAP_ENTRIES, BlockMapEntry, FAULT_IMM, FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_SEXT32,
+    FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE, FaultEntry, MAX_FAULT_ENTRIES, SharedState, VcpuPrivState,
+    block_key_pc, block_map_index, block_pa_key, fp_enabled, pack_block_host,
 };
 use luigi_mmu::views::{
     CODE_EL0_ALLOC_START, CODE_EL0_SIZE, CODE_EL0_VA_BASE, CODE_EL1_SIZE, CODE_EL1_VA_BASE, CTRL_FAULT_HALF_SIZE,
@@ -74,6 +74,7 @@ fn cache_key(mode: BlockMode, pc: u64, cfg: &CompileConfig, host: &HostFeatures)
     data.push(mode.direct as u8);
     data.push(mode.dc.zva as u8);
     data.push(mode.dc.clean as u8);
+    data.push(mode.sp_el0 as u8);
     let pc_key = if mode.el == 0 { pc & 0xFFF } else { pc };
     data.extend_from_slice(&pc_key.to_le_bytes());
     data.extend_from_slice(&(cfg.max_insns as u64).to_le_bytes());
@@ -132,6 +133,24 @@ struct CacheKey {
     direct: bool,
     /// EL0: the `DC` instructions that `SCTLR_EL1` allows.
     dc: DcOps,
+    /// EL1: `PSTATE.SP` is 0 ([`BLOCK_KEY_SP_EL0`]).
+    sp_el0: bool,
+}
+
+impl CacheKey {
+    /// The key of this block in the block map.
+    fn pa_key(&self) -> u64 {
+        let key = block_pa_key(
+            self.pa,
+            self.el,
+            self.mmu_on,
+            self.tbi,
+            self.fp_en,
+            self.direct,
+            self.dc,
+        );
+        if self.sp_el0 { key | BLOCK_KEY_SP_EL0 } else { key }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -335,6 +354,8 @@ pub struct TransRegs {
     pub mair: u64,
     pub cpacr: u64,
     pub user_direct: bool,
+    /// `PSTATE.SP` is 0. Only matters at EL1.
+    pub sp_el0: bool,
 }
 
 impl TransRegs {
@@ -347,6 +368,7 @@ impl TransRegs {
             mair: ps.mair_el1,
             cpacr: ps.cpacr_el1,
             user_direct: ps.user_direct != 0,
+            sp_el0: ps.pstate & 1 == 0,
         }
     }
 }
@@ -527,6 +549,8 @@ pub(crate) struct BlockMode {
     direct: bool,
     /// EL0: the `DC` instructions that `SCTLR_EL1` allows.
     dc: DcOps,
+    /// EL1: `PSTATE.SP` is 0.
+    sp_el0: bool,
 }
 
 impl BlockMode {
@@ -539,6 +563,7 @@ impl BlockMode {
             fp_en,
             direct,
             dc,
+            sp_el0,
         } = self;
         let key = CacheKey {
             pc: block_key_pc(pc, el),
@@ -549,8 +574,9 @@ impl BlockMode {
             fp_en,
             direct,
             dc,
+            sp_el0,
         };
-        (key, block_pa_key(pa, el, mmu_on, tbi, fp_en, direct, dc))
+        (key, key.pa_key())
     }
 }
 
@@ -894,7 +920,7 @@ impl JitService {
     fn forget_blocks(&mut self, smem: SharedMem) {
         if self.cache.len() < BLOCK_MAP_ENTRIES / 16 {
             for key in self.cache.keys() {
-                let pa_key = block_pa_key(key.pa, key.el, key.mmu_on, key.tbi, key.fp_en, key.direct, key.dc);
+                let pa_key = key.pa_key();
                 smem.clear_block_map_key(key.pc, pa_key);
             }
         } else {
@@ -927,7 +953,7 @@ impl JitService {
         let mut removed = false;
         for key in keys {
             if self.cache.remove(&key).is_some() {
-                let pa_key = block_pa_key(key.pa, key.el, key.mmu_on, key.tbi, key.fp_en, key.direct, key.dc);
+                let pa_key = key.pa_key();
                 smem.clear_block_map_key(key.pc, pa_key);
                 removed = true;
             }
@@ -987,6 +1013,7 @@ impl JitService {
             fp_en,
             direct,
             dc,
+            sp_el0: el != 0 && regs.sp_el0,
         };
         self.prepare_resolved(pc, pa, mode, smem, mem)
     }
@@ -1225,6 +1252,7 @@ impl JitService {
             fp_en,
             direct,
             dc,
+            sp_el0: el != 0 && regs.sp_el0,
         };
         let page = mem.read_page(pa & !0xFFF);
         let mut cfg = self.compile_cfg.clone();
@@ -1330,6 +1358,7 @@ fn compile_page(
         fp_en,
         direct,
         dc,
+        sp_el0,
     } = mode;
     let (key, pa_key) = mode.keys(pc, pa);
     let stats_t0 = cfg.stats_on.then(std::time::Instant::now);
@@ -1414,6 +1443,7 @@ fn compile_page(
     let config = luigi_a64::LiftConfig {
         fp_enabled: fp_en,
         el: Some(el),
+        sp_el0_in_use: sp_el0,
         smp: cfg.smp,
         dc_zva: dc.zva,
         dc_clean: dc.clean,
@@ -1535,9 +1565,11 @@ mod tests {
     use luigi_mmu::views::{CTRL_FAULT_HALF_SIZE, CTRL_OFF_EL1_LOOKUP, CTRL_OFF_FAULT_TABLE, CTRL_SIZE};
     use luigi_x86::FaultSite;
 
-    fn zeroed_priv() -> Box<VcpuPrivState> {
+    fn el1_priv() -> Box<VcpuPrivState> {
         // SAFETY: `VcpuPrivState` is a plain `#[repr(C)]` data block; all-zero is valid for its fields and atomics.
-        Box::new(unsafe { std::mem::zeroed() })
+        let mut ps: Box<VcpuPrivState> = Box::new(unsafe { std::mem::zeroed() });
+        ps.pstate = luigi_mmu::proto::PSTATE_EL1H;
+        ps
     }
 
     fn test_mem() -> (SharedMem, PrivateCtrl) {
@@ -1646,7 +1678,7 @@ mod tests {
 
     #[test]
     fn translate_flushes_when_fault_half_full() {
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0; // MMU off
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -1694,7 +1726,7 @@ mod tests {
 
     #[test]
     fn blocks_that_follow_are_translated_ahead_within_the_page() {
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0; // MMU off
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -1743,7 +1775,7 @@ mod tests {
 
     #[test]
     fn translating_ahead_never_flushes() {
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -1777,6 +1809,7 @@ mod tests {
             fp_en: false,
             direct: false,
             dc: DcOps::ALL,
+            sp_el0: false,
         };
         let page_a = 0x1000u64;
         let page_b = 0x2000u64;
@@ -1842,7 +1875,7 @@ mod tests {
         put(0x4000 + 9 * 8, page);
         put(CODE + 0x10, 0xd65f_03c0_1000_0000); // adr x0, . ; ret
         let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 1;
         ps.tcr_el1 = 16 | 16 << 16 | 2 << 30;
         ps.ttbr0_el1 = 0x1000;
@@ -1896,7 +1929,7 @@ mod tests {
 
     #[test]
     fn superblock_can_branch_backwards_and_stays_in_the_page() {
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0; // MMU off
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -1916,6 +1949,7 @@ mod tests {
             fp_en: false,
             direct: false,
             dc: DcOps::ALL,
+            sp_el0: false,
         };
         assert!(jit.cache.contains_key(&mode.keys(0x1008, 0x1008).0));
         // Lifting continued at 0x1000 below the entry PC and emitted the load's fault entry.
@@ -1924,7 +1958,7 @@ mod tests {
 
     #[test]
     fn lookahead_translates_a_backward_side_exit_target() {
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0; // MMU off
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -1946,6 +1980,7 @@ mod tests {
             fp_en: false,
             direct: false,
             dc: DcOps::ALL,
+            sp_el0: false,
         };
         assert!(
             jit.cache.contains_key(&mode.keys(0x1000, 0x1000).0),
@@ -1955,7 +1990,7 @@ mod tests {
 
     #[test]
     fn fetch_stops_at_the_page_boundary() {
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -1980,6 +2015,7 @@ mod tests {
             fp_en: false,
             direct: false,
             dc: DcOps::ALL,
+            sp_el0: false,
         };
         assert!(jit.cache.contains_key(&mode.keys(0xffc, 0xffc).0));
         assert!(
@@ -1990,7 +2026,7 @@ mod tests {
 
     #[test]
     fn translate_fills_block_map_and_resets_clear_it() {
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -2142,7 +2178,7 @@ mod tests {
 
     #[test]
     fn drop_all_keeps_code_and_fault_entries() {
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -2187,7 +2223,7 @@ mod tests {
 
     #[test]
     fn translate_full_changes_nothing() {
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -2331,7 +2367,7 @@ mod tests {
     #[test]
     fn worker_publishes_lookahead_into_block_map_only() {
         let ram = loads(0x1000);
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -2383,7 +2419,7 @@ mod tests {
     #[test]
     fn worker_discards_block_after_drop_page_between_fetch_and_publish() {
         let ram = loads(0x1000);
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -2437,7 +2473,7 @@ mod tests {
     fn worker_depth_follows_a_synthetic_call_graph() {
         // Every block is a direct jump to the next one, so the graph is a 1024-block chain in one page.
         let ram = bonds_chain(0x1000);
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, pctrl) = test_mem();
@@ -2494,6 +2530,7 @@ mod tests {
                 fp_en: false,
                 direct: false,
                 dc: DcOps::ALL,
+                sp_el0: false,
             },
             generation: 0,
             depth: WORKER_DEPTH,
@@ -2560,7 +2597,7 @@ mod tests {
             }
         }
 
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0;
         let regs = TransRegs::from_priv(&ps);
         let (smem, _pctrl) = test_mem();
@@ -2580,6 +2617,7 @@ mod tests {
             fp_en: false,
             direct: false,
             dc: DcOps::ALL,
+            sp_el0: false,
         };
         let done = Arc::new(AtomicBool::new(false));
 
@@ -2698,7 +2736,7 @@ mod tests {
         let store = test_store();
         let mut ram = vec![0u8; 4096];
         ram[0..4].copy_from_slice(&0xf9400020u32.to_le_bytes()); // ldr x0, [x1]
-        let mut ps = zeroed_priv();
+        let mut ps = el1_priv();
         ps.sctlr_el1 = 0; // MMU off
         let regs = TransRegs::from_priv(&ps);
         let mem = SlicePhysMem { ram: &ram, ram_base: 0 };
@@ -2737,6 +2775,7 @@ mod tests {
             fp_en: true,
             direct: false,
             dc: DcOps::ALL,
+            sp_el0: false,
         };
         let mut ram1 = vec![0u8; 4096];
         ram1[0..4].copy_from_slice(&0xf9400020u32.to_le_bytes()); // ldr x0, [x1]
@@ -2771,6 +2810,7 @@ mod tests {
             fp_en: true,
             direct: false,
             dc: DcOps::ALL,
+            sp_el0: false,
         };
         let mut ram = vec![0u8; 4096];
         ram[0x10..0x14].copy_from_slice(&0x1400_0002u32.to_le_bytes()); // b +8
@@ -2804,6 +2844,7 @@ mod tests {
             fp_en: true,
             direct: false,
             dc: DcOps::ALL,
+            sp_el0: false,
         };
         let mut ram = vec![0u8; 4096];
         ram[0..4].copy_from_slice(&0xd65f03c0u32.to_le_bytes()); // ret
@@ -2828,6 +2869,7 @@ mod tests {
             fp_en: true,
             direct: false,
             dc: DcOps::ALL,
+            sp_el0: false,
         };
         let variants = [
             base,
@@ -2872,6 +2914,7 @@ mod tests {
             fp_en: true,
             direct: false,
             dc: DcOps::ALL,
+            sp_el0: false,
         };
         let mut page = GuestPage::new();
         page.set_word(0, 0xf9400020); // ldr x0, [x1]; the next fetch finds no word
