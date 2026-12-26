@@ -3,6 +3,8 @@
 //! Shared verbatim between `luigi-stub` (data faults, `LDTR`/`STTR`, `AT`, `DC ZVA`) and `luigi-vmm`
 //! (execute permission checks in the host JIT per P-1).
 
+use crate::proto::sysreg::VAL_ID_AA64MMFR0;
+
 /// Trait for reading guest physical memory (8-byte table descriptors).
 pub trait PhysReader {
     fn read_u64(&self, pa: u64) -> Option<u64>;
@@ -33,8 +35,22 @@ pub const TCR_A1: u64 = 1 << 22;
 pub const TCR_EPD1: u64 = 1 << 23;
 pub const TCR_TBI0: u64 = 1 << 37;
 pub const TCR_TBI1: u64 = 1 << 38;
-pub const TCR_HPD0: u64 = 1 << 41;
-pub const TCR_HPD1: u64 = 1 << 42;
+
+/// Address bits of a `TCR_EL1.IPS` or `ID_AA64MMFR0_EL1.PARange` value. Larger and reserved values mean 48 here, as
+/// there is no `FEAT_LPA`.
+const fn pa_size(field: u64) -> u32 {
+    match field {
+        0 => 32,
+        1 => 36,
+        2 => 40,
+        3 => 42,
+        4 => 44,
+        _ => 48,
+    }
+}
+
+/// Physical address bits of the CPU that the guest sees.
+const IMPL_PA_BITS: u32 = pa_size(VAL_ID_AA64MMFR0 & 0xF);
 
 impl MmuConfig {
     #[inline]
@@ -167,6 +183,8 @@ pub struct WalkResult {
     pub page_size: u64,
     pub perms: Permissions,
     pub level: u8,
+    /// `SH[1:0]` of the leaf descriptor.
+    pub sh: u8,
     pub is_ttbr1: bool,
     /// The leaf is global (`nG == 0`): it does not belong to an ASID.
     pub global: bool,
@@ -182,7 +200,19 @@ pub fn walk<R: PhysReader + ?Sized>(
     ctx: AccessCtx,
     reader: &R,
 ) -> Result<WalkResult, WalkFault> {
+    // Bit 55 selects the half of the address space, also for a tagged address.
+    let is_ttbr1 = (va >> 55) & 1 != 0;
+
     if !cfg.mmu_enabled() {
+        // The address is the output address, so it must fit the physical address size. A tag is not part of it.
+        let tbi = if is_ttbr1 { cfg.tbi1() } else { cfg.tbi0() };
+        let addr = if tbi { va & (u64::MAX >> 8) } else { va };
+        if addr >> IMPL_PA_BITS != 0 {
+            return Err(WalkFault {
+                kind: WalkFaultKind::AddressSize,
+                level: 0,
+            });
+        }
         return Ok(WalkResult {
             pa: va & 0x0000_FFFF_FFFF_FFFF,
             page_size: 4096,
@@ -198,20 +228,18 @@ pub fn walk<R: PhysReader + ?Sized>(
                 mair_attr: 0,
             },
             level: 0,
+            sh: 0b10,
             is_ttbr1: false,
             global: true,
         });
     }
 
-    // Select TTBR0 vs TTBR1 using bit 55 (when TBI is enabled, or per ARMv8 D5.2.3).
-    let is_ttbr1 = (va >> 55) & 1 != 0;
-    let (txsz, epd, tbi, tg_ok, hpd, ttbr) = if is_ttbr1 {
+    let (txsz, epd, tbi, tg_ok, ttbr) = if is_ttbr1 {
         (
             cfg.t1sz(),
             (cfg.tcr & TCR_EPD1) != 0,
             cfg.tbi1(),
             cfg.tg1() == 0b10,
-            (cfg.tcr & TCR_HPD1) != 0,
             cfg.ttbr1,
         )
     } else {
@@ -220,7 +248,6 @@ pub fn walk<R: PhysReader + ?Sized>(
             (cfg.tcr & TCR_EPD0) != 0,
             cfg.tbi0(),
             cfg.tg0() == 0b00,
-            (cfg.tcr & TCR_HPD0) != 0,
             cfg.ttbr0,
         )
     };
@@ -269,6 +296,15 @@ pub fn walk<R: PhysReader + ?Sized>(
     let start_idx_bits = (va_bits - start_shift).min(9);
     let root_align = ((1u64 << start_idx_bits) * 8).max(64);
     let mut table_pa = ttbr & 0x0000_FFFF_FFFF_FFFF & !(root_align - 1);
+    // Address bits that no table or output address may have set (`TCR_EL1.IPS`).
+    let ips = pa_size((cfg.tcr >> 32) & 0x7);
+    let oversize = u64::MAX << if ips < IMPL_PA_BITS { ips } else { IMPL_PA_BITS };
+    if table_pa & oversize != 0 {
+        return Err(WalkFault {
+            kind: WalkFaultKind::AddressSize,
+            level: 0,
+        });
+    }
     // Note: top-level index mask shrinks when TxSZ > (64 - (39 + 9*(3-start_level)))?
     // Specifically: index bits are va[(39 - 9*level)..=(47 - 9*level)], masked to VA range.
     let mut ap_table = 0u64;
@@ -300,13 +336,17 @@ pub fn walk<R: PhysReader + ?Sized>(
 
         let is_table_bit = (desc & 2) != 0;
         if level < 3 && is_table_bit {
-            // Next-level table descriptor.
-            if !hpd {
-                ap_table |= (desc >> 61) & 0x3;
-                uxn_table |= (desc & (1 << 60)) != 0;
-                pxn_table |= (desc & (1 << 59)) != 0;
-            }
+            // Next-level table descriptor. There is no `FEAT_HPDS`, so its permissions always apply.
+            ap_table |= (desc >> 61) & 0x3;
+            uxn_table |= (desc & (1 << 60)) != 0;
+            pxn_table |= (desc & (1 << 59)) != 0;
             table_pa = desc & DESC_PA_MASK;
+            if table_pa & oversize != 0 {
+                return Err(WalkFault {
+                    kind: WalkFaultKind::AddressSize,
+                    level,
+                });
+            }
             level += 1;
             continue;
         }
@@ -326,6 +366,18 @@ pub fn walk<R: PhysReader + ?Sized>(
             });
         }
 
+        // Compute output PA and page size.
+        let page_size = 1u64 << shift;
+        let page_mask = page_size - 1;
+        let out_base = desc & DESC_PA_MASK & !page_mask;
+        // Takes priority over the Access flag and permission faults.
+        if out_base & oversize != 0 {
+            return Err(WalkFault {
+                kind: WalkFaultKind::AddressSize,
+                level,
+            });
+        }
+
         // Access Flag (AF, bit 10).
         if (desc & (1 << 10)) == 0 {
             return Err(WalkFault {
@@ -334,10 +386,6 @@ pub fn walk<R: PhysReader + ?Sized>(
             });
         }
 
-        // Compute output PA and page size.
-        let page_size = 1u64 << shift;
-        let page_mask = page_size - 1;
-        let out_base = desc & DESC_PA_MASK & !page_mask;
         let pa = out_base | (va & page_mask);
 
         // Combine leaf AP[2:1] with hierarchical APTable[1:0].
@@ -413,6 +461,7 @@ pub fn walk<R: PhysReader + ?Sized>(
             page_size,
             perms,
             level,
+            sh: ((desc >> 8) & 0x3) as u8,
             is_ttbr1,
             global: (desc & (1 << 11)) == 0,
         });
@@ -421,14 +470,18 @@ pub fn walk<R: PhysReader + ?Sized>(
 
 /// Formats a stage-1 walk result into `PAR_EL1`.
 pub const fn par_el1(res: Result<WalkResult, WalkFault>) -> u64 {
+    const RES1: u64 = 1 << 11;
     match res {
         Ok(w) => {
-            // F=0, ATTR in bits 63:56, PA[47:12] in bits 47:12, SH=0b11 (Inner Shareable).
-            ((w.perms.mair_attr as u64) << 56) | (w.pa & DESC_PA_MASK) | (0b11 << 7)
+            let attr = w.perms.mair_attr;
+            // Device (`0000dd00`) and Normal Non-cacheable memory are Outer Shareable whatever the descriptor says.
+            let sh = if attr & 0xF0 == 0 || attr == 0x44 { 0b10 } else { w.sh };
+            // F=0, ATTR in bits 63:56, PA[47:12] in bits 47:12, SH in bits 8:7.
+            ((attr as u64) << 56) | (w.pa & DESC_PA_MASK) | RES1 | ((sh as u64) << 7)
         }
         Err(f) => {
             // F=1, FST in bits 6:1.
-            1 | ((f.fsc() as u64) << 1)
+            1 | ((f.fsc() as u64) << 1) | RES1
         }
     }
 }
@@ -521,13 +574,14 @@ mod tests {
                                             cfg.sctlr |= SCTLR_WXN;
                                         }
                                         if hpd {
-                                            cfg.tcr |= TCR_HPD0;
+                                            // TCR_EL1.HPD0: no effect without FEAT_HPDS.
+                                            cfg.tcr |= 1 << 41;
                                         }
 
-                                        let eff_no_el0 = !hpd && (ap_tbl & 1 != 0);
-                                        let eff_ro = !hpd && (ap_tbl & 2 != 0);
-                                        let eff_pxn = pxn || (!hpd && pxn_tbl);
-                                        let eff_uxn = uxn || (!hpd && uxn_tbl);
+                                        let eff_no_el0 = ap_tbl & 1 != 0;
+                                        let eff_ro = ap_tbl & 2 != 0;
+                                        let eff_pxn = pxn || pxn_tbl;
+                                        let eff_uxn = uxn || uxn_tbl;
 
                                         let el0_acc = (ap & 1 != 0) && !eff_no_el0;
                                         let writable = (ap & 2 == 0) && !eff_ro;
@@ -611,7 +665,7 @@ mod tests {
         assert_eq!(r.pa, 0x4012_3456);
         assert_eq!(r.page_size, 1 << 30);
         assert_eq!(r.level, 1);
-        assert_eq!(par_el1(Ok(r)), (0xFFu64 << 56) | 0x4012_3000 | (0b11 << 7));
+        assert_eq!(par_el1(Ok(r)), (0xFFu64 << 56) | 0x4012_3000 | (1 << 11));
 
         // L2 2 MiB block at 0x0020_0000 -> PA 0x8020_0000.
         mem.write_u64(l1, l2 | 0b11);
@@ -649,7 +703,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(f.kind, WalkFaultKind::AccessFlag);
         assert_eq!(f.fsc(), 0x0B);
-        assert_eq!(par_el1(Err(f)), 1 | (0x0B << 1));
+        assert_eq!(par_el1(Err(f)), 1 | (0x0B << 1) | (1 << 11));
 
         // Unmapped L2 entry -> Translation fault at L2 (FSC = 0x06).
         let ft = walk(
@@ -730,5 +784,104 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    const READ_EL1: AccessCtx = AccessCtx {
+        el: 1,
+        unpriv: false,
+        pan: false,
+        kind: AccessKind::Read,
+    };
+
+    fn fault(kind: WalkFaultKind, level: u8) -> Result<u64, WalkFault> {
+        Err(WalkFault { kind, level })
+    }
+
+    #[test]
+    fn address_size_faults() {
+        use WalkFaultKind::{AccessFlag, AddressSize, Permission, Translation};
+        let mut mem = Mem::new(0x1000_0000, 0x5000);
+        let [l0, l1, l2, l3] = [0x1000_0000, 0x1000_1000, 0x1000_2000, 0x1000_3000];
+        let cfg = base_cfg(l0, l0); // IPS = 0: 32 bits
+        let run = |mem: &Mem, cfg: &MmuConfig, va: u64| walk(cfg, va, READ_EL1, mem).map(|w| w.pa);
+        let big = 1u64 << 32;
+
+        // TTBR base: level 0, whatever level the walk starts at. The ASID is not part of the address.
+        let mut high = cfg;
+        high.ttbr0 = big | l0;
+        assert_eq!(run(&mem, &high, 0), fault(AddressSize, 0));
+        high.tcr = (high.tcr & !0x3F) | 34;
+        assert_eq!(run(&mem, &high, 0), fault(AddressSize, 0));
+        high.ttbr0 = (0xFFFF << 48) | l0;
+        assert_eq!(run(&mem, &high, 0), fault(Translation, 2));
+
+        // Table addresses at levels 0 to 2.
+        mem.write_u64(l0, big | 0b11);
+        assert_eq!(run(&mem, &cfg, 0), fault(AddressSize, 0));
+        mem.write_u64(l0, l1 | 0b11);
+        mem.write_u64(l1, big | 0b11);
+        assert_eq!(run(&mem, &cfg, 0), fault(AddressSize, 1));
+        mem.write_u64(l1, l2 | 0b11);
+        mem.write_u64(l2, big | 0b11);
+        assert_eq!(run(&mem, &cfg, 0), fault(AddressSize, 2));
+        mem.write_u64(l2, l3 | 0b11);
+
+        // Blocks and pages. The fault comes before the Access flag and permission faults.
+        mem.write_u64(l1 + 8, big | 0b01);
+        assert_eq!(run(&mem, &cfg, 1 << 30), fault(AddressSize, 1));
+        mem.write_u64(l2 + 8, big | 0b01);
+        assert_eq!(run(&mem, &cfg, 1 << 21), fault(AddressSize, 2));
+        mem.write_u64(l3, big | 0b11);
+        assert_eq!(run(&mem, &cfg, 0), fault(AddressSize, 3));
+        mem.write_u64(l3, big | AF | (1 << 7) | 0b11);
+        let write = AccessCtx {
+            kind: AccessKind::Write,
+            ..READ_EL1
+        };
+        assert_eq!(walk(&cfg, 0, write, &mem).map(|w| w.pa), fault(AddressSize, 3));
+        // An invalid descriptor comes first.
+        mem.write_u64(l3, big | 0b01);
+        assert_eq!(run(&mem, &cfg, 0), fault(Translation, 3));
+
+        // IPS = 1 (36 bits) makes the same address fit, so the next check applies.
+        let mut ips36 = cfg;
+        ips36.tcr |= 1 << 32;
+        mem.write_u64(l3, big | 0b11);
+        assert_eq!(run(&mem, &ips36, 0), fault(AccessFlag, 3));
+        mem.write_u64(l3, big | AF | (1 << 7) | 0b11);
+        assert_eq!(run(&mem, &ips36, 0), Ok(big));
+        assert_eq!(walk(&ips36, 0, write, &mem).map(|w| w.pa), fault(Permission, 3));
+
+        // Reserved IPS values are limited to the implemented 48 bits, which every descriptor address fits.
+        let mut ips7 = cfg;
+        ips7.tcr |= 7 << 32;
+        mem.write_u64(l3, 0x0000_FFFF_FFFF_F000 | AF | 0b11);
+        assert_eq!(run(&mem, &ips7, 0), Ok(0x0000_FFFF_FFFF_F000));
+    }
+
+    #[test]
+    fn address_size_fault_with_the_mmu_off() {
+        let mem = Mem::new(0, 0);
+        let mut cfg = MmuConfig::default();
+        let run = |cfg: &MmuConfig, va: u64| walk(cfg, va, READ_EL1, &mem).map(|w| w.pa);
+        let top = (1u64 << 48) - 1;
+        assert_eq!(run(&cfg, top), Ok(top));
+        assert_eq!(run(&cfg, 1 << 48), fault(WalkFaultKind::AddressSize, 0));
+        assert_eq!(run(&cfg, (0xAB << 56) | 0x1000), fault(WalkFaultKind::AddressSize, 0));
+        cfg.tcr = TCR_TBI0;
+        assert_eq!(run(&cfg, (0xAB << 56) | 0x1000), Ok(0x1000));
+    }
+
+    #[test]
+    fn par_el1_shareability() {
+        let mut mem = Mem::new(0x1000_0000, 0x4000);
+        let mut cfg = base_cfg(0x1000_0000, 0x1000_0000);
+        cfg.mair = 0x00_BB_44_04_FF; // attr0 = WB, 1 = Device-nGnRE, 2 = Non-cacheable, 3 = WT
+        for (attr_idx, desc_sh, par_sh) in [(0, 0, 0), (0, 3, 3), (1, 3, 2), (2, 0, 2), (3, 3, 3), (4, 3, 2)] {
+            let leaf = AF | (desc_sh << 8) | (attr_idx << 2);
+            setup_4k_page(&mut mem, 0x1000_0000, 0, 0x5000_0000, 0, leaf);
+            let par = par_el1(walk(&cfg, 0, READ_EL1, &mem));
+            assert_eq!((par >> 7) & 3, par_sh, "attr {attr_idx}, SH {desc_sh}");
+        }
     }
 }

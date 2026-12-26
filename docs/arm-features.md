@@ -107,7 +107,7 @@ starts to work, so an entry disappears together with the bug.
 |---|---|
 | `KNOWN_GAPS` in `crates/luigi-harness/tests/arch_kvm.rs` | Exceptions, system registers, debug, translation, alignment, events |
 | `KNOWN_GAPS` in `crates/luigi-testvec/src/features.rs` | Instructions with wrong results; empty |
-| `RUNS_BUT_UNDEFINED` in the same file | Encodings that Luigi runs but must not |
+| `RUNS_BUT_UNDEFINED` in the same file | Encodings that Luigi runs but must not; empty |
 
 On 2026-12-26, 32 of the 113 tests in the architecture suite are gaps. The ones that matter most:
 

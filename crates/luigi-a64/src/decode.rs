@@ -1110,9 +1110,9 @@ fn simd_copy_valid(q: bool, op: bool, imm5: u32, imm4: u32) -> bool {
         return q; // INS (element)
     }
     match imm4 {
-        0b0000 => true,                             // DUP (element)
-        0b0001 => (imm5.trailing_zeros() < 3) || q, // DUP (general): D requires Q=1
-        0b0011 => q,                                // INS (general)
+        // DUP (element) and DUP (general): D requires Q=1
+        0b0000 | 0b0001 => (imm5.trailing_zeros() < 3) || q,
+        0b0011 => q, // INS (general)
         0b0101 => {
             // SMOV: B/H -> W or X, S -> X only
             let tz = imm5.trailing_zeros();
@@ -1171,7 +1171,8 @@ fn decode_simd_scalar(insn: u32) -> Insn {
         }
         // Scalar Copy (DUP element): `01 0 11110 000 imm5 00000 1 Rn Rd`.
         if !u && bits(insn, 23, 21) == 0 && bits(insn, 15, 10) == 0b000001 {
-            if bits(insn, 20, 16) == 0 {
+            // The lowest set bit of `imm5<3:0>` is the element size.
+            if bits(insn, 19, 16) == 0 {
                 return Insn::Undefined;
             }
             return Insn::FpSimd {
@@ -1802,5 +1803,36 @@ mod tests {
         // The vector form requires .2S/.4S; the indexed form requires 32-bit destination lanes.
         assert_eq!(decode(0x0e42_9420), Insn::Undefined);
         assert_eq!(decode(0x0f42_e020), Insn::Undefined);
+    }
+
+    #[test]
+    fn simd_copy_element_sizes() {
+        for word in [
+            0x0e08_0400, // dup v0.1d, v0.d[0]
+            0x0e18_0400, // dup v0.1d, v0.d[1]
+            0x0e10_0400, // imm5 = 10000: no element size
+            0x4e10_0400,
+            0x5e10_0400,
+            0x5e00_0400,
+            0x0e08_0c00, // dup v0.1d, x0
+        ] {
+            assert_eq!(decode(word), Insn::Undefined, "word {word:#010x}");
+        }
+        for word in [
+            0x4e08_0400, // dup v0.2d, v0.d[0]
+            0x4e18_0400, // dup v0.2d, v0.d[1]
+            0x0e04_0400, // dup v0.2s, v0.s[0]
+            0x0e01_0400, // dup v0.8b, v0.b[0]
+            0x5e08_0400, // dup d0, v0.d[0]
+            0x5e18_0400, // dup d0, v0.d[1]
+            0x5e01_0400, // dup b0, v0.b[0]
+            0x4e08_0c00, // dup v0.2d, x0
+            0x4e08_3c00, // umov x0, v0.d[0]
+            0x4e04_2c00, // smov x0, v0.s[0]
+            0x4e08_1c00, // ins v0.d[0], x0
+            0x6e08_0400, // ins v0.d[0], v0.d[0]
+        ] {
+            assert_eq!(decode(word), fp_simd(FpSimdKind::SimdCopy, word), "word {word:#010x}");
+        }
     }
 }
