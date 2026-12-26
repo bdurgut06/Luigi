@@ -16,6 +16,7 @@ mod gdb;
 mod guest;
 mod install;
 mod isa_coverage;
+mod kvm_unit_tests;
 mod libvirt;
 mod linux;
 mod qemu;
@@ -59,6 +60,9 @@ commands:
   coremark [--iterations N] [-- HARNESS-OPTIONS]
                       fetch, build and run CoreMark hosted in luigi-harness (needs git, clang, ld.lld);
                       N = 0 (default) runs for at least 10 s, as a valid result needs
+  kvm-unit-tests [--accel <luigi|tcg>] [NAME...]
+                      fetch and build kvm-unit-tests for arm64 and run those that apply (default accel: luigi;
+                      needs git, make, clang, ld.lld, llvm binutils and the QEMU that `qemu` builds)
   libvirt <xml|define|test> [--name N] [--disk PATH] [--iso PATH] [--memory MIB] [--smp N]
                       libvirt/virt-manager phase 1 (qemu:///session + LUIGI_REPLACE_TCG=1)
 ";
@@ -109,6 +113,10 @@ fn main() -> ExitCode {
         "coremark" => coremark::parse(rest).and_then(|args| {
             let root = workspace_root();
             coremark::coremark(&root, &target_dir(&root), args)
+        }),
+        "kvm-unit-tests" => kvm_unit_tests::parse(rest).and_then(|args| {
+            let root = workspace_root();
+            kvm_unit_tests::kvm_unit_tests(&target_dir(&root), &args)
         }),
         "qemu" => parse_build(rest).and_then(|profile| {
             let root = workspace_root();

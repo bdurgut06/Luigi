@@ -1389,10 +1389,10 @@ index ae84d8e..496c364 100644
          aarch64_host_initfn(obj);
 diff --git a/target/arm/luigi/luigi.c b/target/arm/luigi/luigi.c
 new file mode 100644
-index 0000000..d92f5f2
+index 0000000..3e2bbb8
 --- /dev/null
 +++ b/target/arm/luigi/luigi.c
-@@ -0,0 +1,723 @@
+@@ -0,0 +1,730 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator - AArch64 architecture backend
@@ -1921,6 +1921,13 @@ index 0000000..d92f5f2
 +    case QEMU_PSCI_0_2_FN64_CPU_ON:
 +        ret = arm_set_cpu_on(env->xregs[1], env->xregs[2], env->xregs[3],
 +                             1, true);
++        if (ret == QEMU_ARM_POWERCTL_RET_SUCCESS) {
++            /*
++             * The target only starts once its own thread runs. Like KVM, count
++             * it as on from here, so that no other vCPU turns it on again.
++             */
++            ARM_CPU(arm_get_cpu_by_id(env->xregs[1]))->power_state = PSCI_ON;
++        }
 +        break;
 +    case QEMU_PSCI_0_1_FN_CPU_SUSPEND:
 +    case QEMU_PSCI_0_2_FN_CPU_SUSPEND:

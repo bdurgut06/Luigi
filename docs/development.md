@@ -59,6 +59,8 @@ cargo run --release -p luigi-jit --example translate_bench -- IMAGE [BLOCKS]
                                   # speedup changed the generated code
 cargo xtask coremark [--iterations N] [-- HARNESS-OPTIONS]
                                   # fetch pinned CoreMark into target/, build it with clang, run it hosted
+cargo xtask kvm-unit-tests [--accel <luigi|tcg>] [NAME...]
+                                  # build pinned kvm-unit-tests and run the arm64 tests that apply on -accel luigi
 ```
 
 `luigi-harness run [--interp] [--no-opt] [--no-chain] [--max-insns N] [--regs N] [--stats] IMAGE.elf` runs a
@@ -108,6 +110,15 @@ writes `target/install/<distro>/{install,boot}.log`; failures print the last 40 
 `--keep` leaves the installed qcow2 disk and EFI variable store in place. Downloads (Debian SHA256SUMS, Fedora
 release/CHECKSUM, Alpine's pinned ISO) are always verified with SHA-256. Creating the Fedora kickstart image needs
 one of mtools (`mformat`/`mcopy`), `xorriso`, `genisoimage` or `bsdtar`; Debian and Alpine extraction need `bsdtar`.
+
+`cargo xtask kvm-unit-tests` fetches [kvm-unit-tests](https://gitlab.com/kvm-unit-tests/kvm-unit-tests) at a pinned
+commit into `target/kvm-unit-tests`, builds it for arm64 with clang, ld.lld and the LLVM binutils, and runs the tests
+of `arm/unittests.cfg` that apply to the machine (no EL2, PMU, MTE, migration or GICv2) on
+`target/qemu-build/qemu-system-aarch64`, several at a time with at most 8 vCPUs. Names from `unittests.cfg` select
+tests. It prints a table of results and times, keeps the logs in `target/kvm-unit-tests-logs/` and shows the end of
+each failing one. `EXPECTED_FAILURES` in `xtask/src/kvm_unit_tests.rs` lists what fails on Luigi today; a listed test
+that passes is an error too. `--accel tcg` runs the same tests on TCG and ignores the list, to tell a bug in Luigi from
+a wrong expectation.
 
 **There is no hosted CI.** The GitHub Actions workflow was removed on 2026-12-24 to save credits, so nothing checks a push
 or a pull request. Run these on a machine with `/dev/kvm` before you push or merge:

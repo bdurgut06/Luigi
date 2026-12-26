@@ -57,19 +57,24 @@ fn git(dir: &Path, args: &[&str]) -> Result {
 }
 
 pub(crate) fn fetch(src: &Path) -> Result {
+    fetch_commit(src, REPO, COMMIT)
+}
+
+/// Checks out `commit` of `repo` in `src`, without history. Git verifies what it downloads against the hash.
+pub(crate) fn fetch_commit(src: &Path, repo: &str, commit: &str) -> Result {
     let head = Command::new("git")
         .current_dir(src)
         .args(["rev-parse", "HEAD"])
         .output();
-    if head.is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == COMMIT) {
+    if head.is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == commit) {
         return Ok(());
     }
     std::fs::create_dir_all(src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
     if !src.join(".git").exists() {
         git(src, &["init", "-q"])?;
-        git(src, &["remote", "add", "origin", REPO])?;
+        git(src, &["remote", "add", "origin", repo])?;
     }
-    git(src, &["fetch", "-q", "--depth", "1", "origin", COMMIT])?;
+    git(src, &["fetch", "-q", "--depth", "1", "origin", commit])?;
     git(src, &["checkout", "-q", "--detach", "FETCH_HEAD"])
 }
 
