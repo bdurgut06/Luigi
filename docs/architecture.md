@@ -145,7 +145,7 @@ hot guest registers in x86 registers within a block and writes them back at exit
 | `INVALIDATE` (`IC IVAU`/`IC IALLU`) | Host JIT invalidates translations by PA |
 | MMIO access to a non-RAM physical address | QEMU memory dispatch (`address_space_rw`) |
 | GIC CPU interface sysregs (`ICC_*`) | QEMU GICv3 CPU interface (no fast paths, see Q6) |
-| `WFI` / `WFE` | Host thread sleeps until an interrupt or event |
+| `WFI` / `WFE` | Host thread sleeps until an interrupt; `WFE` may just continue ([smp §5](smp.md#5-wfe)) |
 | `HVC`/`SMC` PSCI calls | Luigi PSCI → QEMU (CPU on/off, reset, poweroff) |
 | Unimplemented sysreg/instruction | Logged; UNDEF injected (abort in debug builds) |
 | Trace-buffer flush, stub panic | Host logger |

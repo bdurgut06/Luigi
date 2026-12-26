@@ -363,6 +363,10 @@ impl Builder {
         });
     }
 
+    pub fn sev(&mut self) {
+        self.push_void(Inst::Sev);
+    }
+
     pub fn clrex(&mut self) {
         self.push_void(Inst::Clrex);
     }

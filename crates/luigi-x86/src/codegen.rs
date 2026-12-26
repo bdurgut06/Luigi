@@ -823,7 +823,8 @@ impl Selection {
             | Inst::SetFpcr { .. }
             | Inst::GetCasOld { .. }
             | Inst::SetExcl { .. }
-            | Inst::Clrex => true,
+            | Inst::Clrex
+            | Inst::Sev => true,
             Inst::Load { unpriv, .. } => {
                 !uses_soft_tlb(r, cfg, *unpriv) && !matches!(cfg.mem_mode, MemMode::UserView { .. })
             }
@@ -2630,6 +2631,9 @@ impl<'a> Emitter<'a> {
                 let hi = self.reg(val_hi, Reg::RDX);
                 self.a.store(Size::Q, ctx_mem(ctx::EXCL_VAL_HI), hi);
                 self.a.store_imm(Size::B, ctx_mem(ctx::EXCL_SIZE), size as i32);
+            }
+            Inst::Sev => {
+                self.a.store_imm(Size::B, ctx_mem(ctx::EVENT), 1);
             }
             Inst::Clrex => {
                 self.a.store_imm(Size::Q, ctx_mem(ctx::EXCL_ADDR), -1);

@@ -401,8 +401,15 @@ fn map_for_el0(t: &TestVm, st: &mut LuigiVcpuState) {
 /// Runs `insn` at EL0 with the MMU on and `x1 = RAM2`. Returns the `ESR_EL1` of its exception, or `None` if it
 /// completed: the `HVC` behind it is UNDEFINED at EL0.
 fn run_at_el0(t: &TestVm, insn: u32, sctlr: u64, cntkctl: u64) -> Option<u64> {
+    run_last_at_el0(t, &[insn], sctlr, cntkctl)
+}
+
+/// [`run_at_el0`] for the last instruction of `code`; the ones before it must not trap.
+fn run_last_at_el0(t: &TestVm, code: &[u32], sctlr: u64, cntkctl: u64) -> Option<u64> {
+    let (insn, at) = (code[code.len() - 1], RAM + 4 * (code.len() as u64 - 1));
     t.reset();
-    t.code(RAM, &[insn, HVC0]);
+    t.code(RAM, code);
+    t.code(at + 4, &[HVC0]);
     t.start_at(RAM, &[(1, RAM2)]);
     let mut st = t.state();
     map_for_el0(t, &mut st);
@@ -421,11 +428,11 @@ fn run_at_el0(t: &TestVm, insn: u32, sctlr: u64, cntkctl: u64) -> Option<u64> {
     );
     let st = t.state();
     let (esr, elr) = (st.x[10], st.x[12]);
-    if elr == RAM + 4 {
+    if elr == at + 4 {
         assert_eq!(esr, ESR_IL, "{insn:#x}");
         return None;
     }
-    assert_eq!(elr, RAM, "{insn:#x}");
+    assert_eq!(elr, at, "{insn:#x}");
     Some(esr)
 }
 
@@ -505,12 +512,19 @@ fn el1_registers_and_the_pmu_are_undefined_at_el0() {
 #[ignore = "requires /dev/kvm"]
 fn wfi_and_wfe_at_el0_trap_unless_allowed() {
     let t = TestVm::new();
-    for (insn, bit, ti) in [(0xD503_207F, SCTLR_NTWI, 0), (0xD503_205F, SCTLR_NTWE, 1)] {
+    // The event register is set after `set_state`, so only the second `WFE` waits.
+    let cases: [(&[u32], u64, u64); 2] = [
+        (&[0xD503_207F], SCTLR_NTWI, 0),
+        (&[0xD503_205F, 0xD503_205F], SCTLR_NTWE, 1),
+    ];
+    for (code, bit, ti) in cases {
+        let insn = code[0];
         let trap = 0x01 << 26 | ESR_IL | 0x1E0_0000 | ti;
-        assert_eq!(run_at_el0(&t, insn, !bit, 0), Some(trap), "{insn:#x}");
+        assert_eq!(run_last_at_el0(&t, code, !bit, 0), Some(trap), "{insn:#x}");
 
         t.reset();
-        t.code(RAM, &[insn, HVC0]);
+        t.code(RAM, code);
+        t.code(RAM + 4 * code.len() as u64, &[HVC0]);
         t.start_at(RAM, &[]);
         let mut st = t.state();
         st.pstate = PSTATE_EL0T | PSTATE_DAIF_MASK;

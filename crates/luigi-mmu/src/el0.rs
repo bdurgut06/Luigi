@@ -67,6 +67,9 @@ pub const fn el0_access(reg: u16, write: bool, sctlr: u64, cntkctl: u64) -> El0A
     }
 }
 
+/// `CNTKCTL_EL1.EVNTEN`: the event stream of the virtual counter is enabled.
+pub const CNTKCTL_EVNTEN: u64 = 1 << 2;
+
 /// `ESR_EL1` of a trapped `MSR`, `MRS` or `SYS` (EC 0x18) that names `reg` and the transfer register `rt`.
 pub const fn sysreg_trap_esr(reg: u16, rt: u8, write: bool) -> u64 {
     let reg = reg as u64;

@@ -55,10 +55,6 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
         "RAM that is mapped as Device memory is treated as Normal memory",
     ),
     ("align.mmu_off", "the same with the MMU off"),
-    // Events (issue #26).
-    ("event.sevl_wfe", "there is no event register: WFE sleeps like WFI"),
-    ("event.sev_wfe", "there is no event register"),
-    ("event.event_stream", "CNTKCTL_EL1.EVNTEN has no effect"),
     // Features that work although the ID registers do not advertise them.
     ("v82.dc_cvap", "DC CVAP runs without FEAT_DPB"),
     (

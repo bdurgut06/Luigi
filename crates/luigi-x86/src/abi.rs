@@ -25,6 +25,9 @@ pub mod ctx {
     /// Set to 1 by the runtime when this vCPU has asked others for invalidations that its next `DSB` must wait for. That
     /// `DSB` ([`luigi_ir::FenceKind::Dsb`]) changes it to 2 and sets `PENDING`, and the dispatcher then waits.
     pub const DSB_WAIT: i32 = 269;
+    /// The event register (one byte), used with a single vCPU: `SEV`, `SEVL` and exception return set it, and `WFE`
+    /// consumes it.
+    pub const EVENT: i32 = 270;
     /// One of [`super::exit`].
     pub const EXIT_REASON: i32 = 272;
     /// Immediate of an exception exit; for [`super::exit::CHAIN`], flags about the target.

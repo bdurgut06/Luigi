@@ -20,7 +20,9 @@ pub struct Context {
     pub pending: AtomicU8,
     /// See [`ctx::DSB_WAIT`].
     pub dsb_wait: u8,
-    _pad: [u8; 2],
+    /// See [`ctx::EVENT`].
+    pub event: u8,
+    _pad: u8,
     pub exit_reason: u32,
     pub exit_imm: u32,
     pub chain_site: u64,
@@ -56,7 +58,9 @@ impl Default for Context {
             _flags_pad: [0; 2],
             pending: AtomicU8::new(0),
             dsb_wait: 0,
-            _pad: [0; 2],
+            // Set, so that an event lost by a reset or restore cannot be missed: a spurious wakeup is allowed.
+            event: 1,
+            _pad: 0,
             exit_reason: 0,
             exit_imm: 0,
             chain_site: 0,
@@ -86,6 +90,7 @@ const _: () = {
     assert!(offset_of!(Context, flags) == ctx::FLAGS as usize);
     assert!(offset_of!(Context, pending) == ctx::PENDING as usize);
     assert!(offset_of!(Context, dsb_wait) == ctx::DSB_WAIT as usize);
+    assert!(offset_of!(Context, event) == ctx::EVENT as usize);
     assert!(offset_of!(Context, exit_reason) == ctx::EXIT_REASON as usize);
     assert!(offset_of!(Context, exit_imm) == ctx::EXIT_IMM as usize);
     assert!(offset_of!(Context, chain_site) == ctx::CHAIN_SITE as usize);
