@@ -172,7 +172,7 @@ profile is declared fast.
 | `UXN` / `PXN` | Execute-never for EL0 / EL1, **independently** |
 | Implicit PXN | A page **writable at EL0** (`AP = 01`) is never executable at EL1 |
 | `SCTLR_EL1.WXN` | Writable implies execute-never |
-| Hierarchical | `APTable`, `UXNTable`, `PXNTable` in table descriptors restrict everything below (unless `TCR.HPDx`) |
+| Hierarchical | `APTable`, `UXNTable`, `PXNTable` in table descriptors restrict everything below (`TCR.HPDx` has no effect without FEAT_HPDS) |
 | `PSTATE.PAN` | When set, **EL1 data accesses** to EL0-accessible pages fault (instruction fetch and LDTR/STTR are exempt) |
 | `LDTR`/`STTR` & friends | EL1 instructions that access memory **with EL0 permissions** (Linux uses them for `copy_{to,from}_user`) |
 | Access flag | `AF = 0` → Access Flag fault (software-managed AF; Luigi does not advertise FEAT_HAFDBS) |

@@ -65,11 +65,6 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
     ("dbg.hardware_breakpoint", "not implemented"),
     ("dbg.hardware_watchpoint", "not implemented"),
     // Memory.
-    ("mmu.address_size_fault", "TCR_EL1.IPS is ignored"),
-    (
-        "mmu.par_el1_res1_and_device",
-        "PAR_EL1 bit 11 is 0, and Device memory is reported as Inner Shareable",
-    ),
     ("align.exclusive", "unaligned load-exclusives do not fault"),
     ("align.ordered", "unaligned LDAR and STLR do not fault"),
     ("align.sctlr_a", "SCTLR_EL1.A has no effect (issue #27)"),
@@ -83,10 +78,6 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
     ("event.sev_wfe", "there is no event register"),
     ("event.event_stream", "CNTKCTL_EL1.EVNTEN has no effect"),
     // Features that work although the ID registers do not advertise them.
-    (
-        "v81.hierarchical_permission_disable",
-        "TCR_EL1.HPD0 works without FEAT_HPDS",
-    ),
     ("v82.dc_cvap", "DC CVAP runs without FEAT_DPB"),
     (
         "later.tlbi_outer_shareable_and_range",
