@@ -8,10 +8,12 @@
 pub mod el0;
 pub mod proto;
 pub mod shootdown;
+pub mod sys;
 pub mod views;
 pub mod walk;
 
 pub use el0::*;
 pub use proto::*;
+pub use sys::*;
 pub use views::*;
 pub use walk::*;

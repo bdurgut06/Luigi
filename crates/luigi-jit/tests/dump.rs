@@ -18,6 +18,7 @@ fn dump() {
     let config = luigi_a64::LiftConfig {
         fp_enabled: true,
         el: Some(el),
+        sp_el0_in_use: false,
         smp: false,
         dc_zva: true,
         dc_clean: true,

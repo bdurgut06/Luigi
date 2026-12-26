@@ -173,6 +173,8 @@ pub struct ShadowState {
     high_code: CodeSet,
     /// EL1 ran code from a `TTBR0_EL1` address, so the EL1 lookup table and chains depend on `TTBR0_EL1` too.
     el1_low_code: bool,
+    /// The EL1 lookup table holds blocks translated for `PSTATE.SP = 0`.
+    el1_sp_el0: bool,
     /// The kernel root or EL1 code depends on a non-global `TTBR1_EL1` mapping, i.e. on the current ASID.
     kernel_non_global: bool,
     /// Used entries of the lookup tables of EL0 and EL1.
@@ -207,6 +209,7 @@ static mut SHADOW: ShadowState = ShadowState {
     low_code: CodeSet::new(),
     high_code: CodeSet::new(),
     el1_low_code: false,
+    el1_sp_el0: false,
     kernel_non_global: false,
     lookup_logs: [LookupLog::FULL; 2],
 };
@@ -246,6 +249,7 @@ impl ShadowState {
         self.low_code.clear();
         self.high_code.clear();
         self.el1_low_code = false;
+        self.el1_sp_el0 = false;
         self.kernel_non_global = false;
 
         let pml4_256_flags = PTE_P | PTE_RW | PTE_US;
@@ -397,6 +401,16 @@ impl ShadowState {
         let (root, _) = self.active_root(true, 0, priv_state.tcr_el1, priv_state.ttbr0_el1, priv_state.ttbr1_el1);
         let masked = self.user_roots.iter().any(|r| r.pml4_pa == root && r.masked);
         priv_state.user_direct = !masked as u8;
+    }
+
+    /// Keeps the EL1 lookup table to blocks translated for the current `PSTATE.SP`, before looking up EL1 code.
+    /// Chains never leave a form, because `PSTATE.SP` only changes in the dispatcher.
+    pub fn select_kernel_form(&mut self, priv_state: &VcpuPrivState) {
+        let sp_el0 = priv_state.pstate & 1 == 0;
+        if self.el1_sp_el0 != sp_el0 {
+            self.el1_sp_el0 = sp_el0;
+            self.clear_lookup(1);
+        }
     }
 
     /// Switches the current address space from the direct form of the user view to the masked one.

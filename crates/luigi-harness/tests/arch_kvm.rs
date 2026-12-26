@@ -23,22 +23,7 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
     ("exc.sp_alignment_el1", "SCTLR_EL1.SA has no effect (issue #27)"),
     ("exc.sp_alignment_el0", "SCTLR_EL1.SA0 has no effect (issue #27)"),
     // System registers and instructions.
-    (
-        "sys.sp_el0_undefined_when_in_use",
-        "SP_EL0 is accessible with SPSel = 0",
-    ),
-    (
-        "sys.unallocated_instructions_are_undefined",
-        "the stub ignores op1 and op2 of most IC, DC and TLBI encodings",
-    ),
-    (
-        "sys.el2_tlbi_is_undefined",
-        "TLBI for EL2 runs at EL1, because op1 is ignored",
-    ),
-    ("sys.isr_el1", "ISR_EL1 is missing"),
-    ("sys.rvbar_el1", "RVBAR_EL1 is missing"),
     // Debug (issue #25).
-    ("dbg.registers_exist", "the debug registers with op1 = 3 are missing"),
     (
         "dbg.breakpoint_registers",
         "breakpoint and watchpoint registers read 0, and there is only one of each",
@@ -56,11 +41,6 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
     ),
     ("align.mmu_off", "the same with the MMU off"),
     // Features that work although the ID registers do not advertise them.
-    ("v82.dc_cvap", "DC CVAP runs without FEAT_DPB"),
-    (
-        "later.tlbi_outer_shareable_and_range",
-        "TLBI ...OS and TLBI R... run without FEAT_TLBIOS and FEAT_TLBIRANGE",
-    ),
 ];
 
 const RAM_BASE: u64 = 0x4000_0000;

@@ -5,6 +5,7 @@ use luigi_ir::{
     AtomicOp, BinaryOp, Builder, Cond, ExceptionKind, FenceKind, GuestReg, IntCC, Ordering, PlainSysReg, Region, Type,
     UnaryOp, Value,
 };
+use luigi_mmu::sys::{SysOp, sys_op};
 
 use crate::decode::decode;
 use crate::insn::*;
@@ -28,6 +29,9 @@ pub struct LiftConfig {
     pub fp_enabled: bool,
     /// The Exception level, to access [`PlainSysReg`]s in the block. `None` makes every such access an exception exit.
     pub el: Option<u8>,
+    /// `PSTATE.SP` is 0 at EL1: `SP_EL0` is the stack pointer, so accessing it as a system register must reach the
+    /// stub, which raises UNDEFINED.
+    pub sp_el0_in_use: bool,
     /// The VM has several vCPUs, so `DSB` must wait for them ([`FenceKind::Dsb`]).
     pub smp: bool,
     /// `DC ZVA` is allowed. If not, it becomes an exception exit.
@@ -41,6 +45,7 @@ impl Default for LiftConfig {
         LiftConfig {
             fp_enabled: true,
             el: None,
+            sp_el0_in_use: false,
             smp: false,
             dc_zva: true,
             dc_clean: true,
@@ -133,9 +138,10 @@ struct Lifter {
     side_exits: usize,
 }
 
-/// Returns the plain system register that `reg` encodes, if `el` may access it.
-fn plain_sysreg(reg: SysReg, el: Option<u8>, write: bool) -> Option<GuestReg> {
+/// Returns the plain system register that `reg` encodes, if the CPU state of `config` may access it.
+fn plain_sysreg(reg: SysReg, config: &LiftConfig, write: bool) -> Option<GuestReg> {
     let (reg, el0) = match reg {
+        SysReg::SP_EL0 if config.sp_el0_in_use => return None,
         SysReg::SP_EL0 => (PlainSysReg::SpEl0, false),
         SysReg::TPIDR_EL0 => (PlainSysReg::TpidrEl0, true),
         SysReg::TPIDRRO_EL0 => (PlainSysReg::TpidrroEl0, !write),
@@ -146,7 +152,7 @@ fn plain_sysreg(reg: SysReg, el: Option<u8>, write: bool) -> Option<GuestReg> {
         SysReg::FAR_EL1 => (PlainSysReg::FarEl1, false),
         _ => return None,
     };
-    (el? != 0 || el0).then_some(GuestReg::Sys(reg))
+    (config.el? != 0 || el0).then_some(GuestReg::Sys(reg))
 }
 
 /// Bytes that `DC ZVA` clears (`DCZID_EL0.BS`).
@@ -179,6 +185,28 @@ impl Lifter {
             (31, true) => self.b.set_reg(GuestReg::Sp, v),
             (31, false) => {}
             _ => self.b.set_reg(GuestReg::X(r), v),
+        }
+    }
+
+    /// Lifts a `SYS` instruction that translated code runs itself; false if the stub has to.
+    fn inline_sys(&mut self, op: Option<SysOp>, rt: u8) -> bool {
+        match op {
+            Some(SysOp::DcZva) if self.config.dc_zva => {
+                let va = self.x(rt, false);
+                let align = self.b.i64(!(ZVA_SIZE - 1));
+                let line = self.b.and(va, align);
+                let zero = self.b.i64(0);
+                for offset in (0..ZVA_SIZE).step_by(8) {
+                    let offset = self.b.i64(offset);
+                    let addr = self.b.add(line, offset);
+                    self.b.store(addr, zero, Ordering::Plain);
+                }
+                true
+            }
+            // The host's caches are coherent.
+            Some(SysOp::DcClean) => self.config.dc_clean,
+            Some(SysOp::DcPrivileged) => self.config.el == Some(1),
+            _ => false,
         }
     }
 
@@ -481,7 +509,7 @@ impl Lifter {
                 self.b.set_fpsr(v);
             }
             Insn::Mrs { rt, reg } => {
-                if let Some(reg) = plain_sysreg(reg, self.config.el, false) {
+                if let Some(reg) = plain_sysreg(reg, &self.config, false) {
                     let v = self.b.get_reg(reg);
                     self.set(rt, v, false);
                     return Flow::Next;
@@ -491,7 +519,7 @@ impl Lifter {
                 return Flow::End;
             }
             Insn::Msr { reg, rt } => {
-                if let Some(reg) = plain_sysreg(reg, self.config.el, true) {
+                if let Some(reg) = plain_sysreg(reg, &self.config, true) {
                     let v = self.x(rt, false);
                     self.b.set_reg(reg, v);
                     return Flow::Next;
@@ -505,42 +533,14 @@ impl Lifter {
                 self.b.exit_exception(ExceptionKind::MsrImm, pc, imm);
                 return Flow::End;
             }
-            // DC ZVA
             Insn::Sys {
                 l: false,
-                op1: 3,
-                crn: 7,
-                crm: 4,
-                op2: 1,
+                op1,
+                crn,
+                crm,
+                op2,
                 rt,
-            } if self.config.dc_zva => {
-                let va = self.x(rt, false);
-                let align = self.b.i64(!(ZVA_SIZE - 1));
-                let line = self.b.and(va, align);
-                let zero = self.b.i64(0);
-                for offset in (0..ZVA_SIZE).step_by(8) {
-                    let offset = self.b.i64(offset);
-                    let addr = self.b.add(line, offset);
-                    self.b.store(addr, zero, Ordering::Plain);
-                }
-            }
-            // DC CVAC, CVAU, CVAP, CIVAC (EL0 and EL1), IVAC, ISW, CSW, CISW (EL1): the host's caches are coherent.
-            Insn::Sys {
-                l: false,
-                op1: 3,
-                crn: 7,
-                crm: 10..=12 | 14,
-                op2: 1,
-                ..
-            } if self.config.dc_clean => {}
-            Insn::Sys {
-                l: false,
-                op1: 0,
-                crn: 7,
-                crm: 6 | 10 | 14,
-                op2: 1 | 2,
-                ..
-            } if self.config.el == Some(1) => {}
+            } if self.inline_sys(sys_op(op1, crn, crm, op2), rt) => {}
             Insn::Sys {
                 l,
                 op1,

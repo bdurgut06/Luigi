@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 luigi-helpers.workspace = true
 luigi-ir.workspace = true
+luigi-mmu.workspace = true
 
 [dev-dependencies]
 luigi-testvec.workspace = true
