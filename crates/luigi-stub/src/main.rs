@@ -571,7 +571,8 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                     }
                 }
                 EXC_INSN_ABORT => {
-                    sysreg::take_insn_abort(ps, exit_pc, el, 0x07);
+                    // The page is mapped, but there is no RAM behind it: a synchronous external abort.
+                    sysreg::take_insn_abort(ps, exit_pc, el, 0x10);
                 }
                 EXC_ERET => sysreg::handle_eret(ps, exit_pc),
                 EXC_MRS => sysreg::handle_mrs(ps, exit_pc, imm),

@@ -18,7 +18,11 @@ const REPO: &str = "https://gitlab.com/kvm-unit-tests/kvm-unit-tests.git";
 const COMMIT: &str = "e1cac567e28134673e623652a6123dc3ebd23dde";
 
 /// Tests that fail on Luigi: name and reason. A listed test that passes is an error, so the list stays current.
-const EXPECTED_FAILURES: &[(&str, &str)] = &[];
+const EXPECTED_FAILURES: &[(&str, &str)] = &[
+    ("debug-bp", "breakpoints do nothing (issue #25)"),
+    ("debug-wp", "watchpoints do nothing (issue #25)"),
+    ("debug-sstep", "software step does nothing (issue #25)"),
+];
 
 struct Test {
     name: &'static str,
