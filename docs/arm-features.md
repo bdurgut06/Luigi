@@ -113,7 +113,6 @@ On 2026-12-26, 26 of the 113 tests in the architecture suite are gaps. The ones 
 
 - EL0 code with the MMU off hangs at its first load or store.
 - Unaligned exclusives, `LDAR` and `STLR` do not fault.
-- Software step, breakpoints and watchpoints do nothing (issue #25).
 
 ## 4. Tests
 

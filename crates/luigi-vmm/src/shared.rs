@@ -5,11 +5,12 @@ use std::sync::{Arc, Condvar, Mutex, Once, RwLock, TryLockError, Weak};
 
 use luigi_ir::PlainSysReg;
 use luigi_jit::Context;
+use luigi_mmu::debug::{DBG_HOST_STEP, HostDebug, HostWatch};
 use luigi_mmu::proto::{
-    CALL_UNDEF, CODE_FLUSH, CTX_OFF_SYS, ESR_UNDEF, ExitCmd, FEAT_FSGSBASE, FEAT_INVPCID, FEAT_PCID, FEAT_SMEP,
-    LUIGI_EXIT_PORT, MAX_VCPUS, PHYSMAP_FLUSH, PHYSMAP_SYNC, PSTATE_DAIF_MASK, PSTATE_EL1H, PSTATE_NZCV_MASK,
-    PlainSysRegs, RAM_FLAG_READONLY, RamRegion, TRANSLATE_ERROR, TRANSLATE_INSN_ABORT, TRANSLATE_OK, TRANSLATE_RETRY,
-    VcpuPrivState, sysreg,
+    CALL_UNDEF, CODE_FLUSH, CTX_OFF_SYS, DEBUG_STOP_WATCHPOINT, ESR_UNDEF, ExitCmd, FEAT_FSGSBASE, FEAT_INVPCID,
+    FEAT_PCID, FEAT_SMEP, LUIGI_EXIT_PORT, MAX_VCPUS, PHYSMAP_FLUSH, PHYSMAP_SYNC, PSTATE_DAIF_MASK, PSTATE_EL1H,
+    PSTATE_NZCV_MASK, PlainSysRegs, RAM_FLAG_READONLY, RamRegion, TRANSLATE_ERROR, TRANSLATE_INSN_ABORT, TRANSLATE_OK,
+    TRANSLATE_RETRY, VcpuPrivState, sysreg,
 };
 use luigi_mmu::views::{
     CODE_EL1_SIZE, CODE_GPA_BASE, CODE_RW_SIZE, CTRL_GPA_BASE, CTRL_OFF_CTX, CTRL_OFF_PRIV, CTRL_OFF_PT_POOL,
@@ -75,6 +76,21 @@ pub struct VcpuState {
     pub oslsr_el1: u64,
 }
 
+/// The watchpoint of [`ExternalVcpu::set_hw_debug`] that a [`VmmExit::Debug`] stopped for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchStop {
+    /// An address that the access and the watched range share.
+    pub addr: u64,
+    /// Start of the watched range.
+    pub start: u64,
+    /// The watchpoint watches loads.
+    pub load: bool,
+    /// The watchpoint watches stores.
+    pub store: bool,
+    /// The access that hit it was a store.
+    pub is_store: bool,
+}
+
 /// Reason [`crate::ExternalVcpu::run_until_exit`] returned control to the external VMM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmmExit {
@@ -109,9 +125,11 @@ pub enum VmmExit {
         imm: u16,
         pc: u64,
     },
-    /// GDB single step finished: the vCPU is stopped at `pc`.
+    /// The host's debugger has the vCPU stopped at `pc`: after a single step, or before the instruction of a
+    /// breakpoint or (with `watch`) of an access to a watched range.
     Debug {
         pc: u64,
+        watch: Option<WatchStop>,
     },
 }
 
@@ -1541,10 +1559,38 @@ impl ExternalVcpu {
         self.priv_state().irq_pending.store(word, Ordering::Release);
     }
 
+    /// Replaces the breakpoints and watchpoints of the host's debugger. Returns false and changes nothing if the lists
+    /// are longer than [`MAX_HOST_POINTS`] or a watchpoint is invalid.
+    pub fn set_hw_debug(&mut self, breakpoints: &[u64], watchpoints: &[HostWatch]) -> bool {
+        let Some(host) = HostDebug::new(breakpoints, watchpoints) else {
+            return false;
+        };
+        let ps = self.priv_state_mut();
+        if ps.host_debug == host {
+            return true;
+        }
+        ps.host_debug = host;
+        ps.update_debug_flags();
+        // As after a change of translation: watched pages lose their mappings, and nothing may chain or look up into a
+        // page with a breakpoint.
+        ps.physmap_dirty
+            .fetch_or(PHYSMAP_SYNC | PHYSMAP_FLUSH | CODE_FLUSH, Ordering::AcqRel);
+        let pctrl = {
+            // SAFETY: the vCPU is not running and `&mut self` excludes other writers.
+            unsafe { PrivateCtrl::new(self.ctrl_ptr()) }
+        };
+        clear_lookups(pctrl);
+        true
+    }
+
     /// Tells the stub whether to single-step and whether software breakpoints are installed.
     pub fn set_debug_flags(&self, single_step: bool, breakpoints: bool) {
         let ps = self.priv_state();
-        ps.single_step.store(single_step as u32, Ordering::Release);
+        if single_step {
+            ps.debug_flags.fetch_or(DBG_HOST_STEP, Ordering::AcqRel);
+        } else {
+            ps.debug_flags.fetch_and(!DBG_HOST_STEP, Ordering::AcqRel);
+        }
         ps.debug_brk.store(breakpoints as u32, Ordering::Release);
     }
 
@@ -1628,6 +1674,7 @@ impl ExternalVcpu {
             || ps.ttbr1_el1 != state.ttbr1_el1
             || ps.cpacr_el1 != state.cpacr_el1
             || (ps.pstate & 0xF) != (state.pstate & 0xF);
+        let old_debug = ps.active_debug();
         ps.pstate = state.pstate;
         ps.sctlr_el1 = state.sctlr_el1;
         ps.tcr_el1 = state.tcr_el1;
@@ -1654,6 +1701,9 @@ impl ExternalVcpu {
         ps.cntkctl_el1 = state.cntkctl_el1;
         ps.mdscr_el1 = state.mdscr_el1;
         ps.oslk = ((state.oslsr_el1 >> 1) & 1) as u32;
+        ps.update_debug_flags();
+        // Watched pages must not stay mapped, and chains must not lead into a page with a breakpoint.
+        let needs_flush = needs_flush || ps.active_debug() != old_debug;
         if needs_flush {
             // The stub discards its lookup tables, chains and shadow mappings when it sees these bits; the host
             // clears its own lookup table directly below.
@@ -1720,6 +1770,8 @@ impl ExternalVcpu {
         ps.cntp_cval_el0 = 0;
         ps.cntvoff_el2 = 0;
         ps.oslk = 0;
+        ps.debug_regs = Default::default();
+        ps.update_debug_flags();
         ps.irq_pending.store(0, Ordering::Release);
         ps.host_stop.store(0, Ordering::Release);
         ps.pt_pool_used = HOST_PT_POOL_PAGES;
@@ -1838,9 +1890,10 @@ impl ExternalVcpu {
             // SAFETY: this vCPU is in an exit and its private lookup tables may be written by the host.
             unsafe { PrivateCtrl::new(self.ctrl_ptr()) }
         };
-        let single_step = self.priv_state().single_step.load(Ordering::Acquire) != 0;
+        // Single stepping and pages with breakpoints run one instruction at a time.
+        let one = self.priv_state().exit_arg[2] != 0;
         let translate = |this: &Self, pc, el, regs, smem, pctrl| {
-            if single_step {
+            if one {
                 this.translate_single_requested(pc, el, regs, smem)
             } else {
                 this.translate_requested(pc, el, regs, smem, pctrl)
@@ -2119,8 +2172,15 @@ impl ExternalVcpu {
                     return Ok(VmmExit::Brk { imm, pc });
                 }
                 ExitCmd::Debug => {
-                    let pc = self.priv_state().exit_arg[0];
-                    return Ok(VmmExit::Debug { pc });
+                    let [pc, kind, addr, start, lsc, is_store, ..] = self.priv_state().exit_arg;
+                    let watch = (kind == DEBUG_STOP_WATCHPOINT as u64).then_some(WatchStop {
+                        addr,
+                        start,
+                        load: lsc & 1 != 0,
+                        store: lsc & 2 != 0,
+                        is_store: is_store != 0,
+                    });
+                    return Ok(VmmExit::Debug { pc, watch });
                 }
                 ExitCmd::Panic => {
                     let ps = self.priv_state();

@@ -32,8 +32,9 @@ mod shared;
 pub use external::ExternalMachine;
 use jit_service::{JitService, PrivateCtrl, SharedMem, TransRegs, Translated, clear_lookups};
 use kvm::{Kvm, KvmExit, KvmRegs, KvmSegment, KvmUserspaceMemoryRegion, KvmXcr, KvmXcrs, Vcpu, Vm};
+pub use luigi_mmu::debug::{HostWatch, MAX_HOST_POINTS};
 pub use profile::ExitStats;
-pub use shared::{ExternalConfig, ExternalVcpu, ExternalVm, KickHandle, VcpuState, VmmExit};
+pub use shared::{ExternalConfig, ExternalVcpu, ExternalVm, KickHandle, VcpuState, VmmExit, WatchStop};
 
 /// The in-VM stub (`luigi-stub`) as an ELF64 x86-64 image, built by this crate's build script.
 pub static STUB_IMAGE: &[u8] = include_bytes!(env!("LUIGI_STUB_IMAGE"));
@@ -660,9 +661,9 @@ impl Machine {
                     self.stats.record(cmd, self.priv_state().exit_arg[0]);
                     match cmd {
                         ExitCmd::Translate => {
-                            let (pc, el) = {
+                            let (pc, el, one) = {
                                 let ps = self.priv_state();
-                                (ps.exit_arg[0], ps.exit_arg[1] as u8)
+                                (ps.exit_arg[0], ps.exit_arg[1] as u8, ps.exit_arg[2] != 0)
                             };
                             let regs = TransRegs::from_priv(self.priv_state());
                             let (status, val) = {
@@ -674,12 +675,19 @@ impl Machine {
                                 let smem = unsafe { SharedMem::new(self.ctrl_mem.as_ptr(), self.code_mem.as_ptr()) };
                                 // SAFETY: this vCPU is in an exit, so the host may write its lookup tables.
                                 let pctrl = unsafe { PrivateCtrl::new(self.ctrl_mem.as_ptr()) };
-                                let mut result = self.jit.translate(pc, el, &regs, smem, pctrl, &mem);
+                                let translate = |jit: &mut JitService| {
+                                    if one {
+                                        jit.translate_one(pc, el, &regs, smem, &mem)
+                                    } else {
+                                        jit.translate(pc, el, &regs, smem, pctrl, &mem)
+                                    }
+                                };
+                                let mut result = translate(&mut self.jit);
                                 if result == Translated::Full {
                                     // A single vCPU in an exit can flush and retry without stopping the world.
                                     self.jit.flush_all(smem);
                                     clear_lookups(pctrl);
-                                    result = self.jit.translate(pc, el, &regs, smem, pctrl, &mem);
+                                    result = translate(&mut self.jit);
                                 }
                                 match result {
                                     Translated::Ok(entry_va) => (TRANSLATE_OK, entry_va),

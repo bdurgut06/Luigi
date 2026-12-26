@@ -18,20 +18,7 @@ use luigi_testvec::arch_suite::{self, LIST_TESTS, Outcome, SELECT_PA, SuiteTest}
 use luigi_vmm::{Machine, MachineConfig, StopReason};
 
 /// Tests that fail on Luigi: name and reason.
-const KNOWN_GAPS: &[(&str, &str)] = &[
-    // Exceptions.
-    // System registers and instructions.
-    // Debug (issue #25).
-    (
-        "dbg.breakpoint_registers",
-        "breakpoint and watchpoint registers read 0, and there is only one of each",
-    ),
-    ("dbg.software_step", "MDSCR_EL1.SS has no effect"),
-    ("dbg.hardware_breakpoint", "not implemented"),
-    ("dbg.hardware_watchpoint", "not implemented"),
-    // Memory.
-    // Features that work although the ID registers do not advertise them.
-];
+const KNOWN_GAPS: &[(&str, &str)] = &[];
 
 const RAM_BASE: u64 = 0x4000_0000;
 /// Enough for the image, and for the addresses up to 0x4300_0000 + 64 KiB that the tests use as plain memory.

@@ -1,6 +1,7 @@
 //! Shared VM↔host exit protocol, context layout, fault metadata, trace ring, and system register IDs.
 
-use core::sync::atomic::{AtomicU32, AtomicU64};
+use crate::debug::{ActiveDebug, DBG_GUEST_STEP, DBG_HOST_STEP, DebugRegs, HostDebug, MDSCR_SS};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::el0::DcOps;
 use crate::walk::AlignChecks;
@@ -93,6 +94,8 @@ pub const PSTATE_I: u64 = 1 << 7;
 pub const PSTATE_A: u64 = 1 << 8;
 pub const PSTATE_D: u64 = 1 << 9;
 pub const PSTATE_IL: u64 = 1 << 20;
+/// Software step: the next instruction may run before the step exception is taken.
+pub const PSTATE_SS: u64 = 1 << 21;
 pub const PSTATE_DAIF_MASK: u64 = PSTATE_D | PSTATE_A | PSTATE_I | PSTATE_F;
 pub const PSTATE_PAN: u64 = 1 << 22;
 pub const PSTATE_V: u64 = 1 << 28;
@@ -356,6 +359,10 @@ pub const fn block_pa_key(
 /// in use and so is not accessible as a system register.
 pub const BLOCK_KEY_SP_EL0: u64 = 1 << 49;
 
+/// Added to the [`block_pa_key`] of a block for a vCPU with breakpoints at its Exception level. These blocks are never
+/// chained, so that execution cannot run into a page with a breakpoint.
+pub const BLOCK_KEY_DEBUG: u64 = 1 << 50;
+
 /// The PC that identifies a translation next to its [`block_pa_key`]. EL0 translations are relocatable: every
 /// virtual address that maps the same physical page shares them, so only the offset in the page counts.
 #[inline]
@@ -464,6 +471,27 @@ pub struct PlainSysRegs {
 /// Offset of [`PlainSysRegs`] in the context block.
 pub const CTX_OFF_SYS: usize = 896;
 
+/// A stop for the host's debugger. All 0 for a single step.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DebugStop {
+    /// `DEBUG_STOP_*`.
+    pub kind: u32,
+    /// Watchpoint: bit 0, it watches loads; bit 1, stores.
+    pub lsc: u8,
+    /// Watchpoint: the access that hit it was a store.
+    pub is_store: u8,
+    pub _pad: [u8; 2],
+    /// Watchpoint: an address that the access and the watched range share.
+    pub addr: u64,
+    /// Watchpoint: where the watched range starts.
+    pub watch_start: u64,
+}
+
+pub const DEBUG_STOP_STEP: u32 = 0;
+pub const DEBUG_STOP_BREAKPOINT: u32 = 1;
+pub const DEBUG_STOP_WATCHPOINT: u32 = 2;
+
 /// Supervisor-only (`U=0`) per-vCPU private state living at [`crate::views::PRIV_VA`].
 ///
 /// Ring-3 EL0 translated code cannot read or write this struct.
@@ -498,7 +526,9 @@ pub struct VcpuPrivState {
     pub physmap_dirty: AtomicU32,
     /// `OSLAR_EL1.OSLK` latch bit.
     pub oslk: u32,
-    pub _cfg_pad: [u8; 6],
+    /// The instruction that software step ran last was a load-exclusive (`ESR_EL1.EX` of the step exception).
+    pub stepped_load_excl: u8,
+    pub _cfg_pad: [u8; 5],
 
     // ---- Saved ring-0 RSP while running ring-3 EL0 code ----
     pub el0_saved_rsp: u64,
@@ -514,8 +544,9 @@ pub struct VcpuPrivState {
     pub irq_pending: AtomicU32,
     /// Set by host to break out of WFI or interrupt guest execution.
     pub host_stop: AtomicU32,
-    /// Non-zero while the host asks for one guest instruction at a time (GDB single step).
-    pub single_step: AtomicU32,
+    /// `debug::DBG_*` bits: what of debugging is on. The host sets `DBG_HOST_STEP`, and
+    /// [`VcpuPrivState::update_debug_flags`] derives the others from the registers.
+    pub debug_flags: AtomicU32,
     /// Non-zero while software breakpoints are installed: forward `BRK` to the host, which decides whether it is a
     /// debugger breakpoint or a guest exception.
     pub debug_brk: AtomicU32,
@@ -539,6 +570,10 @@ pub struct VcpuPrivState {
     pub amair_el1: u64,
     pub csselr_el1: u64,
     pub mdscr_el1: u64,
+    pub debug_regs: DebugRegs,
+    pub host_debug: HostDebug,
+    /// Why the next `ExitCmd::Debug` stops.
+    pub debug_stop: DebugStop,
     pub cntfrq_el0: u64,
     pub cntkctl_el1: u64,
     pub cntvoff_el2: u64,
@@ -583,6 +618,21 @@ const _: () = {
 };
 
 impl VcpuPrivState {
+    /// The breakpoints and watchpoints that can currently match.
+    pub fn active_debug(&self) -> ActiveDebug {
+        ActiveDebug::new(&self.debug_regs, self.mdscr_el1, self.oslk != 0)
+    }
+
+    /// Recomputes `debug_flags` after `MDSCR_EL1`, the OS lock or a breakpoint or watchpoint register changed.
+    pub fn update_debug_flags(&self) {
+        let mut flags = self.debug_flags.load(Ordering::Relaxed) & DBG_HOST_STEP;
+        flags |= self.active_debug().flags() | self.host_debug.flags();
+        if self.mdscr_el1 & MDSCR_SS != 0 && self.oslk == 0 {
+            flags |= DBG_GUEST_STEP;
+        }
+        self.debug_flags.store(flags, Ordering::Release);
+    }
+
     /// Returns true if `[pa, pa + size)` lies completely inside a registered guest RAM region.
     #[inline]
     pub fn is_ram(&self, pa: u64, size: u64) -> bool {
@@ -720,7 +770,8 @@ pub mod sysreg {
     pub const CNTV_CTL_EL0: u16 = enc(3, 3, 14, 3, 1);
     pub const CNTV_CVAL_EL0: u16 = enc(3, 3, 14, 3, 2);
 
-    // Debug registers. `MDSCR_EL1` has no effect except `TDCC`; the others read 0 / ignore writes.
+    // Debug registers. Those of breakpoints and watchpoints are in `crate::debug`; the rest not listed here read 0 and
+    // ignore writes.
     pub const MDCCSR_EL0: u16 = enc(2, 3, 0, 1, 0);
     pub const DBGDTR_EL0: u16 = enc(2, 3, 0, 4, 0);
     /// `DBGDTRRX_EL0` when read, `DBGDTRTX_EL0` when written.
@@ -751,8 +802,9 @@ pub mod sysreg {
     pub const VAL_ID_AA64ISAR0: u64 = 0x0000_1000_0021_1120;
     /// `ID_AA64ISAR1_EL1`: LRCPC=1 (bits 23:20; FEAT_LRCPC `LDAPR`).
     pub const VAL_ID_AA64ISAR1: u64 = 1u64 << 20;
-    /// `ID_AA64DFR0_EL1`: DebugVer=6 (ARMv8.0 debug), PMUVer=0 (none).
-    pub const VAL_ID_AA64DFR0: u64 = 0x0000_0000_0000_0006;
+    /// `ID_AA64DFR0_EL1`: DebugVer=6 (ARMv8.0 debug), PMUVer=0 (none), BRPs=5 (6 breakpoints), WRPs=3 (4
+    /// watchpoints), CTX_CMPs=0 (one context-aware breakpoint, the minimum).
+    pub const VAL_ID_AA64DFR0: u64 = 0x0000_0000_0030_5006;
     /// `ID_AA64MMFR0_EL1`: PARange=48bit(5), ASIDBits=8bit(0), TGran64=0xF, TGran16=0x0, TGran4=0 (supported).
     pub const VAL_ID_AA64MMFR0: u64 = 0x0000_0000_0F00_0005;
     /// `ID_AA64MMFR1_EL1`: PAN=1 (bits 23:20 = 1), HAFDBS=0.
