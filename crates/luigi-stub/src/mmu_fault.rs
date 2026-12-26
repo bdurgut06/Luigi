@@ -389,7 +389,8 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
             // SAFETY: the shadow state is private to this vCPU and the stub runs with IF=0.
             let shadow = unsafe { shadow::get() };
             let (root, pcid) = shadow.active_root(false, 1, 0, 0, 0);
-            shadow.map_leaf(root, va, gpa, !ro, false, false, false, 4096);
+            // Without translation EL0 may use every address too, and it shares this root with EL1.
+            shadow.map_leaf(root, va, gpa, !ro, true, false, false, 4096);
             shadow.load_cr3(root, pcid);
             return; // Retry the faulting instruction natively!
         }

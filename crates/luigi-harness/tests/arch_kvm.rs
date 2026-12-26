@@ -65,10 +65,6 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
     ("dbg.hardware_breakpoint", "not implemented"),
     ("dbg.hardware_watchpoint", "not implemented"),
     // Memory.
-    (
-        "mem.el0_with_mmu_off",
-        "a load or store at EL0 with the MMU off never ends",
-    ),
     ("mmu.address_size_fault", "TCR_EL1.IPS is ignored"),
     (
         "mmu.par_el1_res1_and_device",
