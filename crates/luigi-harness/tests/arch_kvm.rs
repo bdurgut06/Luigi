@@ -20,24 +20,6 @@ use luigi_vmm::{Machine, MachineConfig, StopReason};
 /// Tests that fail on Luigi: name and reason.
 const KNOWN_GAPS: &[(&str, &str)] = &[
     // Exceptions.
-    (
-        "exc.hlt_undefined",
-        "HLT always stops the VM; without halting debug it is UNDEFINED",
-    ),
-    (
-        "exc.hlt_undefined_el0",
-        "the same from EL0, so any guest process can power off the VM",
-    ),
-    (
-        "exc.illegal_return_reserved_mode",
-        "ERET to a mode that does not exist goes to EL1h; PSTATE.IL is not modelled",
-    ),
-    ("exc.illegal_return_to_higher_el", "PSTATE.IL is not modelled"),
-    ("exc.illegal_state_from_spsr", "PSTATE.IL is not modelled"),
-    (
-        "exc.pc_alignment",
-        "reported as an Instruction Abort instead of a PC alignment fault",
-    ),
     ("exc.sp_alignment_el1", "SCTLR_EL1.SA has no effect (issue #27)"),
     ("exc.sp_alignment_el0", "SCTLR_EL1.SA0 has no effect (issue #27)"),
     // System registers and instructions.

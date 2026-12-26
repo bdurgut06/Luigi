@@ -97,6 +97,7 @@ pub enum LuigiExitKind {
     Shutdown = 5,
     Kick = 6,
     Brk = 7,
+    /// Reserved and never returned: `HLT` is UNDEFINED in the guest.
     Hlt = 8,
     Error = 9,
     Debug = 10,
@@ -697,12 +698,6 @@ pub unsafe extern "C" fn luigi_vcpu_run(vcpu: *mut LuigiVcpu, out_exit: *mut Lui
             },
             VmmExit::Brk { imm, pc } => LuigiExit {
                 kind: LuigiExitKind::Brk,
-                addr_or_reg: imm as u64,
-                pc,
-                ..LuigiExit::default()
-            },
-            VmmExit::Hlt { imm, pc } => LuigiExit {
-                kind: LuigiExitKind::Hlt,
                 addr_or_reg: imm as u64,
                 pc,
                 ..LuigiExit::default()

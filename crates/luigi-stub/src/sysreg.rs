@@ -5,14 +5,18 @@ use luigi_helpers::flags::{pack_nzcv, unpack_nzcv};
 use luigi_mmu::el0::{DcOps, El0Access, el0_access, sysreg_trap_esr};
 use luigi_mmu::proto::{
     CTX_OFF_SYS, ESR_UNDEF, ExitCmd, PSTATE_D, PSTATE_DAIF_MASK, PSTATE_EL0T, PSTATE_EL1H, PSTATE_EL1T, PSTATE_F,
-    PSTATE_I, PSTATE_M_MASK, PSTATE_NZCV_MASK, PSTATE_PAN, PlainSysRegs, SHOOTDOWN_ALL, SHOOTDOWN_ASID, SHOOTDOWN_CODE,
-    SHOOTDOWN_VA, TRACE_EXCEPTION, TRACE_SYSREG, TRACE_TLBI, TraceEvent, VcpuPrivState, sysreg,
+    PSTATE_I, PSTATE_IL, PSTATE_M_AARCH32, PSTATE_M_MASK, PSTATE_NZCV_MASK, PSTATE_PAN, PlainSysRegs, SHOOTDOWN_ALL,
+    SHOOTDOWN_ASID, SHOOTDOWN_CODE, SHOOTDOWN_VA, TRACE_EXCEPTION, TRACE_SYSREG, TRACE_TLBI, TraceEvent, VcpuPrivState,
+    sysreg,
 };
 use luigi_mmu::views::pa_to_physmap;
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, SCTLR_M, SCTLR_SPAN, TCR_A1, par_el1, walk};
 
 use crate::arch::{host_exit, rdtsc};
 use crate::shadow::{self, PhysmapReader};
+
+/// The `SPSR_EL1` bits that this CPU has in `PSTATE`.
+const PSTATE_IMPLEMENTED: u64 = PSTATE_NZCV_MASK | PSTATE_PAN | PSTATE_IL | PSTATE_DAIF_MASK | PSTATE_M_MASK;
 
 /// The system registers that translated code accesses itself.
 #[inline]
@@ -235,6 +239,13 @@ pub fn take_insn_abort(priv_state: &mut VcpuPrivState, pc: u64, el: u8, fsc: u64
     take_exception(priv_state, off, esr, pc);
 }
 
+/// Takes a PC alignment fault for the misaligned `pc`.
+pub fn take_pc_alignment(priv_state: &mut VcpuPrivState, pc: u64) {
+    plain(priv_state).far_el1 = pc;
+    let off = sync_vec_offset(priv_state);
+    take_exception(priv_state, off, (0x22 << 26) | (1 << 25), pc);
+}
+
 /// Takes an Undefined Instruction exception on the instruction at `pc`.
 pub fn take_undef(priv_state: &mut VcpuPrivState, pc: u64) {
     let off = sync_vec_offset(priv_state);
@@ -265,10 +276,11 @@ pub fn handle_eret(priv_state: &mut VcpuPrivState, pc: u64) {
     clear_excl(priv_state);
     let old_pan = (priv_state.pstate & PSTATE_PAN) != 0;
     let spsr = plain(priv_state).spsr_el1;
-    let target_mode = spsr & PSTATE_M_MASK;
-    priv_state.pstate = match target_mode {
-        PSTATE_EL0T | PSTATE_EL1T | PSTATE_EL1H => spsr,
-        _ => (spsr & !PSTATE_M_MASK) | PSTATE_EL1H,
+    // M[4] selects AArch32, which does not exist here.
+    priv_state.pstate = match spsr & (PSTATE_M_MASK | PSTATE_M_AARCH32) {
+        PSTATE_EL0T | PSTATE_EL1T | PSTATE_EL1H => spsr & PSTATE_IMPLEMENTED,
+        // An illegal return keeps the Exception level and stack pointer selection, and sets `PSTATE.IL`.
+        _ => (priv_state.pstate & PSTATE_M_MASK) | (spsr & PSTATE_IMPLEMENTED & !PSTATE_M_MASK) | PSTATE_IL,
     };
     priv_state.active_el = current_el(priv_state);
     let new_pan = (priv_state.pstate & PSTATE_PAN) != 0;
@@ -281,7 +293,15 @@ pub fn handle_eret(priv_state: &mut VcpuPrivState, pc: u64) {
     }
     load_active_sp(priv_state);
     sync_nzcv_to_ctx(priv_state);
-    set_pc(priv_state, plain(priv_state).elr_el1);
+    let target = plain(priv_state).elr_el1;
+    set_pc(priv_state, target);
+    // With `PSTATE.IL` set, the first instruction faults. Raising that here keeps the test off the dispatch path. A
+    // misaligned PC has priority and `resolve_block` reports it. (A fetch abort on `target` should have priority too,
+    // but is only seen if the handler returns there.)
+    if priv_state.pstate & PSTATE_IL != 0 && target.is_multiple_of(4) {
+        let off = sync_vec_offset(priv_state);
+        take_exception(priv_state, off, (0x0E << 26) | (1 << 25), target);
+    }
 }
 
 /// Checks an access to `reg` (see [`el0_access`]) from the current EL. If EL0 may not do it, takes the exception and

@@ -121,10 +121,6 @@ pub enum StopReason {
         imm: u16,
         pc: u64,
     },
-    Hlt {
-        imm: u16,
-        pc: u64,
-    },
     /// An exception could not be delivered: fetching its vector aborted to that same vector.
     Undeliverable {
         pc: u64,
@@ -650,7 +646,7 @@ impl Machine {
         std::mem::take(&mut self.trace_log)
     }
 
-    /// Runs the VM until it stops (`Stop`, `Brk`, `Hlt`), panics, or encounters an unexpected KVM exit.
+    /// Runs the VM until it stops (`Stop`, `Brk`), panics, or encounters an unexpected KVM exit.
     pub fn run(&mut self, devices: &mut dyn DeviceHandler) -> Result<StopReason, VmmError> {
         loop {
             match self.vcpu.run()? {
@@ -782,13 +778,6 @@ impl Machine {
                         ExitCmd::Debug => {
                             let pc = self.priv_state().exit_arg[0];
                             return Ok(StopReason::Debug { pc });
-                        }
-                        ExitCmd::Hlt => {
-                            let ps = self.priv_state();
-                            return Ok(StopReason::Hlt {
-                                imm: ps.exit_arg[0] as u16,
-                                pc: ps.exit_arg[1],
-                            });
                         }
                         ExitCmd::Wfi => {
                             let (wait_ns, timer_mask) = {

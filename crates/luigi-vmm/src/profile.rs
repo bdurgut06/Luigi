@@ -656,13 +656,12 @@ impl ExitStats {
     }
 }
 
-const ALL_EXIT_CMDS: [ExitCmd; 16] = [
+const ALL_EXIT_CMDS: [ExitCmd; 15] = [
     ExitCmd::Translate,
     ExitCmd::Mmio,
     ExitCmd::Hvc,
     ExitCmd::Smc,
     ExitCmd::Brk,
-    ExitCmd::Hlt,
     ExitCmd::Wfi,
     ExitCmd::SysReg,
     ExitCmd::Invalidate,
@@ -682,7 +681,6 @@ fn exit_cmd_name(cmd: ExitCmd) -> &'static str {
         ExitCmd::Hvc => "Hvc",
         ExitCmd::Smc => "Smc",
         ExitCmd::Brk => "Brk",
-        ExitCmd::Hlt => "Hlt",
         ExitCmd::Wfi => "Wfi",
         ExitCmd::SysReg => "SysReg",
         ExitCmd::Invalidate => "Invalidate",

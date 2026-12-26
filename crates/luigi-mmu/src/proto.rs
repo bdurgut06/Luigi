@@ -25,8 +25,6 @@ pub enum ExitCmd {
     Smc = 4,
     /// `BRK #imm` (when `trap_brk_to_host != 0`).
     Brk = 5,
-    /// `HLT #imm`.
-    Hlt = 6,
     /// `WFI` / `WFE`: `arg[0]` = deadline in ns (`u64::MAX` if no timer armed).
     Wfi = 7,
     /// Forwarded system register access (e.g., GIC `ICC_*`):
@@ -62,7 +60,6 @@ impl ExitCmd {
             3 => Some(ExitCmd::Hvc),
             4 => Some(ExitCmd::Smc),
             5 => Some(ExitCmd::Brk),
-            6 => Some(ExitCmd::Hlt),
             7 => Some(ExitCmd::Wfi),
             8 => Some(ExitCmd::SysReg),
             9 => Some(ExitCmd::Invalidate),
@@ -86,6 +83,7 @@ pub const FEAT_SMEP: u64 = 1 << 3;
 
 /// `PSTATE` bit definitions (ARMv8-A SPSR_EL1 layout).
 pub const PSTATE_M_MASK: u64 = 0xF;
+pub const PSTATE_M_AARCH32: u64 = 1 << 4;
 pub const PSTATE_EL0T: u64 = 0b0000;
 pub const PSTATE_EL1T: u64 = 0b0100;
 pub const PSTATE_EL1H: u64 = 0b0101;
@@ -93,6 +91,7 @@ pub const PSTATE_F: u64 = 1 << 6;
 pub const PSTATE_I: u64 = 1 << 7;
 pub const PSTATE_A: u64 = 1 << 8;
 pub const PSTATE_D: u64 = 1 << 9;
+pub const PSTATE_IL: u64 = 1 << 20;
 pub const PSTATE_DAIF_MASK: u64 = PSTATE_D | PSTATE_A | PSTATE_I | PSTATE_F;
 pub const PSTATE_PAN: u64 = 1 << 22;
 pub const PSTATE_V: u64 = 1 << 28;

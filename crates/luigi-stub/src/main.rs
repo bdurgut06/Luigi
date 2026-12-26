@@ -58,7 +58,6 @@ const EXC_SVC: u32 = 0;
 const EXC_HVC: u32 = 1;
 const EXC_SMC: u32 = 2;
 const EXC_BRK: u32 = 3;
-const EXC_HLT: u32 = 4;
 const EXC_UNDEF: u32 = 5;
 const EXC_WFI: u32 = 6;
 const EXC_INSN_ABORT: u32 = 7;
@@ -157,7 +156,8 @@ fn lookup_pc(lookup_va: u64, pc: u64) -> Option<u64> {
 
 /// Looks up `pc`, requesting a translation from the host JIT on miss.
 ///
-/// Returns `Some(code_va)` to execute, or `None` if an Instruction Abort was injected (caller should re-loop).
+/// Returns `Some(code_va)` to execute, or `None` if the caller should re-loop: `aborted` tells whether an exception for
+/// the fetch was injected.
 fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8, skip_cache: bool, aborted: &mut bool) -> Option<u64> {
     if !skip_cache {
         let lookup_va = if el == 0 { ps.el0_lookup_va } else { ps.el1_lookup_va };
@@ -166,9 +166,16 @@ fn resolve_block(ps: &mut VcpuPrivState, pc: u64, el: u8, skip_cache: bool, abor
         }
     }
 
+    // Checked after the lookup, which never hits a misaligned PC, so that hits do not pay for it.
+    if !pc.is_multiple_of(4) {
+        sysreg::take_pc_alignment(ps, pc);
+        *aborted = true;
+        return None;
+    }
+
     // Before exiting, try the shared block map. The walk runs on every hit so execute-permission checks
     // (P-1) are still enforced against the current page tables, exactly as the host translate path does.
-    if !skip_cache && pc.is_multiple_of(4) {
+    if !skip_cache {
         let cfg = MmuConfig {
             sctlr: ps.sctlr_el1,
             tcr: ps.tcr_el1,
@@ -514,11 +521,6 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                         let off = sysreg::sync_vec_offset(ps);
                         sysreg::take_exception(ps, off, esr, exit_pc);
                     }
-                }
-                EXC_HLT => {
-                    ps.exit_arg[0] = imm as u64;
-                    ps.exit_arg[1] = exit_pc;
-                    arch::host_exit(ps, ExitCmd::Hlt);
                 }
                 EXC_UNDEF => sysreg::take_undef(ps, exit_pc),
                 EXC_WFI => {

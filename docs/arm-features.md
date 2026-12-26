@@ -109,11 +109,9 @@ starts to work, so an entry disappears together with the bug.
 | `KNOWN_GAPS` in `crates/luigi-testvec/src/features.rs` | Instructions with wrong results; empty |
 | `RUNS_BUT_UNDEFINED` in the same file | Encodings that Luigi runs but must not; empty |
 
-On 2026-12-26, 32 of the 113 tests in the architecture suite are gaps. The ones that matter most:
+On 2026-12-26, 26 of the 113 tests in the architecture suite are gaps. The ones that matter most:
 
-- `HLT` powers off the VM instead of being UNDEFINED, **also from EL0**: any process in the guest can do it.
 - EL0 code with the MMU off hangs at its first load or store.
-- `PSTATE.IL` is not modelled, so an illegal exception return goes to EL1 without an error.
 - Unaligned exclusives, `LDAR` and `STLR` do not fault.
 - Software step, breakpoints and watchpoints do nothing (issue #25), and there is no event register for `WFE` (issue #26).
 
