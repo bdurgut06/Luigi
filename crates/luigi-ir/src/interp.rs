@@ -257,6 +257,8 @@ fn step(region: &Region, v: Value, vals: &mut [u128], state: &mut GuestState, me
             state.excl_size = size;
             return Step::Next;
         }
+        // Only `WFE` reads the event register, and it leaves the interpreter; losing an event is not observable here.
+        Inst::Sev => return Step::Next,
         Inst::Clrex => {
             state.excl_addr = u64::MAX;
             return Step::Next;

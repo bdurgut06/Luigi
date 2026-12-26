@@ -1610,6 +1610,8 @@ impl ExternalVcpu {
         ctx.vregs = state.vregs;
         ctx.fpcr = state.fpcr;
         ctx.fpsr = state.fpsr;
+        // Not part of the saved state. A restored guest may have sent an event that it has not consumed yet.
+        ctx.event = 1;
         ctx.sys[PlainSysReg::SpEl0 as usize] = state.sp_el0;
         ctx.sys[PlainSysReg::TpidrEl0 as usize] = state.tpidr_el0;
         ctx.sys[PlainSysReg::TpidrroEl0 as usize] = state.tpidrro_el0;
@@ -1678,6 +1680,7 @@ impl ExternalVcpu {
         ctx.pc = 0;
         ctx.set_nzcv(0);
         ctx.clear_stop();
+        ctx.event = 1;
         ctx.exit_reason = 0;
         ctx.exit_imm = 0;
         ctx.vregs = [[0; 2]; 32];

@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use luigi_helpers as _;
 use luigi_helpers::flags::{pack_nzcv, unpack_nzcv};
-use luigi_mmu::el0::{DcOps, SCTLR_NTWE, SCTLR_NTWI, wfx_trap_esr};
+use luigi_mmu::el0::{CNTKCTL_EVNTEN, DcOps, SCTLR_NTWE, SCTLR_NTWI, wfx_trap_esr};
 use luigi_mmu::proto::{
     BlockMapEntry, CALL_RESUME, CALL_UNDEF, ExitCmd, PANIC_BUF_SIZE, PSTATE_F, PSTATE_I, SharedState, TRACE_TRANSLATE,
     TRANSLATE_INSN_ABORT, TRANSLATE_OK, TRANSLATE_RETRY, TraceEvent, VcpuPrivState, block_key_pc, block_map_index,
@@ -33,6 +33,7 @@ mod trap;
 const CTX_PC: u64 = 256;
 pub(crate) const CTX_PENDING: u64 = 268;
 pub(crate) const CTX_DSB_WAIT: u64 = 269;
+pub(crate) const CTX_EVENT: u64 = 270;
 const CTX_EXIT_REASON: u64 = 272;
 const CTX_EXIT_IMM: u64 = 276;
 const CTX_CHAIN_SITE: u64 = 280;
@@ -524,11 +525,21 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                 }
                 EXC_UNDEF => sysreg::take_undef(ps, exit_pc),
                 EXC_WFI => {
-                    if imm == 2 && crate::shared().nr_vcpus.load(Ordering::Acquire) > 1 {
-                        // `WFE`: Luigi does not model events, so do not sleep like `WFI`.
-                        ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
-                        arch::pause();
-                        continue;
+                    let wfe = imm == 2;
+                    if wfe {
+                        // With several vCPUs events are not modelled and `WFE` only pauses (docs/smp.md section 5).
+                        let smp = crate::shared().nr_vcpus.load(Ordering::Acquire) > 1;
+                        let event = !smp && ctx_read_u8(ctx, CTX_EVENT) != 0;
+                        // With the event stream enabled, the next event is at most one period away, and waking early
+                        // is allowed, so pause instead of sleeping.
+                        if smp || event || ps.cntkctl_el1 & CNTKCTL_EVNTEN != 0 {
+                            ctx_write_u8(ctx, CTX_EVENT, 0);
+                            ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
+                            if !event {
+                                arch::pause();
+                            }
+                            continue;
+                        }
                     }
                     let irq_word = ps.irq_pending.load(Ordering::Acquire);
                     let external = (irq_word & 3) != 0;
@@ -536,7 +547,6 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
                     let timer_pending = (sysreg::timer_ppi_mask(ps) & timer_en) != 0;
                     // Step over the instruction first: the host may read or replace the state while the vCPU waits.
                     ctx_write_u64(ctx, CTX_PC, exit_pc.wrapping_add(4));
-                    let wfe = imm == 2;
                     let no_trap = if wfe { SCTLR_NTWE } else { SCTLR_NTWI };
                     if external || timer_pending {
                         // There is something to wake up for already.

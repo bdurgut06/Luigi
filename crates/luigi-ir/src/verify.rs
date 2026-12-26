@@ -301,7 +301,7 @@ fn check_types(r: &Region, v: Value) -> Result<(), String> {
             }
             expect_result(None)
         }
-        Inst::Clrex => expect_result(None),
+        Inst::Clrex | Inst::Sev => expect_result(None),
         Inst::StoreExcl {
             addr,
             val_lo,

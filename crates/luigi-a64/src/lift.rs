@@ -427,6 +427,9 @@ impl Lifter {
                     self.b.exit_exception(ExceptionKind::Wfi, pc, op as u32);
                     return Flow::End;
                 }
+                if matches!(op, 4 | 5) {
+                    self.b.sev();
+                }
             }
             Insn::Barrier { op, crm } => match op {
                 BarrierOp::Clrex => self.b.clrex(),

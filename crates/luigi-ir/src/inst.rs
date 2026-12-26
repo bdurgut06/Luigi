@@ -18,6 +18,7 @@ macro_rules! visit_args {
             | Inst::GetFpsr
             | Inst::GetCasOld { .. }
             | Inst::Clrex
+            | Inst::Sev
             | Inst::Fence { .. }
             | Inst::Br { .. }
             | Inst::ExitDirect { .. }
@@ -201,6 +202,8 @@ pub enum Inst {
     },
     /// Clears the exclusive monitor (`excl_addr = u64::MAX`).
     Clrex,
+    /// `SEV`/`SEVL`: sets the vCPU's event register, which `WFE` consumes.
+    Sev,
     /// Store-exclusive (`STXR*`/`STLXR*`/`STXP`/`STLXP`): returns `i32` (0 = success, 1 = fail).
     StoreExcl {
         addr: Value,
@@ -398,6 +401,7 @@ impl Inst {
                 | Inst::CallHelper { .. }
                 | Inst::SetExcl { .. }
                 | Inst::Clrex
+                | Inst::Sev
                 | Inst::StoreExcl { .. }
                 | Inst::AtomicRmw { .. }
                 | Inst::CmpXchg { .. }
@@ -466,6 +470,7 @@ impl Inst {
             Inst::CallHelper { .. } => "call_helper",
             Inst::SetExcl { .. } => "set_excl",
             Inst::Clrex => "clrex",
+            Inst::Sev => "sev",
             Inst::StoreExcl { .. } => "store_excl",
             Inst::AtomicRmw { .. } => "atomic_rmw",
             Inst::CmpXchg { .. } => "cmpxchg",

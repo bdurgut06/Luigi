@@ -495,6 +495,10 @@ fn parse_inst(body: &str, values: &HashMap<&str, Value>, blocks: &HashMap<&str, 
                 size: num_u8(ops[3])?,
             }
         }
+        "sev" => {
+            want(0)?;
+            Inst::Sev
+        }
         "clrex" => {
             want(0)?;
             Inst::Clrex

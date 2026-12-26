@@ -274,6 +274,8 @@ pub fn handle_eret(priv_state: &mut VcpuPrivState, pc: u64) {
     }
     save_active_sp(priv_state);
     clear_excl(priv_state);
+    // An exception return is a `WFE` wake-up event.
+    crate::ctx_write_u8(priv_state.ctx_va, crate::CTX_EVENT, 1);
     let old_pan = (priv_state.pstate & PSTATE_PAN) != 0;
     let spsr = plain(priv_state).spsr_el1;
     // M[4] selects AArch32, which does not exist here.

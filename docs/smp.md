@@ -118,5 +118,11 @@ several, they go through the lookup table, which is private and can be cleared w
 
 ## 5. WFE
 
-Luigi does not model events, so `WFE` with several vCPUs is a `PAUSE` and continues. Treating it as `WFI` would make
-spinlocks sleep until the next interrupt. With a single vCPU it stays a `WFI`.
+With several vCPUs Luigi does not model events, so `WFE` is a `PAUSE` and continues. Treating it as `WFI` would make
+spinlocks sleep until the next interrupt.
+
+With a single vCPU there is an event register, one byte of the context block. `SEV` and `SEVL` set it with an inline
+store, and so does exception return. It starts set after a reset or a restore of the state, because a spurious wakeup is
+allowed and a missed event is not. `WFE` consumes a set register and continues (without the `SCTLR_EL1.nTWE` trap at
+EL0). With the register clear, `WFE` is a `PAUSE` if the event stream is enabled (`CNTKCTL_EL1.EVNTEN`); otherwise it
+waits like `WFI`.
