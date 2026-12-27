@@ -1,7 +1,7 @@
 //! The inline software-TLB lookup for `LDTR`/`STTR` must compare all 64 bits of the tag.
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
-use luigi_x86::{Config, MemMode, compile};
+use luigi_x86::{Config, MemMode, abi, compile};
 
 const LOAD: &str = "region 0x40000000
 b0:
@@ -78,4 +78,26 @@ fn only_low_half_kernel_code_uses_it_for_plain_accesses() {
         "valid, privileged, read"
     );
     assert_eq!(tag_bits_of_plain_load(0xFFFF_8000_0000_0000), None);
+}
+
+/// If translated code and the stub disagreed about the entry of a page, every access would still work, but miss.
+#[test]
+fn loads_and_stores_use_their_own_entries() {
+    let entries = abi::SOFT_TLB_ENTRIES as u64;
+    for (text, flip) in [(LOAD, None), (STORE, Some(entries / 2))] {
+        let region = luigi_ir::text::parse(text).expect("parse region");
+        let cfg = Config {
+            mem_mode: MemMode::KernelView,
+            ..Config::default()
+        };
+        let code = compile(&region, &cfg).expect("compile").code;
+        let immediate = |mnemonic| {
+            Decoder::with_ip(64, &code, 0, DecoderOptions::NONE)
+                .into_iter()
+                .find(|i| i.mnemonic() == mnemonic && i.op0_register() == Register::ECX)
+                .map(|i| i.immediate(1))
+        };
+        assert_eq!(immediate(Mnemonic::And), Some(entries - 1));
+        assert_eq!(immediate(Mnemonic::Xor), flip);
+    }
 }

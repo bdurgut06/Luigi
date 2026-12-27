@@ -7,7 +7,8 @@ use luigi_mmu::proto::{
     ExitCmd, FAULT_ATOMIC_CMPXCHG, FAULT_ATOMIC_CMPXCHG_SET_ZF, FAULT_ATOMIC_CMPXCHG8B, FAULT_ATOMIC_CMPXCHG16B,
     FAULT_ATOMIC_LOAD, FAULT_ATOMIC_NONE, FAULT_ATOMIC_XADD, FAULT_ATOMIC_XCHG, FAULT_IMM, FAULT_NO_REG,
     FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_SEXT32, FAULT_SP_CHECK, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE,
-    FAULT_ZVA_CHECK, PSTATE_PAN, SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent, VcpuPrivState, soft_tlb_tag,
+    FAULT_ZVA_CHECK, PSTATE_PAN, SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent, VcpuPrivState, soft_tlb_index,
+    soft_tlb_tag,
 };
 use luigi_mmu::views::{
     CODE_EL0_VA_BASE, CTRL_FAULT_HALF_SIZE, in_window, kernel_va_to_x86, pa_to_physmap, user_va_is_direct,
@@ -341,11 +342,11 @@ fn emulate_slow_access(
         let cacheable =
             !device && (unpriv || !walk_res.perms.el0_accessible) && !debug::page_watched(priv_state, watch_el, va);
         if fill_soft_tlb && cacheable && (if is_write { is_writable_ram } else { is_any_ram }) {
-            let idx = ((va >> 12) & 0xFF) as usize;
+            let idx = soft_tlb_index(va, is_write);
             let table = priv_state.soft_tlb_va as *mut SoftTlbEntry;
             let tag = soft_tlb_tag(va, is_write, unpriv);
             let host_page = pa_to_physmap(walk_res.pa & !0xFFF);
-            // SAFETY: `idx < 256` inside the dedicated 4 KiB `CTRL_OFF_SOFT_TLB` page.
+            // SAFETY: `idx < SOFT_TLB_ENTRIES`, the size of the dedicated `CTRL_OFF_SOFT_TLB` area.
             unsafe { table.add(idx).write(SoftTlbEntry { tag, host_page }) };
         }
 

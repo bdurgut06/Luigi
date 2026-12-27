@@ -886,7 +886,7 @@ impl luigi_mmu::PhysReader for PhysmapReader<'_> {
 
 /// Invalidates all entries in the `LDTR`/`STTR` software TLB.
 pub fn clear_soft_tlb(soft_tlb_va: u64) {
-    // SAFETY: `soft_tlb_va` is a dedicated 4 KiB page (`CTRL_OFF_SOFT_TLB`).
+    // SAFETY: `soft_tlb_va` is the dedicated area at `CTRL_OFF_SOFT_TLB`, of this size.
     unsafe { core::ptr::write_bytes(soft_tlb_va as *mut u8, 0, luigi_mmu::views::CTRL_SOFT_TLB_SIZE) };
 }
 

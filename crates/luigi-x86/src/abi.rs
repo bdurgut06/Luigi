@@ -102,6 +102,9 @@ pub const FRAME_SLOTS: usize = 256;
 /// Number of lookup-table entries (a power of two). Index: `(pc >> 2) & (LOOKUP_ENTRIES - 1)`.
 pub const LOOKUP_ENTRIES: usize = 1 << 15;
 
+/// Entries of the software TLB, 16 bytes each; the same as `luigi_mmu::proto::SOFT_TLB_ENTRIES`.
+pub const SOFT_TLB_ENTRIES: usize = 1024;
+
 /// One lookup-table entry: a guest PC and the host address of its translation. Empty entries hold
 /// [`EMPTY_PC`], which no guest PC can equal (it is not 4-byte aligned).
 #[repr(C)]

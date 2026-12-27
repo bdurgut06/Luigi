@@ -341,6 +341,7 @@ impl PrivateCtrl {
 /// Clears both lookup tables of a vCPU's private control memory.
 pub fn clear_lookups(ctrl: PrivateCtrl) {
     const { assert!(LOOKUP_ENTRIES == luigi_x86::abi::LOOKUP_ENTRIES) };
+    const { assert!(luigi_mmu::proto::SOFT_TLB_ENTRIES == luigi_x86::abi::SOFT_TLB_ENTRIES) };
     for table_off in [CTRL_OFF_EL1_LOOKUP, CTRL_OFF_EL0_LOOKUP] {
         for i in 0..LOOKUP_ENTRIES {
             let base = table_off + i * 16;

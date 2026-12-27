@@ -2404,7 +2404,13 @@ impl<'a> Emitter<'a> {
         // Compute soft-TLB entry pointer in RCX.
         self.a.mov_rr(Size::Q, Reg::RCX, Reg::RDX);
         self.a.shift_ri(ShiftOp::Shr, Size::Q, Reg::RCX, 12);
-        self.a.alu_ri(Alu::And, Size::D, Reg::RCX, 0xFF);
+        self.a
+            .alu_ri(Alu::And, Size::D, Reg::RCX, abi::SOFT_TLB_ENTRIES as i32 - 1);
+        if is_write {
+            // The two entries of a page must not evict each other (`luigi_mmu::proto::SOFT_TLB_WRITE`).
+            self.a
+                .alu_ri(Alu::Xor, Size::D, Reg::RCX, abi::SOFT_TLB_ENTRIES as i32 / 2);
+        }
         self.a.shift_ri(ShiftOp::Shl, Size::D, Reg::RCX, 4);
         self.a.alu_rm(Alu::Add, Size::Q, Reg::RCX, ctx_mem(ctx::SOFT_TLB));
 

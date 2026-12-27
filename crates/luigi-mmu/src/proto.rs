@@ -211,7 +211,7 @@ pub struct SharedState {
 /// `ESR_EL1` for an Undefined Instruction exception: EC = 0x00 (Unknown reason), IL = 1.
 pub const ESR_UNDEF: u64 = 1 << 25;
 
-/// Software TLB entry for EL1 accesses that the kernel view cannot serve (256 entries = 4 KiB).
+/// Software TLB entry for EL1 accesses that the kernel view cannot serve.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SoftTlbEntry {
@@ -221,13 +221,24 @@ pub struct SoftTlbEntry {
     pub host_page: u64,
 }
 
-pub const SOFT_TLB_ENTRIES: usize = 256;
+/// The same as `luigi_x86::abi::SOFT_TLB_ENTRIES`. UEFI firmware runs in the low half, so all its accesses use the table,
+/// and it follows lists through many pages: with 256 entries it spent a third of its time on misses.
+pub const SOFT_TLB_ENTRIES: usize = 1024;
 
 /// The tag of an entry for the page of `va`. `unpriv` accesses (`LDTR`/`STTR`) have the permissions of EL0, so they do
 /// not share entries with others. Translated code computes the same value inline.
 pub const fn soft_tlb_tag(va: u64, is_write: bool, unpriv: bool) -> u64 {
     (va & !0xFFF) | (!unpriv as u64) << 2 | (is_write as u64) << 1 | 1
 }
+
+/// The index of the entry for the page of `va`. A page that is read and written in turns, such as a stack, needs both of
+/// its entries at once, so they are in different places. Translated code computes the same value inline.
+pub const fn soft_tlb_index(va: u64, is_write: bool) -> usize {
+    ((va >> 12) as usize & (SOFT_TLB_ENTRIES - 1)) ^ if is_write { SOFT_TLB_WRITE } else { 0 }
+}
+
+/// What [`soft_tlb_index`] flips for a write.
+pub const SOFT_TLB_WRITE: usize = SOFT_TLB_ENTRIES / 2;
 
 /// Fault recovery metadata record emitted by the host JIT for every guest memory instruction.
 ///
