@@ -363,6 +363,15 @@ pub enum Sse {
     Divpd,
     Cvtdq2ps,
     Cvttps2dq,
+    Sqrtps,
+    /// Two low singles to doubles.
+    Cvtps2pd,
+    /// Doubles to the two low singles; clears the high half.
+    Cvtpd2ps,
+    Packssdw,
+    Packusdw,
+    /// Sets `ZF` if `dst & src` is zero.
+    Ptest,
 }
 
 impl Sse {
@@ -471,6 +480,12 @@ impl Sse {
             Sse::Divpd => (P66, &[0x0F, 0x5E]),
             Sse::Cvtdq2ps => (None, &[0x0F, 0x5B]),
             Sse::Cvttps2dq => (Some(0xF3), &[0x0F, 0x5B]),
+            Sse::Sqrtps => (None, &[0x0F, 0x51]),
+            Sse::Cvtps2pd => (None, &[0x0F, 0x5A]),
+            Sse::Cvtpd2ps => (P66, &[0x0F, 0x5A]),
+            Sse::Packssdw => (P66, &[0x0F, 0x6B]),
+            Sse::Packusdw => (P66, &[0x0F, 0x38, 0x2B]),
+            Sse::Ptest => (P66, &[0x0F, 0x38, 0x17]),
         }
     }
 }
@@ -1613,6 +1628,18 @@ impl Asm {
     pub fn vfmadd231(&mut self, double: bool, packed: bool, dst: Xmm, src1: Xmm, src2: Xmm) {
         let opcode = if packed { 0xB8 } else { 0xB9 };
         self.vex(double, 2, 1, Reg(src1.0), opcode, Reg(dst.0), Rm::Reg(Reg(src2.0)));
+    }
+
+    /// `vcvtph2ps dst, src`: the four low half-precision values of `src` to single (F16C).
+    pub fn vcvtph2ps(&mut self, dst: Xmm, src: Xmm) {
+        self.vex(false, 2, 1, Reg(0), 0x13, Reg(dst.0), Rm::Reg(Reg(src.0)));
+    }
+
+    /// `vcvtps2ph dst, src, 0`: four singles to half, rounded to nearest even, in the low half of `dst`; clears the
+    /// high half (F16C).
+    pub fn vcvtps2ph(&mut self, dst: Xmm, src: Xmm) {
+        self.vex(false, 3, 1, Reg(0), 0x1D, Reg(src.0), Rm::Reg(Reg(dst.0)));
+        self.byte(0);
     }
 
     /// `crc32 dst, src` (CRC-32C) over `size` bytes of `src`; clears the high 32 bits of `dst`.

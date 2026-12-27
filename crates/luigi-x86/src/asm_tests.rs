@@ -474,6 +474,16 @@ fn fp_encodings() {
             a.vfmadd231(false, true, x1, x9, x1)
         }),
         ("vfmadd231pd xmm1, xmm9, xmm1", &|a| a.vfmadd231(true, true, x1, x9, x1)),
+        ("sqrtps xmm1, xmm9", &|a| a.sse(Sse::Sqrtps, x1, x9)),
+        ("cvtps2pd xmm1, xmm9", &|a| a.sse(Sse::Cvtps2pd, x1, x9)),
+        ("cvtpd2ps xmm1, xmm9", &|a| a.sse(Sse::Cvtpd2ps, x1, x9)),
+        ("packssdw xmm1, xmm9", &|a| a.sse(Sse::Packssdw, x1, x9)),
+        ("packusdw xmm1, xmm9", &|a| a.sse(Sse::Packusdw, x1, x9)),
+        ("ptest xmm1, xmm9", &|a| a.sse(Sse::Ptest, x1, x9)),
+        ("vcvtph2ps xmm1, xmm9", &|a| a.vcvtph2ps(x1, x9)),
+        ("vcvtph2ps xmm9, xmm1", &|a| a.vcvtph2ps(x9, x1)),
+        ("vcvtps2ph xmm1, xmm9, 0x0", &|a| a.vcvtps2ph(x1, x9)),
+        ("vcvtps2ph xmm9, xmm1, 0x0", &|a| a.vcvtps2ph(x9, x1)),
     ]);
 }
 

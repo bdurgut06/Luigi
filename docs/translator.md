@@ -334,16 +334,33 @@ FEAT_LS64 single-copy atomicity is not needed (and not advertised).
 **Implemented so far:** inline scalar FMOV/FABS/FNEG (from the lifter), FADD/FSUB/FMUL/FDIV/FNMUL, FSQRT,
 FRINTN/P/M/Z/X/I, FMAX/FMIN/FMAXNM/FMINNM, FCMP/FCMPE (including zero), FCSEL, FCVT single↔double, SCVTF/UCVTF
 from 32/64-bit integers, FCVTZS/FCVTZU, and FMADD/FMSUB/FNMADD/FNMSUB; vector FADD/FSUB/FMUL/FDIV/FMLA/FMLS,
-FABS/FNEG, FMAX/FMIN/FMAXNM/FMINNM, FCMEQ/FCMGE/FCMGT/FACGE/FACGT (including compare-with-zero), SCVTF/UCVTF and
-FCVTZS/FCVTZU in the 4S/2S/2D forms. FEAT_FP16 is implemented entirely through `luigi-helpers`: scalar H forms
-(arithmetic, fused multiply-add with single rounding, sqrt, rounding, compare, select, immediate and W/X FMOV,
-integer/fixed-point conversions and float conversions), vector 4H/8H three-same (including FMLA/FMLS, FABD,
-comparisons, pairwise), two-register miscellaneous (FABS/FNEG/FSQRT/FRINT/FCVT/SCVTF/FRECPE/FRSQRTE and zero
-compares), across-lanes FMAXV/FMINV/FMAXNMV/FMINNMV, by-element FMLA/FMLS/FMUL/FMULX, scalar-SIMD H forms, and
-vector FMOV immediate. All half arithmetic honours FPCR.FZ16 (bit 19) independently of FZ, default NaN,
-NaN propagation, and rounding modes; FZ16 input flushing does not set IDC, and `FCVT` between formats ignores FZ16. `luigi-helpers` stays the reference;
-`FRINTA`, reciprocal estimates, partial fixed-point conversions and the remaining AdvSIMD forms still call the
-helper.
+FABS/FNEG, FMAX/FMIN/FMAXNM/FMINNM, FCMEQ/FCMGE/FCMGT/FACGE/FACGT, SCVTF/UCVTF and
+FCVTZS/FCVTZU in the 4S/2S/2D forms. In these forms the compares with zero, FSQRT, FCVTL/FCVTN and the by-element
+instructions still call helpers.
+
+**FP16** (`codegen/fp/half.rs`) widens with F16C `vcvtph2ps`, operates in single or double, and narrows with
+`vcvtps2ph`, under the same `FPCR == 0` rule, so FZ16 and AHP are always clear inline:
+
+- Inline: scalar H FADD/FSUB/FMUL/FDIV/FNMUL, FSQRT, FMAX/FMIN/FMAXNM/FMINNM, FCMP/FCMPE, FCVT to and from S and
+  D, SCVTF/UCVTF and FCVTZS/FCVTZU with integer registers, and FMADD/FMSUB/FNMADD/FNMSUB (scalar H FABS/FNEG come
+  from the lifter); vector 4H/8H FADD/FSUB/FMUL/FDIV, FSQRT, FABS/FNEG, FMAX/FMIN/FMAXNM/FMINNM, FCMEQ/FCMGE/FCMGT/
+  FACGE/FACGT and the compares with zero, SCVTF/UCVTF, FCVTZS/FCVTZU, FMLA/FMLS, by-element FMLA/FMLS/FMUL, and
+  FCVTL(2)/FCVTN(2) between 4H and 4S.
+- Single precision is enough for `+ - * / sqrt`: it has at least 2 × 11 + 2 bits, so rounding twice gives the
+  correctly rounded half result. Fused multiply-add is computed in double and rounded to odd at single precision
+  before narrowing; D→H conversion rounds to odd the same way.
+- NaNs, results with the magnitude of the smallest normal (x86 detects tininess after rounding, arm64 before it)
+  and out-of-range float-to-integer conversions go to the cold stub. The MXCSR flags of the whole sequence are
+  otherwise the arm64 flags, so unused lanes are zeroed before converting.
+- Only 128-bit registers are used, because the VM stub does not preserve `ymm` upper halves.
+
+The other FP16 instructions call `luigi-helpers`: rounding (FRINT*), conversions to integer in other rounding modes,
+fixed-point conversions, FCCMP, FABD, FMULX, reciprocal and square-root estimates and steps, FRECPX, pairwise and
+across-lanes forms, and the scalar AdvSIMD H forms. In all of them FZ16 input flushing does not set IDC, and `FCVT`
+between formats ignores FZ16.
+
+`luigi-helpers` stays the reference; `FRINTA`, reciprocal estimates, partial fixed-point conversions and the
+remaining AdvSIMD forms still call the helper.
 `luigi-x86/src/codegen/simd.rs` also emits inline code for crypto/AdvSIMD integer instructions: AES, SHA-1,
 SHA-256, 64-bit `PMULL`, CRC32, bitwise (`AND`/`ORR`/`EOR`, `BIC`/`ORN`, `BSL`/`BIT`/`BIF`; `vpternlogq` on v4),
 `ADD`/`SUB`/`ADDP`, integer compares (`CMEQ`/`CMTST`/`CMGT`/`CMHI`/`CMGE`/`CMHS`), `MUL`/`MLA`/`MLS` for

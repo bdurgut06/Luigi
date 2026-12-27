@@ -96,6 +96,11 @@ impl XmmCache {
         self.now += 1;
     }
 
+    /// Lets the current instruction take `x` again.
+    pub(super) fn release(&mut self, x: Xmm) {
+        self.used[x.0 as usize] = 0;
+    }
+
     /// A register the current instruction may overwrite: an empty one, or the least recently used.
     pub(super) fn take(&mut self) -> Xmm {
         let i = (1..16)
