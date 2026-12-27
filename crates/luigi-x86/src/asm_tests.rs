@@ -198,6 +198,12 @@ fn instruction_forms() {
             a.unary(Unary::Idiv, Size::Q, Mem::base(Reg::RSP, 0))
         }),
         ("imul r12, r13", &|a| a.imul_rr(Size::Q, Reg::R12, Reg::R13)),
+        ("imul ecx, eax, 0x1021", &|a| {
+            a.imul_rri(Size::D, Reg::RCX, Reg::RAX, 0x1021)
+        }),
+        ("imul r12, r9, 0x1021", &|a| {
+            a.imul_rri(Size::Q, Reg::R12, Reg::R9, 0x1021)
+        }),
         ("shl rax, 0x3f", &|a| a.shift_ri(ShiftOp::Shl, Size::Q, Reg::RAX, 63)),
         ("sar r10d, 0x1", &|a| a.shift_ri(ShiftOp::Sar, Size::D, Reg::R10, 1)),
         ("ror rbx, cl", &|a| a.shift_cl(ShiftOp::Ror, Size::Q, Reg::RBX)),

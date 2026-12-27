@@ -2,23 +2,23 @@
 
 ## 1. Baseline: x86-64-v3 (required)
 
-Luigi refuses to start on hosts below **x86-64-v3** (Intel Haswell / AMD Zen 1 and newer) and reports which
-feature is missing.
+Luigi refuses to create a VM on hosts below **x86-64-v3** (Intel Haswell / AMD Zen 1 and newer) and reports which
+features are missing (`HostFeatures::detect_checked` in `luigi-x86`). Translated code uses the features below without
+asking again.
 
 | Feature | Used for |
 |---|---|
 | AVX2 | 128/256-bit AdvSIMD lowering with VEX 3-operand forms |
 | FMA3 | `FMADD`, `FMSUB`, `FMLA`, … map 1:1 (fused, bit-exact rounding) |
-| BMI1 (`andn`, `bextr`, `blsr`, `tzcnt`) | `BIC`, `UBFX`, `CTZ`-like sequences |
-| BMI2 (`shlx/shrx/sarx/rorx`, `bzhi`) | Flag-free shifts (keeps fused EFLAGS alive), TBI masking, `UBFX` |
+| BMI1 (`andn`, `tzcnt`) | `BIC`, counting trailing zeros |
+| BMI2 (`shlx/shrx/sarx/rorx`, `pext/pdep`) | Flag-free shifts (keeps fused EFLAGS alive); converting saved flags to and from NZCV |
 | LZCNT | `CLZ` (1 instruction) |
-| MOVBE | Byte-reversing loads and stores (`REV` + `LDR`) |
-| F16C | Half-precision conversions (`FCVT` h↔s) |
+| MOVBE, F16C | Required as part of v3, but not used yet |
 | POPCNT | `CNT` scalar paths |
 | CMPXCHG16B | `LDXP/STXP`, `CASP` |
-| FSGSBASE (not formally in v3, present on every v3 CPU) | `wrgsbase` for the per-view address relocation on EL switches |
+| FSGSBASE (not part of v3, but also required) | `wrgsbase` for the per-view address relocation on EL switches |
 | PCID, INVPCID (optional, see below) | No-flush CR3 switches per arm64 ASID and per view |
-| SMEP | EL0 code-cache pages can never execute in ring 0 |
+| SMEP (used if present) | EL0 code-cache pages can never execute in ring 0 |
 
 **5-level paging (LA57) is deliberately not used** (ADR-009). Luigi works with 4-level paging on every supported
 host. See [memory §2–3](memory-and-mmu.md#2-the-address-space-problem-no-la57).
@@ -29,7 +29,9 @@ PCID is optional (`luigi-vmm/src/hostcpu.rs`): Luigi uses it only when CPUID rep
 processors lack it. Without PCID, Luigi keeps its static window entries in the TLB with global pages (`CR4.PGE`) and
 skips redundant `CR3` reloads. Set `LUIGI_NO_PCID=1` to force the no-PCID path for A/B benchmarking.
 
-Note: `PDEP`/`PEXT` are avoided on AMD Zen 1/2 (microcoded, slow). The backend checks the CPU vendor and family.
+`PEXT` and `PDEP` are slow microcode on AMD before Zen 3, and on Hygon. There (CPU vendor and family,
+`HostFeatures::fast_pext`) the backend uses a multiplication and a mask instead. This was tested for correct results,
+but its speed was never measured on such a CPU.
 
 ## 2. Optimization tier: x86-64-v4 (AVX-512)
 
@@ -69,7 +71,7 @@ Without those XCR0 bits any EVEX instruction faults inside the VM.
 
 ```
 startup:
-  cpuid/xgetbv → HostFeatures { avx2, bmi, avx512, gfni, vaes, vpclmulqdq, avx512_vbmi, avx512_bitalg, aes, pclmulqdq, sha }
+  cpuid/xgetbv → HostFeatures { avx2, fast_pext, avx512, gfni, vaes, vpclmulqdq, avx512_vbmi, avx512_bitalg, aes, pclmulqdq, sha }
   if level < V3 → error
   backend uses one tier for the VM's lifetime
 ```

@@ -53,11 +53,13 @@ pub enum MemMode {
     UserDirect,
 }
 
-/// Host CPU features beyond the x86-64-v3 baseline that generated code may use.
+/// Host CPU features that change the generated code. The rest of x86-64-v3 is used without asking, so
+/// [`HostFeatures::detect_checked`] refuses a host that lacks any of it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HostFeatures {
     pub avx2: bool,
-    pub bmi: bool,
+    /// `pext` and `pdep` take a few cycles. Zen 1 and Zen 2 have them too, but in slow microcode.
+    pub fast_pext: bool,
     /// The x86-64-v4 tier is selected and the host supports AVX-512 F/BW/DQ/VL/CD with its XCR0 state.
     pub avx512: bool,
     pub gfni: bool,
@@ -84,11 +86,77 @@ fn forced_v4() -> Result<Option<bool>, String> {
     .clone()
 }
 
+/// The family in `eax` of CPUID leaf 1.
+fn cpu_family(leaf1_eax: u32) -> u32 {
+    let base = (leaf1_eax >> 8) & 0xF;
+    if base == 0xF {
+        base + ((leaf1_eax >> 20) & 0xFF)
+    } else {
+        base
+    }
+}
+
+/// AMD before Zen 3 (family 19h), and Hygon, whose cores derive from Zen 1.
+fn slow_pext(vendor: &[u8; 12], family: u32) -> bool {
+    match vendor {
+        b"AuthenticAMD" => family < 0x19,
+        b"HygonGenuine" => true,
+        _ => false,
+    }
+}
+
+fn has_slow_pext() -> bool {
+    use std::arch::x86_64::__cpuid;
+    let id = __cpuid(0);
+    let mut vendor = [0; 12];
+    for (bytes, reg) in vendor.as_chunks_mut::<4>().0.iter_mut().zip([id.ebx, id.edx, id.ecx]) {
+        *bytes = reg.to_le_bytes();
+    }
+    slow_pext(&vendor, cpu_family(__cpuid(1).eax))
+}
+
+fn require(features: &[(&str, bool)]) -> Result<(), String> {
+    let missing: Vec<&str> = features.iter().filter(|f| !f.1).map(|f| f.0).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "this CPU is not supported: Luigi needs x86-64-v3 (Intel Haswell, AMD Zen 1 or newer), but {} missing",
+        match missing.as_slice() {
+            [one] => format!("{one} is"),
+            [init @ .., last] => format!("{} and {last} are", init.join(", ")),
+            [] => unreachable!(),
+        }
+    ))
+}
+
+/// Fails, naming what is missing, if the host is below x86-64-v3 or lacks FSGSBASE, which is not part of v3 but which
+/// the stub cannot do without.
+fn require_baseline() -> Result<(), String> {
+    use std::arch::is_x86_feature_detected as has;
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+    let fsgsbase = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & 1 != 0;
+    require(&[
+        ("CMPXCHG16B", has!("cmpxchg16b")),
+        ("POPCNT", has!("popcnt")),
+        ("SSE4.2", has!("sse4.2")),
+        ("AVX", has!("avx")),
+        ("AVX2", has!("avx2")),
+        ("BMI1", has!("bmi1")),
+        ("BMI2", has!("bmi2")),
+        ("F16C", has!("f16c")),
+        ("FMA", has!("fma")),
+        ("LZCNT", has!("lzcnt")),
+        ("MOVBE", has!("movbe")),
+        ("FSGSBASE", fsgsbase),
+    ])
+}
+
 fn probe(avx512: bool) -> HostFeatures {
     use std::arch::is_x86_feature_detected as has;
     HostFeatures {
         avx2: has!("avx2"),
-        bmi: has!("bmi1"),
+        fast_pext: has!("bmi2") && !has_slow_pext(),
         avx512,
         gfni: has!("gfni"),
         vaes: has!("vaes"),
@@ -102,10 +170,11 @@ fn probe(avx512: bool) -> HostFeatures {
 }
 
 impl HostFeatures {
-    /// Only the baseline: crypto instructions go through the `luigi-helpers` routines.
+    /// Nothing optional, not even AVX2: for tests of the fallbacks. Crypto instructions go through the
+    /// `luigi-helpers` routines.
     pub const NONE: HostFeatures = HostFeatures {
         avx2: false,
-        bmi: false,
+        fast_pext: false,
         avx512: false,
         gfni: false,
         vaes: false,
@@ -120,7 +189,7 @@ impl HostFeatures {
     /// The baseline v3 feature set, for tests that need to force the v3 path without reading the host.
     pub const V3: HostFeatures = HostFeatures {
         avx2: true,
-        bmi: true,
+        fast_pext: true,
         ..HostFeatures::NONE
     };
 
@@ -143,9 +212,11 @@ impl HostFeatures {
         }
     }
 
-    /// Detects the host features and applies `LUIGI_HOST_TIER`. A v4 request on a host without the required
-    /// AVX-512 features (including their XCR0 state) is an error, so the VMM can refuse to create the VM.
+    /// Detects the host features and applies `LUIGI_HOST_TIER`. A host below x86-64-v3, and a v4 request on a host
+    /// without the required AVX-512 features (including their XCR0 state), are errors, so the VMM can refuse to create
+    /// the VM.
     pub fn detect_checked() -> Result<HostFeatures, String> {
+        require_baseline()?;
         let host_v4 = HostFeatures::host_v4_supported();
         let avx512 = match forced_v4()? {
             Some(true) if !host_v4 => {
@@ -162,7 +233,13 @@ impl HostFeatures {
     /// The features of the CPU this process runs on, which also runs the generated code.
     ///
     /// Callers that create a VM should use [`HostFeatures::detect_checked`] so a rejected tier is a startup error.
+    ///
+    /// # Panics
+    /// If the host is below x86-64-v3: generated code cannot run there.
     pub fn detect() -> HostFeatures {
+        if let Err(e) = require_baseline() {
+            panic!("{e}");
+        }
         match HostFeatures::detect_checked() {
             Ok(f) => f,
             Err(e) => {
@@ -3404,8 +3481,19 @@ impl<'a> Emitter<'a> {
 
     /// Converts the packed flags in `ax` to an NZCV nibble in `d`. Overwrites `rcx`.
     fn packed_to_nibble(&mut self, d: Reg) {
-        self.a.mov_imm(Reg::RCX, u64::from(PACKED_FLAGS), false);
-        self.a.pext(Size::D, d, Reg::RAX, Reg::RCX);
+        if self.cfg.host.fast_pext {
+            self.a.mov_imm(Reg::RCX, u64::from(PACKED_FLAGS), false);
+            self.a.pext(Size::D, d, Reg::RAX, Reg::RCX);
+        } else {
+            // The product has bits 0, 8, 14 and 15 side by side at bit 12, and no carry reaches them.
+            self.a.mov_rr(Size::D, Reg::RCX, Reg::RAX);
+            self.a.alu_ri(Alu::And, Size::D, Reg::RCX, i32::from(PACKED_FLAGS));
+            self.a
+                .imul_rri(Size::D, Reg::RCX, Reg::RCX, 1 << 12 | 1 << (12 + 1 - 8) | 1);
+            self.a.shift_ri(ShiftOp::Shr, Size::D, Reg::RCX, 12);
+            self.a.alu_ri(Alu::And, Size::D, Reg::RCX, 0xF);
+            self.a.mov_rr(Size::D, d, Reg::RCX);
+        }
         self.a.alu_ri(Alu::Xor, Size::D, d, 2);
     }
 
@@ -3429,10 +3517,49 @@ impl<'a> Emitter<'a> {
                 let f = self.reg(flags, Reg::RAX);
                 self.a.mov_rr(Size::D, Reg::RAX, f);
                 self.a.alu_ri(Alu::Xor, Size::D, Reg::RAX, 2);
-                self.a.mov_imm(Reg::RCX, u64::from(PACKED_FLAGS), false);
-                self.a.pdep(Size::D, Reg::RAX, Reg::RAX, Reg::RCX);
+                if self.cfg.host.fast_pext {
+                    self.a.mov_imm(Reg::RCX, u64::from(PACKED_FLAGS), false);
+                    self.a.pdep(Size::D, Reg::RAX, Reg::RAX, Reg::RCX);
+                } else {
+                    // Copies of the nibble at bits 0, 7 and 12 do not overlap, so the mask picks each flag from one.
+                    self.a.imul_rri(Size::D, Reg::RAX, Reg::RAX, 1 | 1 << 7 | 1 << 12);
+                    self.a.alu_ri(Alu::And, Size::D, Reg::RAX, i32::from(PACKED_FLAGS));
+                }
                 self.a.store(Size::W, mem, Reg::RAX);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_hosts_are_told_what_is_missing() {
+        assert_eq!(require(&[("AVX2", true), ("BMI2", true)]), Ok(()));
+        let one = require(&[("AVX2", true), ("BMI2", false)]).unwrap_err();
+        assert!(
+            one.contains("x86-64-v3") && one.ends_with("but BMI2 is missing"),
+            "{one}"
+        );
+        let three = require(&[("AVX2", false), ("BMI2", false), ("FMA", false)]).unwrap_err();
+        assert!(three.ends_with("but AVX2, BMI2 and FMA are missing"), "{three}");
+    }
+
+    #[test]
+    fn pext_is_avoided_before_zen_3() {
+        const AMD: &[u8; 12] = b"AuthenticAMD";
+        for (leaf1_eax, slow) in [
+            (0x0080_0F11, true),  // Zen 1
+            (0x0087_0F10, true),  // Zen 2
+            (0x00A2_0F10, false), // Zen 3
+            (0x00A7_0F52, false), // Zen 4
+        ] {
+            assert_eq!(slow_pext(AMD, cpu_family(leaf1_eax)), slow, "{leaf1_eax:#x}");
+        }
+        assert!(slow_pext(b"HygonGenuine", 0x18));
+        assert_eq!(cpu_family(0x0003_06C3), 6); // Haswell
+        assert!(!slow_pext(b"GenuineIntel", 6));
     }
 }

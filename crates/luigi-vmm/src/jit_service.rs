@@ -87,7 +87,7 @@ fn cache_key(mode: BlockMode, pc: u64, cfg: &CompileConfig, host: &HostFeatures)
     data.push((!cfg.smp) as u8); // chain_cross_page
     for f in [
         host.avx2,
-        host.bmi,
+        host.fast_pext,
         host.avx512,
         host.gfni,
         host.vaes,

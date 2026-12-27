@@ -1195,6 +1195,12 @@ impl Asm {
         self.modrm(size, None, &[0x0F, 0xAF], dst.0, src.into(), (false, false));
     }
 
+    /// `imul dst, src, imm32` (low half).
+    pub fn imul_rri(&mut self, size: Size, dst: Reg, src: Reg, imm: i32) {
+        self.modrm(size, None, &[0x69], dst.0, src.into(), (false, false));
+        self.bytes(&imm.to_le_bytes());
+    }
+
     /// Shift or rotate by an immediate.
     pub fn shift_ri(&mut self, op: ShiftOp, size: Size, dst: Reg, amount: u8) {
         let opc = if size == Size::B { 0xC0 } else { 0xC1 };
