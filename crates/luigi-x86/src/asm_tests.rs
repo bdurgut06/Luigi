@@ -342,6 +342,9 @@ fn sse_encodings() {
         ("sha256msg1 xmm1, xmm9", &|a| a.sse(Sse::Sha256msg1, x1, x9)),
         ("sha256msg2 xmm1, xmm9", &|a| a.sse(Sse::Sha256msg2, x1, x9)),
         ("pshufd xmm1, xmm9, 0x1b", &|a| a.sse_imm(SseImm::Pshufd, x1, x9, 0x1b)),
+        ("gf2p8affineqb xmm1, xmm9, 0x0", &|a| {
+            a.sse_imm(SseImm::Gf2p8affineqb, x1, x9, 0)
+        }),
         ("palignr xmm1, xmm9, 0x4", &|a| a.sse_imm(SseImm::Palignr, x1, x9, 4)),
         ("pclmulhqhqdq xmm1, xmm9", &|a| {
             a.sse_imm(SseImm::Pclmulqdq, x1, x9, 0x11)

@@ -87,6 +87,10 @@ bit 8, V = bit 0; `luigi_helpers::flags`). An addition adds `cmc` on both sides.
 after an addition (`HI`/`LS`) fall back to building the nibble. `set_flags`/`set_reg` writes overwritten before use
 in a block are dropped unless a possible fault separates them; writes needed at a side exit stay.
 
+For a `CCMP`/`CCMN`, the optimizer turns the conditions on its flags into boolean logic (pass 6), which the
+backend branches on with `test`, `cmp` or `or`; the flags themselves are selected as packed words, so `set_flags`
+stores them without converting them to a nibble and back.
+
 ### 2.4 Tooling
 
 - **Textual format** with parser and printer (round-trip tested). This is how tests and bug reports carry IR.
@@ -106,9 +110,10 @@ in a block are dropped unless a possible fault separates them; writes needed at 
   once. A backward branch to code already in the region goes through a chain exit, never an internal edge, so the
   region stays acyclic; `pending` is checked only at region entry and a guest loop revisits it on every iteration
   through chaining. The only other internal branches are the side exits and the acyclic expansions above.
-- Guest state at every side exit is exact: writes are emitted before the branch, and the taken block only ends with
-  `exit_direct`. A load/store that may fault keeps all preceding guest register and flag writes in the context block
-  at that point, with its own guest PC. The host fetch closure never returns a word outside the region's page.
+- Guest state at every side exit is exact: in the IR, writes come before the branch, and the taken block only ends with
+  `exit_direct`. A load/store that may fault has its own guest PC, and the state of all preceding guest register and
+  flag writes can be restored there. The backend may delay the stores themselves (§5.1). The host fetch closure never
+  returns a word outside the region's page.
 - Complex or rare instructions (for example `FRECPE`, `SHA512H`, cache maintenance, some sysregs) lower to
   `call_helper`. Each helper is a plain Rust function, easy to test against architecture pseudocode.
 - PC-relative values (`ADR`, `ADRP`, literal loads) are folded to constants at lift time.
@@ -136,16 +141,18 @@ Ordered roughly by expected payoff:
    instruction selection in `luigi-x86`, since only the backend knows what an x86 operand can hold.
 5. **Dead code elimination.**
 6. **Peephole simplification:** canonicalize `sub x, 0`, `and x, -1`, `extract`/`deposit` chains, `select` of
-   constants → `setcc`/`sbb` patterns.
+   constants → `setcc`/`sbb` patterns, `clz(rbit x)` → `ctz x`, and `cond(select(c, f, K), cc)` with constant flags
+   `K` (a conditional compare) → `!c | cond(f, cc)` if `K` satisfies `cc`, else `c & cond(f, cc)`.
 7. **Superblock passes (later):** cross-block forwarding along hot traces, and loop-invariant guest register
    caching.
 
 Passes must be **linear or near-linear** in region size. Superlinear passes need an explicit size cap.
 
 **Status (M2):** passes 1, 2, 3 (with identity simplifications such as `x - x`, `trunc(zext x)` and constant
-`cond_br`) and 5 run in `luigi_opt::optimize`; 4 is in the backend. Forwarding keeps every `set_reg` that comes
-before a possibly faulting access, so guest state stays precise at faults. Pass 3 also shares repeated `trunc` and
-`extract` operations within a block, because the lifter truncates at every 32-bit use of a register.
+`cond_br`), the two rewrites named under 6 and 5 run in `luigi_opt::optimize`; 4 is in the backend. Forwarding keeps
+every `set_reg` that comes before a possibly faulting access, so guest state stays precise at faults; the backend then
+decides where to store it (§5.1). Pass 3 also shares repeated `trunc` and `extract` operations within a block, because
+the lifter truncates at every 32-bit use of a register.
 
 ## 5. Register allocation
 
@@ -173,13 +180,35 @@ before a possibly faulting access, so guest state stays precise at faults. Pass 
 - BMI2 (`shlx/shrx/sarx/rorx`, `andn`) gives flag-free, 3-operand forms that reduce copies and avoid clobbering
   fused EFLAGS.
 
+### 5.1 Deferred guest-state writes
+
+A `set_reg` or `set_flags` that a later one on the straight path overwrites matters only in between: to side exits, and
+to accesses that may fault. The backend (`codegen/deferred.rs`) emits no store for such a write.
+
+- **Side exits** store the pending values in their cold block before they leave.
+- **Faults.** The fault table entry of an access names a *recovery record* (`luigi_helpers::recovery`): a few bytes
+  behind the block's code that say, for each pending write, which register, spill slot, guest register or constant holds
+  the value. Pending flags are described by the operation and its operands. The stub applies the record in
+  `take_fault_entry`, before anything looks at guest state, so exceptions, MMIO exits and debug stops see exact state.
+  Records are position-independent and are saved in the persistent cache with the code.
+- **Registers.** A deferred value has to stay in its register until the last place that needs it. The allocator grants
+  that only while registers are free; otherwise the write stays where it was. Deferring never causes a spill.
+- Writes that a *backward* side exit needs are not deferred: that exit is probably a loop, taken more often than not.
+
+Related: a value read from a guest register that is not written again while the value is used is not spilled to the
+frame; the context block already holds it.
+
+`crates/luigi-vmm/tests/precise_faults_kvm.rs` compares the state at faults and MMIO accesses with the interpreter's.
+
 ## 6. x86-64 backend (`luigi-x86`)
 
 - **Hand-written encoder:** a small, fully tested x86-64 assembler (REX/VEX/EVEX prefixes, ModRM/SIB, rel8/rel32
   branch relaxation). It is verified against a disassembler (`iced-x86`, dev-dependency only) by encoding
   round-trip tests.
 - **Instruction selection:** a tree-pattern matcher over IR with per-tier rules (`v3`, `v4`, plus optional extension
-  features). The tier is chosen once at startup from CPUID. See [host CPU](host-cpu.md).
+  features). The tier is chosen once at startup from CPUID. See [host CPU](host-cpu.md). `lea` computes sums with
+  another destination and `add` with a shifted register, `rorx` + `and` extracts bit fields, and `RBIT` uses
+  `gf2p8affineqb` when the host has GFNI.
 - **Code cache:** a memslot backed by huge pages of anonymous memory. With 4 KiB pages in the host, nested paging
   splits the VM's 2 MiB mappings again, and a kernel build in the guest had 100 times as many instruction TLB misses.
   The host maps it **RW and non-executable**, and the VM maps it **read-only + executable**, so W^X holds and
@@ -188,14 +217,14 @@ before a possibly faulting access, so guest state stays precise at faults. Pass 
 - **Status (M2/M8, hosted mode):** for tests and `luigi-harness`, `luigi-jit` maps a memfd twice
   in its own process (RW alias + RX view) and runs translations there on a flat 4 GiB guest memory reached through
   `GS` with 32-bit addressing. Blocks are laid out in reverse postorder: the main superblock path first, side exits
-  after it. A direct exit is a `jmp rel32` with a 4-byte-aligned `rel32`, first aimed at a stub that reports the
-  chain site, then patched with one atomic store. An indirect exit probes a 4096-entry `{guest pc, host address}`
+  after it. A direct exit is a `jmp rel32` whose `rel32` does not cross an 8-byte boundary, first aimed at a stub
+  that reports the chain site, then patched with one atomic store of the aligned 8 bytes around it. An indirect exit probes a 4096-entry `{guest pc, host address}`
   table inline before returning to the dispatcher. Each region starts with a one-byte pending-work check. The ABI
   between generated code and the runtime is in `luigi_x86::abi`. Flag fusion pairs are listed in [§2.3](#23-flags-as-values)
   and covered by `crates/luigi-x86/tests/flag_fusion.rs`.
 - **Return-address prediction:** a return stack appended to the context block (`BL`/`BLR` push, `RET` pops and
   compares the guest address before jumping to a cached host address, falling back to the lookup table) was
-  considered for M8 and **left out**. The inline lookup probe is already about six instructions and the hosted
+  considered for M8 and **left out**. The inline lookup probe is already six instructions and the hosted
   call-heavy loop keeps returning through it, so the win was not clear, and stale host addresses would have to be
   cleared by the stub on invalidation, address-space switches and `PC_PAGE` changes. The fixed layout stays at 976
   bytes, ending at `SYS`; revisit with in-VM measurements.

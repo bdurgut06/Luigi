@@ -460,7 +460,7 @@ fn parse_test_binaries(json: &str) -> Result<Vec<TestBinary>> {
         let package = package_dir.file_name().and_then(OsStr::to_str).unwrap_or("");
         let name = json_string(target, "name").unwrap_or_default();
         let ignored = package == "luigi-ffi"
-            || (package == "luigi-vmm" && name == "m3_kvm")
+            || (package == "luigi-vmm" && matches!(name.as_str(), "m3_kvm" | "precise_faults_kvm"))
             || (package == "luigi-harness" && matches!(name.as_str(), "m4_system" | "arch_kvm"));
         out.push(TestBinary {
             label: format!("{package}/{name}"),

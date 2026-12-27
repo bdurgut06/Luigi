@@ -34,6 +34,8 @@ mod sysreg;
 mod trap;
 
 // ABI constants matching `luigi_x86::abi`.
+/// `X0`–`X30` and `SP`.
+pub(crate) const CTX_REGS: u64 = 0;
 const CTX_PC: u64 = 256;
 pub(crate) const CTX_PENDING: u64 = 268;
 pub(crate) const CTX_DSB_WAIT: u64 = 269;
@@ -127,6 +129,12 @@ fn ctx_write_u64(ctx: u64, off: u64, val: u64) {
 fn ctx_read_u32(ctx: u64, off: u64) -> u32 {
     // SAFETY: `ctx` points to the mapped `VcpuContext` page.
     unsafe { ((ctx + off) as *const u32).read() }
+}
+
+#[inline]
+fn ctx_write_u16(ctx: u64, off: u64, val: u16) {
+    // SAFETY: `ctx` points to the mapped `VcpuContext` page.
+    unsafe { ((ctx + off) as *mut u16).write(val) };
 }
 
 #[inline]

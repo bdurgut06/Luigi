@@ -483,6 +483,8 @@ pub enum SseImm {
     Palignr,
     /// Bit 0 of the immediate selects the half of `dst`, bit 4 the half of `src`.
     Pclmulqdq,
+    /// Each byte of `dst` times the bit matrix in the same half of `src`, xor the immediate (GFNI).
+    Gf2p8affineqb,
     Sha1rnds4,
     Cmpss,
     Cmpsd,
@@ -1484,6 +1486,7 @@ impl Asm {
             SseImm::Pshufd => (Some(0x66), &[0x0F, 0x70]),
             SseImm::Palignr => (Some(0x66), &[0x0F, 0x3A, 0x0F]),
             SseImm::Pclmulqdq => (Some(0x66), &[0x0F, 0x3A, 0x44]),
+            SseImm::Gf2p8affineqb => (Some(0x66), &[0x0F, 0x3A, 0xCE]),
             SseImm::Sha1rnds4 => (None, &[0x0F, 0x3A, 0xCC]),
             SseImm::Cmpss => (Some(0xF3), &[0x0F, 0xC2]),
             SseImm::Cmpsd => (Some(0xF2), &[0x0F, 0xC2]),
@@ -1626,10 +1629,12 @@ impl Asm {
         }
     }
 
-    /// Pads with at most one `nop` until `(pos + offset) % 4 == 0`.
-    pub fn align4(&mut self, offset: usize) {
+    /// Pads with at most one `nop` until the 4 bytes at `pos + offset` lie within one aligned 8-byte word.
+    pub fn keep_in_qword(&mut self, offset: usize) {
         const NOPS: [&[u8]; 4] = [&[], &[0x90], &[0x66, 0x90], &[0x0F, 0x1F, 0x00]];
-        let pad = (self.code.len() + offset).wrapping_neg() % 4;
-        self.bytes(NOPS[pad]);
+        let at = (self.code.len() + offset) % 8;
+        if at > 4 {
+            self.bytes(NOPS[8 - at]);
+        }
     }
 }

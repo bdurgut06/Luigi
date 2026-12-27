@@ -492,13 +492,18 @@ fn multi_block_sequences(options: Options, cases: usize) {
             !insn.ends_block() && !matches!(insn, luigi_a64::Insn::Unsupported | luigi_a64::Insn::Undefined)
         })
         .collect();
+    programs_from(options, cases, &pool);
+}
+
+/// [`multi_block_sequences`] with the straight-line instructions taken from `pool`.
+fn programs_from(options: Options, cases: usize, pool: &[u32]) {
     let mut rng = Rng(0x6d75_6c74);
     let mut cond = 0u32;
     let mut jit = Jit::new(options.clone()).unwrap();
     let (mut ran, mut skipped) = (0, 0);
     let mut failures = Vec::new();
     for case in 0..cases {
-        let code = random_program(&mut rng, &mut cond, &pool);
+        let code = random_program(&mut rng, &mut cond, pool);
         let mut input = Input::from_seed(rng.next_u64());
         for r in input.regs.iter_mut().take(31) {
             if rng.below(2) == 0 {
@@ -531,6 +536,105 @@ fn multi_block_sequences(options: Options, cases: usize) {
         ran > cases / 2,
         "only {ran} of {cases} programs ran ({skipped} skipped)"
     );
+}
+
+/// Conditional compares and selects, bit fields, `RBIT`/`CLZ` and shifted sums on a few registers, so that they
+/// feed each other: what the backend has special forms for.
+#[test]
+fn local_codegen_sequences() {
+    let mut rng = Rng(0x6363_6d70);
+    let pool: Vec<u32> = (0..6000)
+        .map(|_| {
+            let sf = (rng.below(2) as u32) << 31;
+            let (rd, rn, rm) = (rng.below(5) as u32, rng.below(5) as u32, rng.below(5) as u32);
+            let cond = (rng.below(14) as u32) << 12;
+            let bits: u64 = if sf == 0 { 32 } else { 64 };
+            let regs = rm << 16 | rn << 5 | rd;
+            match rng.below(9) {
+                // SUBS, ADDS, ANDS
+                0 => sf | [0x6B00_0000, 0x2B00_0000, 0x6A00_0000][rng.below(3) as usize] | regs,
+                // CCMP, CCMN with a register or an immediate
+                1 | 2 => {
+                    let op = [0x7A40_0000u32, 0x3A40_0000][rng.below(2) as usize];
+                    let imm = (rng.below(2) as u32) << 11;
+                    sf | op | imm | cond | rm << 16 | rn << 5 | rng.below(16) as u32
+                }
+                // CSEL, CSINC
+                3 => sf | 0x1A80_0000 | (rng.below(2) as u32) << 10 | cond | regs,
+                // RBIT, CLZ
+                4 => sf | 0x5AC0_0000 | (rng.below(2) as u32) << 12 | rn << 5 | rd,
+                // SBFM, BFM, UBFM
+                5 | 6 => {
+                    let op = [0x1300_0000u32, 0x3300_0000, 0x5300_0000][rng.below(3) as usize];
+                    let n = if sf == 0 { 0 } else { 0x0040_0000 };
+                    let pick = |rng: &mut Rng| {
+                        let any = rng.below(bits) as u32;
+                        [any, 0, 7, 8, 15, 16, 31][rng.below(7) as usize]
+                    };
+                    let (immr, imms) = (pick(&mut rng), pick(&mut rng));
+                    sf | op | n | immr << 16 | imms << 10 | rn << 5 | rd
+                }
+                // ADD (shifted register), with LSL 0..3
+                7 => sf | 0x0B00_0000 | (rng.below(4) as u32) << 10 | regs,
+                // ADD, SUB (immediate)
+                _ => {
+                    let op = [0x1100_0000u32, 0x5100_0000][rng.below(2) as usize];
+                    sf | op | (rng.below(4096) as u32) << 10 | rn << 5 | rd
+                }
+            }
+        })
+        .collect();
+    let mut hosts = tiers();
+    hosts.push(HostFeatures {
+        gfni: false,
+        fast_pext: false,
+        ..HostFeatures::v3_host()
+    });
+    for host in hosts {
+        for max_regs in [None, Some(1), Some(3)] {
+            let mut options = with_host(Options::default(), host);
+            if let Some(n) = max_regs {
+                options.codegen.max_regs = n;
+            }
+            programs_from(options.clone(), 1500, &pool);
+            run_sequences(options, 1500, |rng| pool[rng.below(pool.len() as u64) as usize]);
+        }
+    }
+}
+
+/// Every immediate of `SBFM`, `BFM` and `UBFM`, into another register and in place.
+#[test]
+fn every_bit_field() {
+    let mut jit = Jit::new(Options::default()).unwrap();
+    let input = Input::from_seed(0x6266_6d00);
+    for (op, bits, n) in [
+        (0x1300_0000u32, 32, 0),
+        (0x3300_0000, 32, 0),
+        (0x5300_0000, 32, 0),
+        (0x9300_0000, 64, 0x0040_0000),
+        (0xB300_0000, 64, 0x0040_0000),
+        (0xD300_0000, 64, 0x0040_0000),
+    ] {
+        for immr in 0..bits {
+            // Every `imms` in one region: into x2 from x1, then in place in another register.
+            for in_place in [false, true] {
+                for chunk in (0..bits).collect::<Vec<u32>>().chunks(8) {
+                    let code: Vec<u32> = chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &imms)| {
+                            let rd = 2 + 3 * i as u32;
+                            let rn = if in_place { rd } else { 1 };
+                            op | n | immr << 16 | imms << 10 | rn << 5 | rd
+                        })
+                        .collect();
+                    if let Outcome::Differs(how) = compare(&mut jit, &code, &input) {
+                        panic!("{code:08x?}: {how}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

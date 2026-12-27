@@ -71,12 +71,10 @@ fn cbz_does_not_reuse_flags_across_a_clobber() {
                v3:i64 = add v0, v1\n  v4:i64 = const 0x0\n  v5:i1 = icmp eq, v2, v4\n\
                cond_br v5, b1, b2\nb1:\n  exit_direct 0x1008\nb2:\n  exit_direct 0x100c\n";
     let lines = disassemble(src);
-    assert_eq!(count(&lines, "add"), 2, "{lines:#?}");
-    assert_eq!(
-        count(&lines, "cmp"),
-        2,
-        "pending check plus the needed zero compare: {lines:#?}"
-    );
+    // The second sum, whose flags nothing reads, is an `lea`.
+    assert_eq!(count(&lines, "add"), 1, "{lines:#?}");
+    assert!(lines.iter().any(|l| l == "lea rdi,[rbx+rsi]"), "{lines:#?}");
+    assert_eq!(count(&lines, "test"), 1, "the needed zero compare: {lines:#?}");
 }
 
 #[test]
@@ -138,4 +136,36 @@ fn stored_flags_take_one_store_and_one_test() {
         assert_eq!(count(&lines, "sahf"), sahf, "{cc}: {lines:#?}");
         assert_eq!(count(&lines, "test"), 1 - sahf, "{cc}: {lines:#?}");
     }
+}
+
+#[test]
+fn ccmp_chain_branches_on_booleans_and_stores_one_word() {
+    let src = "region 0x1000\nb0:\n  v0:i64 = get_reg x1\n  v1:i64 = get_reg x2\n  v2:flags = sub_flags v0, v1\n\
+               v3:i1 = cond v2, ne\n  v4:i64 = get_reg x3\n  v5:flags = sub_flags v4, v1\n  v6:i1 = cond v5, eq\n\
+               v7:flags = const 0x0\n  v8:flags = select v3, v5, v7\n  set_flags v8\n  v9:i1 = and v3, v6\n\
+               cond_br v9, b1, b2\nb1:\n  exit_direct 0x1008\nb2:\n  exit_direct 0x100c\n";
+    let lines = disassemble(src);
+    assert_eq!(
+        count(&lines, "pext") + count(&lines, "pdep") + count(&lines, "imul"),
+        0,
+        "{lines:#?}"
+    );
+    // The pending-work check is the only other compare, and the `and` of the branch is a `test`.
+    assert_eq!(count(&lines, "cmp"), 3, "{lines:#?}");
+    assert_eq!(count(&lines, "test"), 2, "{lines:#?}");
+    assert_eq!(count(&lines, "and"), 0, "{lines:#?}");
+}
+
+#[test]
+fn bit_fields_and_scaled_adds() {
+    let src = "region 0x1000\nb0:\n  v0:i64 = get_reg x1\n  v1:i64 = get_reg x2\n  v2:i64 = extract v0, 3, 5\n\
+               v3:i64 = const 0x2\n  v4:i64 = shl v1, v3\n  v5:i64 = add v0, v4\n  set_reg x3, v2\n\
+               set_reg x4, v5\n  set_reg x5, v0\n  set_reg x6, v1\n  exit_direct 0x1004\n";
+    let lines = disassemble(src);
+    assert_eq!(count(&lines, "rorx"), 1, "{lines:#?}");
+    assert_eq!(count(&lines, "shl") + count(&lines, "shr"), 0, "{lines:#?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("lea ") && l.ends_with("*4]")),
+        "{lines:#?}"
+    );
 }

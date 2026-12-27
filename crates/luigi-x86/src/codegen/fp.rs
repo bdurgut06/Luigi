@@ -334,8 +334,10 @@ impl Emitter<'_> {
         self.finalize_scalar(x, double);
         self.set_vreg(rd, x);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -420,8 +422,10 @@ impl Emitter<'_> {
         self.finalize_scalar(x, double);
         self.set_vreg(rd, x);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -469,8 +473,10 @@ impl Emitter<'_> {
         self.finalize_scalar(x, double);
         self.set_vreg(rd, x);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -512,8 +518,10 @@ impl Emitter<'_> {
         self.a.alu_rr(Alu::Or, Size::D, Reg::RAX, Reg::RCX);
         self.a.store(Size::W, ctx_mem(ctx::FLAGS), Reg::RAX);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -553,8 +561,10 @@ impl Emitter<'_> {
         self.finalize_scalar(x, out_double);
         self.set_vreg(rd, x);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -617,8 +627,10 @@ impl Emitter<'_> {
         }
         self.finish(v, d);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -666,8 +678,10 @@ impl Emitter<'_> {
         self.set_vreg(rd, x);
         if needs_cold {
             self.a.bind(done);
+            let at = self.at;
             self.stubs.push((
                 cold,
+                at,
                 Stub::FpCold {
                     id,
                     imm,
@@ -844,8 +858,10 @@ impl Emitter<'_> {
         }
         self.set_vreg_q(insn, x);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm: insn,
@@ -925,8 +941,10 @@ impl Emitter<'_> {
                 self.a.sse(Sse::Cvtdq2ps, x, x);
                 self.set_vreg_q(insn, x);
                 self.a.bind(done);
+                let at = self.at;
                 self.stubs.push((
                     cold,
+                    at,
                     Stub::FpCold {
                         id,
                         imm: insn,
@@ -964,8 +982,10 @@ impl Emitter<'_> {
                 }
                 self.set_vreg_q(insn, x);
                 self.a.bind(done);
+                let at = self.at;
                 self.stubs.push((
                     cold,
+                    at,
                     Stub::FpCold {
                         id,
                         imm: insn,
@@ -1028,8 +1048,10 @@ impl Emitter<'_> {
                 self.set_vreg_q(insn, x);
             }
             self.a.bind(done);
+            let at = self.at;
             self.stubs.push((
                 cold,
+                at,
                 Stub::FpCold {
                     id,
                     imm: insn,
@@ -1064,8 +1086,10 @@ impl Emitter<'_> {
                 self.a.jcc(Cc::Ne, cold);
                 self.set_vreg_q(insn, x);
                 self.a.bind(done);
+                let at = self.at;
                 self.stubs.push((
                     cold,
+                    at,
                     Stub::FpCold {
                         id,
                         imm: insn,
@@ -1098,8 +1122,10 @@ impl Emitter<'_> {
                 }
                 self.set_vreg_q(insn, x);
                 self.a.bind(done);
+                let at = self.at;
                 self.stubs.push((
                     cold,
+                    at,
                     Stub::FpCold {
                         id,
                         imm: insn,

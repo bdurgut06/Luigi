@@ -36,7 +36,7 @@ const RECORD_HEADER: usize = 52;
 const CHECKSUM_SIZE: usize = 8;
 const RECORD_MIN: usize = RECORD_HEADER + CHECKSUM_SIZE;
 const WORDS_ENTRY_SIZE: usize = 6;
-const FAULT_SIZE: usize = 40;
+const FAULT_SIZE: usize = 44;
 const EXIT_SIZE: usize = 8;
 const CHECKSUM_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 const CHECKSUM_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -495,6 +495,7 @@ fn encode_fault_site(site: &luigi_x86::FaultSite, out: &mut Vec<u8>) -> Option<(
         is_imm,
         atomic_op,
         aux_reg,
+        recovery,
     } = *site;
     out.extend_from_slice(&u64::try_from(rip_offset).ok()?.to_le_bytes());
     out.extend_from_slice(&u64::try_from(next_rip_offset).ok()?.to_le_bytes());
@@ -509,6 +510,7 @@ fn encode_fault_site(site: &luigi_x86::FaultSite, out: &mut Vec<u8>) -> Option<(
         | (u8::from(unpriv) << 5)
         | (u8::from(is_imm) << 6);
     out.extend_from_slice(&[base_reg, index_reg, scale, val_reg, size, atomic_op, aux_reg, flags]);
+    out.extend_from_slice(&recovery.to_le_bytes());
     Some(())
 }
 
@@ -520,6 +522,7 @@ fn decode_fault_site(r: &mut Reader<'_>) -> Option<luigi_x86::FaultSite> {
     let imm_val = r.i32()?;
     let f = r.take(8)?;
     let flags = f[7];
+    let recovery = r.u32()?;
     Some(luigi_x86::FaultSite {
         rip_offset,
         next_rip_offset,
@@ -540,6 +543,7 @@ fn decode_fault_site(r: &mut Reader<'_>) -> Option<luigi_x86::FaultSite> {
         is_imm: flags & 64 != 0,
         atomic_op: f[5],
         aux_reg: f[6],
+        recovery,
     })
 }
 
@@ -1157,6 +1161,7 @@ mod tests {
             is_imm: seed.is_multiple_of(13),
             atomic_op: s % 6,
             aux_reg: 0xee,
+            recovery: seed.wrapping_mul(0x0101_0101),
         }
     }
 

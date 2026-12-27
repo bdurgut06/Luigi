@@ -9,6 +9,7 @@
 pub mod crypto;
 pub mod flags;
 pub mod fp;
+pub mod recovery;
 pub mod simd;
 
 /// Guest FP/SIMD state passed to every helper call.

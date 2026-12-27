@@ -249,7 +249,10 @@ pub const SOFT_TLB_WRITE: usize = SOFT_TLB_ENTRIES / 2;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FaultEntry {
     pub host_rip: u64,
-    pub next_rip: u64,
+    /// Where to go on once the access is done, relative to `host_rip`.
+    pub next: i32,
+    /// Offset from `host_rip` to the `luigi_helpers::recovery` record that completes the guest state, or 0.
+    pub recovery: u32,
     /// Guest address of the instruction; for EL0, its offset from the page the code runs from (`ctx.pc_page`).
     pub guest_pc: u64,
     pub disp: i32,
@@ -269,6 +272,12 @@ pub struct FaultEntry {
     pub atomic_op: u8,
     /// Auxiliary register (e.g. `expected` register for `FAULT_ATOMIC_CMPXCHG`).
     pub aux_reg: u8,
+}
+
+impl FaultEntry {
+    pub const fn next_rip(&self) -> u64 {
+        self.host_rip.wrapping_add_signed(self.next as i64)
+    }
 }
 
 pub const FAULT_NO_REG: u8 = 0xFF;

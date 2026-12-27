@@ -1,6 +1,6 @@
 //! Shadow 4-level x86-64 page-table management, ASID LRU roots, and chain-patch tracking.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use luigi_mmu::proto::{CODE_FLUSH, FEAT_PCID, PHYSMAP_FLUSH, PHYSMAP_SYNC, VcpuPrivState};
 use luigi_mmu::views::{
@@ -791,11 +791,8 @@ impl ShadowState {
             // Table full: unlink the old cross-page chains, then record this one instead of giving up.
             self.unpatch_all_chains();
         }
-        // SAFETY: `rw_va` is the supervisor-writable alias of the 4-byte aligned `rel32` field.
-        let field = unsafe { AtomicU32::from_ptr(rw_va as *mut u32) };
-        let orig = field.load(Ordering::Relaxed);
         let rel = (target_va as i64 - (site_va as i64 + 4)) as i32 as u32;
-        field.store(rel, Ordering::Release);
+        let orig = write_rel32(rw_va, rel);
         if cross_page {
             self.chains[self.chain_count] = ChainRecord {
                 site_va,
@@ -844,10 +841,21 @@ impl ShadowState {
 /// Restores the original jump of a patched chain.
 fn unpatch(rec: &ChainRecord) {
     if let Some(rw_va) = code_exec_to_rw(rec.site_va) {
-        // SAFETY: `rw_va` is the supervisor-writable alias of the 4-byte aligned `rel32` field.
-        let field = unsafe { AtomicU32::from_ptr(rw_va as *mut u32) };
-        field.store(rec.orig_rel32, Ordering::Release);
+        write_rel32(rw_va, rec.orig_rel32);
     }
+}
+
+/// Replaces the `rel32` field at `rw_va` and returns its old value. The code generator keeps the field within one
+/// aligned 8-byte word, which is stored as a whole, so that other vCPUs see the old or the new jump.
+fn write_rel32(rw_va: u64, rel: u32) -> u32 {
+    let shift = 8 * (rw_va % 8);
+    // SAFETY: `rw_va` is the supervisor-writable alias of a `rel32` field, whose aligned 8-byte word is in the same
+    // page. Only the field changes; concurrent patches of this word are patches of this field.
+    let word = unsafe { AtomicU64::from_ptr((rw_va & !7) as *mut u64) };
+    let old = word.load(Ordering::Relaxed);
+    let mask = u64::from(u32::MAX) << shift;
+    word.store((old & !mask) | u64::from(rel) << shift, Ordering::Release);
+    (old >> shift) as u32
 }
 
 /// The current ASID. `TCR_EL1.A1` selects which `TTBRx_EL1` holds it (Linux uses `TTBR1_EL1`).

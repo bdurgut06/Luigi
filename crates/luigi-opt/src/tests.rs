@@ -1,5 +1,5 @@
 use luigi_ir::interp::{self, Exit};
-use luigi_ir::{Region, text, verify};
+use luigi_ir::{Region, UnaryOp, text, verify};
 
 use crate::*;
 
@@ -209,4 +209,70 @@ fn flags_and_registers_before_a_load_in_the_middle_are_kept() {
     let out = run_pass(src, forward_guest_state);
     assert_eq!(out.matches("set_reg x0").count(), 2, "{out}");
     assert_eq!(out.matches("set_flags").count(), 2, "{out}");
+}
+
+#[test]
+fn clz_of_rbit_counts_trailing_zeros() {
+    for ty in ["i32", "i64"] {
+        let src = format!(
+            "region 0x0\nb0:\n  v0:i64 = get_reg x1\n  v1:{ty} = {}\n  v2:{ty} = rbit v1\n  v3:{ty} = clz v2\n\
+             {}  exit_direct 0x4\n",
+            if ty == "i32" { "trunc v0" } else { "add v0, v0" },
+            if ty == "i32" {
+                "  v4:i64 = zext v3\n  set_reg x0, v4\n"
+            } else {
+                "  set_reg x0, v3\n"
+            },
+        );
+        let mut r = text::parse(&src).unwrap();
+        optimize(&mut r);
+        let out = text::print(&r);
+        assert!(
+            out.contains("ctz v") && !out.contains("rbit") && !out.contains("clz"),
+            "{out}"
+        );
+    }
+    for bits in [32, 64] {
+        assert_eq!(interp::eval_unary(UnaryOp::Ctz, 0, bits), u128::from(bits));
+    }
+}
+
+/// `cond(select(c, F, K), cc)` must mean the same before and after the rewrite, whether or not `K` satisfies `cc`.
+#[test]
+fn conditional_compares_become_boolean_logic() {
+    for nzcv in 0..16u8 {
+        for cc in ["eq", "cs", "mi", "vs", "hi", "ge", "gt", "le"] {
+            let src = format!(
+                "region 0x0\nb0:\n  v0:i64 = get_reg x1\n  v1:i64 = get_reg x2\n  v2:flags = sub_flags v0, v1\n\
+                 v3:i1 = cond v2, ne\n  v4:i64 = get_reg x3\n  v5:flags = sub_flags v4, v1\n\
+                 v6:flags = const 0x{nzcv:x}\n  v7:flags = select v3, v5, v6\n  set_flags v7\n\
+                 v8:i1 = cond v7, {cc}\n  v9:i64 = zext v8\n  set_reg x0, v9\n  exit_direct 0x4\n"
+            );
+            let before = text::parse(&src).unwrap();
+            let mut after = before.clone();
+            optimize(&mut after);
+            let out = text::print(&after);
+            assert!(out.contains(":i1 = and v") || out.contains(":i1 = or v"), "{out}");
+            for (x1, x2, x3) in [(1, 1, 1), (1, 2, 3), (2, 1, 0), (0, 1, 1), (u64::MAX, 1, 1 << 63)] {
+                let run = |r: &Region| {
+                    let mut state = luigi_ir::GuestState::default();
+                    (state.regs[1], state.regs[2], state.regs[3]) = (x1, x2, x3);
+                    let exit: Exit = interp::run(r, &mut state, &mut NoMemory);
+                    (exit, state)
+                };
+                assert_eq!(run(&before), run(&after), "{out}");
+            }
+        }
+    }
+}
+
+struct NoMemory;
+
+impl interp::Memory for NoMemory {
+    fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), interp::Fault> {
+        unreachable!()
+    }
+    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), interp::Fault> {
+        unreachable!()
+    }
 }

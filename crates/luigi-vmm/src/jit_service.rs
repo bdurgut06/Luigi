@@ -1667,7 +1667,8 @@ fn convert_fault_site(entry_va: u64, s: &luigi_x86::FaultSite) -> FaultEntry {
     }
     FaultEntry {
         host_rip: entry_va + s.rip_offset as u64,
-        next_rip: entry_va + s.next_rip_offset as u64,
+        next: (s.next_rip_offset as i64 - s.rip_offset as i64) as i32,
+        recovery: s.recovery.saturating_sub(s.rip_offset as u32),
         guest_pc: s.guest_pc,
         disp: s.disp,
         imm_val: s.imm_val,
@@ -1786,6 +1787,7 @@ mod tests {
             is_imm: false,
             atomic_op: 0,
             aux_reg: 0xFF,
+            recovery: 0,
         }
     }
 

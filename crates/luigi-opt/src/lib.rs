@@ -6,7 +6,9 @@
 
 #![forbid(unsafe_code)]
 
-use luigi_ir::{BinaryOp, ExtOp, GuestReg, Inst, PlainSysReg, Region, Type, Value, interp, mask, verify};
+use luigi_ir::{
+    BinaryOp, Cond, ExtOp, GuestReg, Inst, PlainSysReg, Region, Type, UnaryOp, Value, interp, mask, verify,
+};
 
 /// Runs the standard pass pipeline. In debug builds the region is verified after every pass.
 pub fn optimize(region: &mut Region) {
@@ -21,6 +23,8 @@ pub fn optimize(region: &mut Region) {
     check(region, "forward_guest_state");
     fold_constants(region);
     check(region, "fold_constants");
+    lower_conditional_compares(region);
+    check(region, "lower_conditional_compares");
     eliminate_dead_code(region);
     check(region, "eliminate_dead_code");
 }
@@ -283,6 +287,7 @@ pub fn fold_constants(region: &mut Region) {
                 match replacement {
                     Simplified::Value(r) => subst.insert(v, r),
                     Simplified::Const(c) => *region.inst_mut(v) = Inst::Const { value: c },
+                    Simplified::Inst(i) => *region.inst_mut(v) = i,
                 }
             } else if let Some(key) = narrowing(region, &inst, v) {
                 match narrowed.iter().find(|(k, _)| *k == key) {
@@ -315,6 +320,8 @@ fn narrowing(region: &Region, inst: &Inst, v: Value) -> Option<Narrowing> {
 enum Simplified {
     Value(Value),
     Const(u128),
+    /// Another instruction of the same result type.
+    Inst(Inst),
 }
 
 fn simplify(region: &Region, inst: &Inst, v: Value) -> Option<Simplified> {
@@ -341,6 +348,17 @@ fn simplify(region: &Region, inst: &Inst, v: Value) -> Option<Simplified> {
                 _ => None,
             }
         }
+        // `clz(rbit x)`, how A64 counts trailing zeros. Both give the width for zero.
+        Inst::Unary { op: UnaryOp::Clz, arg } => match *region.inst(arg) {
+            Inst::Unary {
+                op: UnaryOp::Rbit,
+                arg: inner,
+            } => Some(Simplified::Inst(Inst::Unary {
+                op: UnaryOp::Ctz,
+                arg: inner,
+            })),
+            _ => None,
+        },
         Inst::Ext { op: ExtOp::Trunc, arg } => match *region.inst(arg) {
             // trunc(zext/sext(x)) to x's own type is x.
             Inst::Ext {
@@ -373,6 +391,60 @@ fn simplify(region: &Region, inst: &Inst, v: Value) -> Option<Simplified> {
         } if width as u32 == region.ty(arg).bits() => Some(Simplified::Value(arg)),
         _ => None,
     }
+}
+
+/// Turns a condition on the flags of a `CCMP`/`CCMN`, `cond(select(c, F, K), cc)` with constant `K`, into boolean
+/// logic on `c` and `cond(F, cc)`: `!c | cond(F, cc)` if `K` satisfies `cc`, else `c & cond(F, cc)`. The backend
+/// then needs no NZCV value for it. Chains work because `c` is rewritten before its users.
+pub fn lower_conditional_compares(region: &mut Region) {
+    for b in region.blocks().collect::<Vec<_>>() {
+        let mut i = 0;
+        while i < region.block_insts(b).len() {
+            let v = region.block_insts(b)[i];
+            if let Some((c, then, holds, cc)) = conditional_compare(region, v) {
+                let pc = region.inst_pc(v);
+                let mut insert = |region: &mut Region, inst: Inst| {
+                    let new = region.push_inst_at(inst, Some(Type::I1), pc);
+                    region.block_insts_mut(b).insert(i, new);
+                    i += 1;
+                    new
+                };
+                let inner = insert(region, Inst::Cond { flags: then, cc });
+                let (op, lhs) = if holds {
+                    let not = Inst::Unary {
+                        op: UnaryOp::Not,
+                        arg: c,
+                    };
+                    (BinaryOp::Or, insert(region, not))
+                } else {
+                    (BinaryOp::And, c)
+                };
+                *region.inst_mut(v) = Inst::Binary { op, lhs, rhs: inner };
+            }
+            i += 1;
+        }
+    }
+}
+
+/// For `v = cond(select(c, F, K), cc)` with `F` computed by an instruction and `K` constant: `c`, `F`, whether `K`
+/// satisfies `cc`, and `cc`.
+fn conditional_compare(region: &Region, v: Value) -> Option<(Value, Value, bool, Cond)> {
+    let Inst::Cond { flags, cc } = *region.inst(v) else {
+        return None;
+    };
+    let Inst::Select { cond, then, els } = *region.inst(flags) else {
+        return None;
+    };
+    let computed = matches!(
+        region.inst(then),
+        Inst::AddFlags { .. }
+            | Inst::SubFlags { .. }
+            | Inst::AdcFlags { .. }
+            | Inst::SbcFlags { .. }
+            | Inst::LogicFlags { .. }
+    );
+    let k = region.as_const(els)?;
+    computed.then(|| (cond, then, cc.holds(k as u8), cc))
 }
 
 /// Removes instructions without side effects whose results are unused.
