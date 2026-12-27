@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -182,12 +181,17 @@ struct MmapBuf {
 unsafe impl Send for MmapBuf {}
 
 impl MmapBuf {
+    /// Private zeroed memory, never executable in the host. From 2 MiB on it is aligned to 2 MiB and asks for huge
+    /// pages: with nested paging the CPU caches translations in the smaller of the guest's and the host's page size, so
+    /// the VM's 2 MiB mappings are worth nothing without them. Translated code needs them most.
     fn anon(len: usize) -> io::Result<MmapBuf> {
+        const HUGE: usize = 2 << 20;
+        let padding = if len >= HUGE { HUGE } else { 0 };
         // SAFETY: fresh anonymous RW mapping.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                len,
+                len + padding,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
@@ -197,41 +201,22 @@ impl MmapBuf {
         if p == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(MmapBuf {
-            ptr: NonNull::new(p.cast()).expect("mmap does not return null"),
-            len,
-        })
-    }
-
-    fn memfd(name: &std::ffi::CStr, len: usize) -> io::Result<MmapBuf> {
-        // SAFETY: valid C string, plain flags.
-        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: freshly created fd owned here.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        // SAFETY: plain ftruncate on owned memfd.
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Host maps code cache RW and NON-EXECUTABLE (W^X / ADR-007).
-        // SAFETY: fresh shared RW mapping of our owned memfd.
-        let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+        let mut start = p.cast::<u8>();
+        if padding != 0 {
+            let before = start.align_offset(HUGE);
+            // SAFETY: `before < HUGE` and `len` is a multiple of the page size, so both ranges are unused whole pages of
+            // the mapping. The advice does not change the contents, and a kernel without huge pages may refuse it.
+            unsafe {
+                if before != 0 {
+                    libc::munmap(p, before);
+                }
+                start = start.add(before);
+                libc::munmap(start.add(len).cast(), padding - before);
+                libc::madvise(start.cast(), len, libc::MADV_HUGEPAGE);
+            }
         }
         Ok(MmapBuf {
-            ptr: NonNull::new(p.cast()).expect("mmap does not return null"),
+            ptr: NonNull::new(start).expect("mmap does not return null"),
             len,
         })
     }
@@ -354,7 +339,7 @@ impl Machine {
 
         let mut stub_mem = MmapBuf::anon(STUB_SIZE)?;
         let mut ctrl_mem = MmapBuf::anon(CTRL_SIZE)?;
-        let mut code_mem = MmapBuf::memfd(c"luigi-code-vm", CODE_RW_SIZE)?;
+        let mut code_mem = MmapBuf::anon(CODE_RW_SIZE)?;
         let ram_mem = MmapBuf::anon(config.ram_size)?;
 
         // Load embedded `luigi-stub` ELF into stub_mem.

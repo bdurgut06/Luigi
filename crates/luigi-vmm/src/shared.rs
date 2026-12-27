@@ -904,7 +904,7 @@ impl ExternalVm {
 
         let mut stub_mem = MmapBuf::anon(STUB_SIZE)?;
         let mut ctrl_mem = MmapBuf::anon(CTRL_SIZE)?;
-        let mut code_mem = MmapBuf::memfd(c"luigi-code-ext", CODE_RW_SIZE)?;
+        let mut code_mem = MmapBuf::anon(CODE_RW_SIZE)?;
 
         let stub_elf = elf::parse(STUB_IMAGE).map_err(VmmError::Elf)?;
         load_stub(&mut stub_mem, &stub_elf)?;

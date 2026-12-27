@@ -173,10 +173,12 @@ before a possibly faulting access, so guest state stays precise at faults. Pass 
   round-trip tests.
 - **Instruction selection:** a tree-pattern matcher over IR with per-tier rules (`v3`, `v4`, plus optional extension
   features). The tier is chosen once at startup from CPUID. See [host CPU](host-cpu.md).
-- **Code cache:** a memfd-backed memslot. The host maps it **RW and non-executable**, and the VM maps it
-  **read-only + executable**, so W^X holds and generated code never runs in the host process. Blocks carry exit
-  stubs that the stub can patch for chaining through a supervisor-only RW alias.
-- **Status (M2/M8, hosted mode):** for tests and `luigi-harness`, `luigi-jit` maps the same kind of memfd twice
+- **Code cache:** a memslot backed by huge pages of anonymous memory. With 4 KiB pages in the host, nested paging
+  splits the VM's 2 MiB mappings again, and a kernel build in the guest had 100 times as many instruction TLB misses.
+  The host maps it **RW and non-executable**, and the VM maps it **read-only + executable**, so W^X holds and
+  generated code never runs in the host process. Blocks carry exit stubs that the stub can patch for chaining through
+  a supervisor-only RW alias.
+- **Status (M2/M8, hosted mode):** for tests and `luigi-harness`, `luigi-jit` maps a memfd twice
   in its own process (RW alias + RX view) and runs translations there on a flat 4 GiB guest memory reached through
   `GS` with 32-bit addressing. Blocks are laid out in reverse postorder: the main superblock path first, side exits
   after it. A direct exit is a `jmp rel32` with a 4-byte-aligned `rel32`, first aimed at a stub that reports the
