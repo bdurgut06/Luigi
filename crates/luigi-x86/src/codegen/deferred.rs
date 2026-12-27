@@ -81,7 +81,10 @@ impl Deferred {
     /// Finds the writes that can be deferred. Only the chain of blocks from the region's entry is searched, in which each
     /// block ends with a branch to the next one or out of the region.
     pub(super) fn find(r: &Region, sel: &Selection, cfg: &Config) -> Deferred {
-        let mut out = Deferred::default();
+        let mut out = Deferred {
+            items: Vec::with_capacity(16),
+            exits: Vec::new(),
+        };
         let mut open_regs: [Option<Item>; 32] = [None; 32];
         let mut open_flags: Option<Item> = None;
         // The last positions that need registers, and flags that are not in EFLAGS.
@@ -98,7 +101,18 @@ impl Deferred {
             }
         };
 
-        let preds = r.predecessors();
+        // How many edges lead to each block, counted at the first branch.
+        let preds = std::cell::OnceCell::new();
+        let count_preds = || {
+            let mut counts = vec![0u32; r.num_blocks()];
+            for &b in &sel.order {
+                for s in r.successors(b) {
+                    counts[s.index()] += 1;
+                }
+            }
+            counts
+        };
+        let has_one_pred = |b: Block| preds.get_or_init(count_preds)[b.index()] == 1;
         let mut block = sel.order[0];
         loop {
             for &v in r.block_insts(block) {
@@ -144,14 +158,14 @@ impl Deferred {
             let (cond, then, els) = match *r.inst(last) {
                 Inst::CondBr { cond, then, els } => (cond, then, els),
                 // A branch whose condition turned out to be constant.
-                Inst::Br { target } if preds[target.index()].len() == 1 => {
+                Inst::Br { target } if has_one_pred(target) => {
                     block = target;
                     continue;
                 }
                 _ => break,
             };
             let leaves = |b: Block| match *r.block_insts(b) {
-                [v] if preds[b.index()].len() == 1 => match *r.inst(v) {
+                [v] if has_one_pred(b) => match *r.inst(v) {
                     Inst::ExitDirect { pc } => Some(pc),
                     _ => None,
                 },
@@ -162,7 +176,7 @@ impl Deferred {
                 (None, Some(pc)) => (els, pc, then),
                 _ => break,
             };
-            if preds[next.index()].len() != 1 {
+            if !has_one_pred(next) {
                 break;
             }
             let at = sel.pos[last.index()];

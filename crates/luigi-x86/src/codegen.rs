@@ -111,6 +111,11 @@ fn slow_pext(vendor: &[u8; 12], family: u32) -> bool {
 }
 
 fn has_slow_pext() -> bool {
+    static SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SLOW.get_or_init(cpuid_slow_pext)
+}
+
+fn cpuid_slow_pext() -> bool {
     use std::arch::x86_64::__cpuid;
     let id = __cpuid(0);
     let mut vendor = [0; 12];
@@ -138,6 +143,12 @@ fn require(features: &[(&str, bool)]) -> Result<(), String> {
 /// Fails, naming what is missing, if the host is below x86-64-v3 or lacks FSGSBASE, which is not part of v3 but which
 /// the stub cannot do without.
 fn require_baseline() -> Result<(), String> {
+    // `cpuid` is slow, and traps in a virtual machine.
+    static BASELINE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    BASELINE.get_or_init(check_baseline).clone()
+}
+
+fn check_baseline() -> Result<(), String> {
     use std::arch::is_x86_feature_detected as has;
     use std::arch::x86_64::{__cpuid, __cpuid_count};
     let fsgsbase = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & 1 != 0;
@@ -408,6 +419,7 @@ const fn is_flags_producer(inst: &Inst) -> bool {
 fn schedule_flags(region: &mut Region) {
     // `(i, is not set_flags, j)`: instruction `j` of the block moves to just behind `i`, and set_flags go first.
     let mut moves: Vec<(usize, bool, usize)> = Vec::new();
+    let mut order = Vec::new();
     for b in region.blocks() {
         moves.clear();
         let insts = region.block_insts(b);
@@ -436,7 +448,8 @@ fn schedule_flags(region: &mut Region) {
             continue;
         }
         moves.sort_unstable();
-        let mut order = Vec::with_capacity(insts.len());
+        order.clear();
+        order.reserve(insts.len());
         let mut next = moves.iter().peekable();
         for (i, &v) in insts.iter().enumerate() {
             if moves.iter().any(|&(_, _, j)| j == i) {
@@ -447,7 +460,8 @@ fn schedule_flags(region: &mut Region) {
                 order.push(insts[j]);
             }
         }
-        *region.block_insts_mut(b) = order;
+        // The old list becomes the buffer for the next block.
+        std::mem::swap(region.block_insts_mut(b), &mut order);
     }
 }
 
@@ -544,11 +558,8 @@ struct Users {
 }
 
 impl Users {
-    fn new(r: &Region, linear: &[Value]) -> Users {
-        let mut start = vec![0u32; r.num_insts() + 1];
-        for &v in linear {
-            r.inst(v).for_each_arg(|a| start[a.index()] += 1);
-        }
+    /// `start` holds the number of uses of each value by the instructions of `linear`, and one more element, 0.
+    fn new(r: &Region, linear: &[Value], mut start: Vec<u32>) -> Users {
         // Turn the counts into the end of each range; filling the ranges from the back makes them the starts.
         let mut total = 0;
         for s in &mut start {
@@ -579,6 +590,8 @@ fn uses_soft_tlb(r: &Region, cfg: &Config, unpriv: bool) -> bool {
 
 struct Selection {
     order: Vec<Block>,
+    /// The linear position at which each block of `order` starts, and the end of the last one.
+    block_starts: Vec<usize>,
     /// Linear position of each placed instruction (`usize::MAX` if unreachable).
     pos: Vec<usize>,
     kind: Vec<Kind>,
@@ -614,17 +627,49 @@ impl Selection {
         let order = r.reverse_postorder();
         let mut pos = vec![usize::MAX; n];
         let mut linear = Vec::with_capacity(n);
+        let mut block_starts = Vec::with_capacity(order.len() + 1);
+        let mut kind = vec![Kind::None; n];
+        let mut use_counts = vec![0u32; n + 1];
+        // The instructions that the patterns below start from, and whether the others occur at all.
+        let mut producers = Vec::with_capacity(16);
+        let mut compares = Vec::with_capacity(16);
+        let mut accesses = Vec::with_capacity(16);
+        let (mut get_flags, mut logic) = (false, false);
         for &b in &order {
+            block_starts.push(linear.len());
             for &v in r.block_insts(b) {
                 pos[v.index()] = linear.len();
                 linear.push(v);
+                let inst = r.inst(v);
+                inst.for_each_arg(|a| use_counts[a.index()] += 1);
+                match inst {
+                    Inst::Icmp { .. } | Inst::Cond { .. } => compares.push(v),
+                    Inst::Load { .. } | Inst::Store { .. } => accesses.push(v),
+                    Inst::GetFlags => get_flags = true,
+                    Inst::Binary {
+                        op: BinaryOp::And | BinaryOp::Or,
+                        ..
+                    } => logic = true,
+                    _ if is_flags_producer(inst) => producers.push(v),
+                    _ => {}
+                }
+                let Some(ty) = r.data(v).ty else { continue };
+                if ty.bits() > 64 || !(ty.is_int() || ty == Type::Flags) {
+                    return Err(unsupported(format!("values of type {ty}")));
+                }
+                kind[v.index()] = match inst {
+                    Inst::Const { value } => Kind::Const(value.get() as u64),
+                    _ => Kind::Reg,
+                };
             }
         }
-        let users = Users::new(r, &linear);
+        block_starts.push(linear.len());
+        let users = Users::new(r, &linear, use_counts);
         let mut sel = Selection {
             order,
+            block_starts,
             pos,
-            kind: vec![Kind::None; n],
+            kind,
             emit_pos: vec![usize::MAX; n],
             users,
             addrs: vec![None; n],
@@ -637,24 +682,10 @@ impl Selection {
             needs_flags: vec![false; n],
         };
 
-        // Types and constants.
-        for &v in &linear {
-            let Some(ty) = r.data(v).ty else { continue };
-            if ty.bits() > 64 || !(ty.is_int() || ty == Type::Flags) {
-                return Err(unsupported(format!("values of type {ty}")));
-            }
-            sel.kind[v.index()] = match r.inst(v) {
-                Inst::Const { value } => Kind::Const(*value as u64),
-                _ => Kind::Reg,
-            };
-        }
-
         // Flags producers whose consumers all sit right behind them and can read EFLAGS.
-        for (k, &v) in linear.iter().enumerate() {
+        for &v in &producers {
+            let k = sel.pos[v.index()];
             let inst = r.inst(v);
-            if !is_flags_producer(inst) {
-                continue;
-            }
             let p = polarity(inst);
             let users = sel.users.of(v);
             let group_end = linear[k + 1..]
@@ -681,18 +712,15 @@ impl Selection {
         sel.find_packed_flags(r, &linear);
 
         // Conditions folded into their branch or select.
-        for &v in &linear {
+        for &v in &compares {
             let inst = r.inst(v);
-            if !matches!(inst, Inst::Cond { .. } | Inst::Icmp { .. }) {
-                continue;
-            }
             let [u] = *sel.users.of(v) else { continue };
             let fusable_user = match r.inst(u) {
                 Inst::CondBr { .. } => true,
                 Inst::Select { cond, then, els } => *cond == v && *then != v && *els != v,
                 _ => false,
             };
-            if !fusable_user || sel.block_of(r, u) != sel.block_of(r, v) {
+            if !fusable_user || sel.block_of(u) != sel.block_of(v) {
                 continue;
             }
             // Such a condition reads the EFLAGS of its producer, so it stays behind it.
@@ -714,17 +742,19 @@ impl Selection {
             }
         }
 
-        sel.fold_boolean_logic(r, &linear);
+        if logic {
+            sel.fold_boolean_logic(r, &linear);
+        }
 
         // get_flags read directly from the context by its conds, if no set_flags intervenes.
-        for &v in &linear {
+        for &v in linear.iter().filter(|_| get_flags) {
             if !matches!(r.inst(v), Inst::GetFlags) {
                 continue;
             }
             let users = sel.users.of(v);
             let ok = !users.is_empty()
                 && users.iter().all(|&u| {
-                    if !matches!(r.inst(u), Inst::Cond { .. }) || sel.block_of(r, u) != sel.block_of(r, v) {
+                    if !matches!(r.inst(u), Inst::Cond { .. }) || sel.block_of(u) != sel.block_of(v) {
                         return false;
                     }
                     let at = if sel.kind[u.index()] == Kind::Folded {
@@ -742,7 +772,7 @@ impl Selection {
         }
 
         // Address folding.
-        for &v in &linear {
+        for &v in &accesses {
             let addr = match r.inst(v) {
                 Inst::Load { addr, .. } | Inst::Store { addr, .. } => *addr,
                 _ => continue,
@@ -752,7 +782,7 @@ impl Selection {
         }
 
         // Bit tests: `(x & bit) == 0` becomes `bt x, bit` when the masked value has no other user.
-        for &v in &linear {
+        for &v in &compares {
             let Inst::Icmp {
                 cc: cc @ (IntCC::Eq | IntCC::Ne),
                 lhs,
@@ -809,7 +839,7 @@ impl Selection {
         }
 
         // Flags producers reuse the EFLAGS of the arithmetic instruction right before them.
-        for &v in &linear {
+        for &v in &producers {
             // Aliases emit nothing.
             let Some(&prev) = linear[..sel.pos[v.index()]]
                 .iter()
@@ -818,7 +848,7 @@ impl Selection {
             else {
                 continue;
             };
-            if sel.kind[prev.index()] != Kind::Reg || sel.block_of(r, prev) != sel.block_of(r, v) {
+            if sel.kind[prev.index()] != Kind::Reg || sel.block_of(prev) != sel.block_of(v) {
                 continue;
             }
             let cur = r.inst(v);
@@ -865,11 +895,12 @@ impl Selection {
             };
             if from && matches!(sel.kind[v.index()], Kind::Eflags | Kind::Reg) {
                 sel.flags_from[v.index()] = Some(prev);
+                sel.needs_flags[prev.index()] = true;
             }
         }
 
         // A zero comparison of a value just computed reads the ZF that the arithmetic left behind.
-        for &v in &linear {
+        for &v in &compares {
             let Inst::Icmp { cc, lhs, rhs } = *r.inst(v) else {
                 continue;
             };
@@ -912,17 +943,10 @@ impl Selection {
                     .all(|&x| sel.keeps_alu_flags(r, x, to, v, cfg))
             {
                 sel.zero_from[v.index()] = Some(arg);
+                sel.needs_flags[arg.index()] = true;
             }
         }
 
-        for &v in &linear {
-            for p in [sel.flags_from[v.index()], sel.zero_from[v.index()]]
-                .into_iter()
-                .flatten()
-            {
-                sel.needs_flags[p.index()] = true;
-            }
-        }
         Ok(sel)
     }
 
@@ -985,7 +1009,7 @@ impl Selection {
                 Inst::Select { cond, then, els } => cond == v && then != v && els != v,
                 _ => false,
             };
-            if !decides || self.block_of(r, u) != self.block_of(r, v) {
+            if !decides || self.block_of(u) != self.block_of(v) {
                 continue;
             }
             self.kind[v.index()] = Kind::Folded;
@@ -1018,7 +1042,7 @@ impl Selection {
             }
             for (shifted, other) in [(rhs, lhs), (lhs, rhs)] {
                 if self.single_user_is(shifted, v)
-                    && self.block_of(r, shifted) == self.block_of(r, v)
+                    && self.block_of(shifted) == self.block_of(v)
                     && !matches!(self.kind[other.index()], Kind::Const(_) | Kind::Folded)
                     && self
                         .scaled(r, shifted)
@@ -1165,17 +1189,11 @@ impl Selection {
         }
     }
 
-    fn block_of(&self, r: &Region, v: Value) -> Option<Block> {
+    /// The block that holds `v`, or `None` if it is unreachable.
+    fn block_of(&self, v: Value) -> Option<Block> {
         let p = self.pos[v.index()];
-        let mut start = 0;
-        for &b in &self.order {
-            let len = r.block_insts(b).len();
-            if p < start + len {
-                return Some(b);
-            }
-            start += len;
-        }
-        None
+        let after = self.block_starts.partition_point(|&start| start <= p);
+        self.order.get(after - 1).copied()
     }
 
     /// True if emitting `x` leaves EFLAGS from `producer` intact (`cond` is the fused condition being checked).
@@ -1382,8 +1400,6 @@ fn context_slots(r: &Region, sel: &Selection) -> Vec<Option<(u32, usize)>> {
 
 fn allocate(r: &Region, sel: &Selection, deferred: &mut Deferred, cfg: &Config) -> Result<Alloc, CodegenError> {
     let n = r.num_insts();
-    // Intervals [start, end] for register values, in start order.
-    let mut intervals: Vec<(usize, usize, Value)> = Vec::with_capacity(n);
     // The last use of each value, or of any alias of it.
     let mut ends = vec![0usize; n];
     for v in (0..n as u32).map(Value) {
@@ -1391,29 +1407,31 @@ fn allocate(r: &Region, sel: &Selection, deferred: &mut Deferred, cfg: &Config) 
             let end = &mut ends[sel.root(v).index()];
             for u in sel.users.of(v) {
                 // A flags producer that reuses the preceding arithmetic's EFLAGS does not read its operands.
-                if is_flags_producer(r.inst(*u)) && sel.flags_from[u.index()].is_some() {
+                if sel.flags_from[u.index()].is_some() && is_flags_producer(r.inst(*u)) {
                     continue;
                 }
                 *end = (*end).max(sel.emit_pos[u.index()]);
             }
         }
     }
-    for v in (0..n as u32).map(Value) {
-        if sel.kind[v.index()] == Kind::Reg {
-            let start = sel.pos[v.index()];
-            intervals.push((start, ends[v.index()].max(start), v));
+    // Intervals [start, end] for register values, in start order.
+    let mut intervals: Vec<(usize, usize, Value)> = Vec::with_capacity(n);
+    for &b in &sel.order {
+        for &v in r.block_insts(b) {
+            if sel.kind[v.index()] == Kind::Reg {
+                let start = sel.pos[v.index()];
+                intervals.push((start, ends[v.index()].max(start), v));
+            }
         }
     }
-    intervals.sort();
 
-    let avail: Vec<Reg> = ALLOCATABLE
-        .iter()
-        .copied()
-        .filter(|&r| r != Reg::R14 || matches!(cfg.mem_mode, MemMode::Hosted32 | MemMode::Flat64))
-        .collect();
-    let regs: Vec<Reg> = avail.iter().copied().take(cfg.max_regs.clamp(1, avail.len())).collect();
+    let r14_free = matches!(cfg.mem_mode, MemMode::Hosted32 | MemMode::Flat64);
+    let avail = ALLOCATABLE.iter().copied().filter(|&r| r != Reg::R14 || r14_free);
+    let mut free: Vec<Reg> = Vec::with_capacity(ALLOCATABLE.len());
+    free.extend(avail.take(cfg.max_regs.max(1)));
+    free.reverse();
+    let num_regs = free.len();
     let mut loc = vec![Loc::None; n];
-    let mut free: Vec<Reg> = regs.iter().rev().copied().collect();
     // Latest end of any interval placed in each spill slot. A spilled interval lives in its slot from its start,
     // which for a victim lies in the past, so a slot is only reused once everything in it ended before then.
     let mut slot_end: Vec<usize> = Vec::new();
@@ -1430,10 +1448,11 @@ fn allocate(r: &Region, sel: &Selection, deferred: &mut Deferred, cfg: &Config) 
         Ok(Loc::Spill(slot as u32))
     };
     // Active register intervals: (start, end, value).
-    let mut active: Vec<(usize, usize, Value)> = Vec::with_capacity(regs.len());
+    let mut active: Vec<(usize, usize, Value)> = Vec::with_capacity(num_regs);
     // Deferred writes want some values to stay in their registers for longer, if nothing else needs those.
     let needs = deferred.needs(sel, n);
-    let in_context = context_slots(r, sel);
+    // Only needed once the registers run out.
+    let in_context = std::cell::OnceCell::new();
 
     for &(start, end, v) in &intervals {
         // Expire intervals that ended before this one starts.
@@ -1487,7 +1506,7 @@ fn allocate(r: &Region, sel: &Selection, deferred: &mut Deferred, cfg: &Config) 
         }
         // The slot in the context block that holds `v` for as long as it is needed.
         let context_slot = |v: Value, end: usize| {
-            let (slot, until) = in_context[v.index()]?;
+            let (slot, until) = in_context.get_or_init(|| context_slots(r, sel))[v.index()]?;
             (end.max(needs[v.index()]) < until).then_some(Loc::Spill(slot))
         };
         // A value that the context block still has needs no spill code. Otherwise spill whichever of the active
@@ -3454,12 +3473,11 @@ impl<'a> Emitter<'a> {
     /// Stores the deferred writes that a side exit needs, at the start of its cold block.
     fn store_pending(&mut self, exit: &SideExit) {
         // Flags first: they may still be in EFLAGS, which the stores do not change.
-        let (flags, regs): (Vec<What>, Vec<What>) = self
-            .deferred
-            .pending(exit.at)
-            .map(|item| item.what)
-            .partition(|what| !matches!(what, What::Reg { .. }));
-        for what in flags.into_iter().chain(regs) {
+        let deferred = self.deferred;
+        let is_reg = |what: &What| matches!(what, What::Reg { .. });
+        let flags = deferred.pending(exit.at).filter(|item| !is_reg(&item.what));
+        let regs = deferred.pending(exit.at).filter(|item| is_reg(&item.what));
+        for what in flags.chain(regs).map(|item| item.what) {
             match what {
                 What::Reg { reg, value } => self.store_reg(abi::ctx::REGS + 8 * i32::from(reg), value),
                 What::ConstFlags(nzcv) => {
@@ -3516,11 +3534,13 @@ impl<'a> Emitter<'a> {
     /// Builds the recovery records of all fault sites.
     fn recovery_records(&self) -> Records {
         let mut records = Records {
-            bytes: Vec::new(),
+            bytes: Vec::with_capacity(8 * self.fault_sites.len()),
             offsets: Vec::with_capacity(self.fault_sites.len()),
         };
-        // Accesses next to each other often have the same record.
-        let mut recent: Vec<(Vec<recovery::Item>, usize)> = Vec::new();
+        // Accesses next to each other often have the same record. For each distinct one: its items, as a range of
+        // `items`, and its offset.
+        let mut recent: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+        let mut items: Vec<recovery::Item> = Vec::new();
         for (site, &at) in self.fault_sites.iter().zip(&self.fault_positions) {
             let source = |v: Value| match (self.konst(v), self.loc[v.index()]) {
                 (Some(c), _) => Source::Imm(c),
@@ -3531,32 +3551,31 @@ impl<'a> Emitter<'a> {
                 (_, Loc::Spill(s)) => Source::Slot(s as u8),
                 (_, Loc::None) => panic!("{v:?} has no location"),
             };
-            let items: Vec<recovery::Item> = self
-                .deferred
-                .pending(at)
-                .map(|item| match item.what {
-                    What::Reg { reg, value } => recovery::Item::Reg {
-                        reg,
-                        value: source(value),
-                    },
-                    What::ConstFlags(nzcv) => recovery::Item::ConstFlags(nzcv),
-                    What::Flags { op, a, b, .. } => recovery::Item::Flags {
-                        op,
-                        wide: self.ty(a).bits() > 32,
-                        a: source(a),
-                        b: b.map_or(Source::Imm(0), source),
-                    },
-                })
-                .collect();
-            if items.is_empty() {
+            let start = items.len();
+            items.extend(self.deferred.pending(at).map(|item| match item.what {
+                What::Reg { reg, value } => recovery::Item::Reg {
+                    reg,
+                    value: source(value),
+                },
+                What::ConstFlags(nzcv) => recovery::Item::ConstFlags(nzcv),
+                What::Flags { op, a, b, .. } => recovery::Item::Flags {
+                    op,
+                    wide: self.ty(a).bits() > 32,
+                    a: source(a),
+                    b: b.map_or(Source::Imm(0), source),
+                },
+            }));
+            let new = &items[start..];
+            if new.is_empty() {
                 records.offsets.push(None);
-            } else if let Some((_, offset)) = recent.iter().rev().take(4).find(|(i, _)| *i == items) {
+            } else if let Some((_, offset)) = recent.iter().rev().take(4).find(|(r, _)| items[r.clone()] == *new) {
                 records.offsets.push(Some(*offset));
+                items.truncate(start);
             } else {
                 let offset = records.bytes.len();
-                recovery::encode(&items, &mut records.bytes);
+                recovery::encode(new, &mut records.bytes);
                 records.offsets.push(Some(offset));
-                recent.push((items, offset));
+                recent.push((start..items.len(), offset));
             }
         }
         records

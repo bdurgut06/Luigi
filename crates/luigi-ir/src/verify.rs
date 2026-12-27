@@ -242,6 +242,7 @@ fn check_types(r: &Region, v: Value) -> Result<(), String> {
 
     match *r.inst(v) {
         Inst::Const { value } => {
+            let value = value.get();
             let t = result.ok_or("const without type")?;
             if !(t.is_int() || t == Type::Flags) {
                 return Err(format!("const of type {t}"));

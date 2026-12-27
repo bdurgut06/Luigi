@@ -276,3 +276,18 @@ impl interp::Memory for NoMemory {
         unreachable!()
     }
 }
+
+#[test]
+fn unreachable_blocks_stay_valid() {
+    // `b2` is never entered. It still uses a value that forwarding replaces and one that would be dead without it.
+    let out = run_pass(
+        "region 0x0\nb0:\n  v0:i64 = get_reg x1\n  v1:i64 = get_reg x1\n  v2:i64 = add v1, v1\n  v3:i1 = const 0x1\n\
+         cond_br v3, b1, b2\nb1:\n  exit_direct 0x4\nb2:\n  set_reg x0, v2\n  set_reg x2, v1\n  exit_direct 0x8\n",
+        optimize,
+    );
+    assert_eq!(
+        out,
+        "region 0x0\nb0:\n  v0:i64 = get_reg x1\n  v1:i64 = add v0, v0\n  br b1\nb1:\n  exit_direct 0x4\nb2:\n  \
+         set_reg x0, v1\n  set_reg x2, v0\n  exit_direct 0x8\n"
+    );
+}

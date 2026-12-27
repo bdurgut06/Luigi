@@ -18,6 +18,29 @@ pub enum Type {
     Flags,
 }
 
+/// The value of an [`crate::Inst::Const`]: a `u128` kept as two halves, because one with the alignment of a `u128`
+/// would pad every instruction from 24 to 32 bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ConstValue([u64; 2]);
+
+impl ConstValue {
+    pub const fn get(self) -> u128 {
+        self.0[0] as u128 | (self.0[1] as u128) << 64
+    }
+}
+
+impl From<u128> for ConstValue {
+    fn from(value: u128) -> ConstValue {
+        ConstValue([value as u64, (value >> 64) as u64])
+    }
+}
+
+impl std::fmt::Debug for ConstValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.get(), f)
+    }
+}
+
 impl Type {
     /// Width in bits. `Flags` is 4 bits wide.
     pub const fn bits(self) -> u32 {

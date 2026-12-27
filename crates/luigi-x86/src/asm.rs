@@ -677,10 +677,12 @@ impl Asm {
         Ok(self.code)
     }
 
+    #[inline]
     fn byte(&mut self, b: u8) {
         self.code.push(b);
     }
 
+    #[inline]
     fn bytes(&mut self, b: &[u8]) {
         self.code.extend_from_slice(b);
     }
@@ -740,7 +742,10 @@ impl Asm {
         if rex != 0 {
             self.byte(rex | 0x40);
         }
-        self.bytes(opcode);
+        // One push each: opcodes are too short to be worth a call to `memcpy`.
+        for &b in opcode {
+            self.byte(b);
+        }
         self.modrm_tail(reg, rm);
     }
 

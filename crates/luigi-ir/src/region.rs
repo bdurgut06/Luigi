@@ -30,8 +30,8 @@ impl Region {
             entry_pc,
             relocatable: false,
             // Enough for most blocks: growing step by step costs more than lifting them.
-            insts: Vec::with_capacity(64),
-            inst_pcs: Vec::with_capacity(64),
+            insts: Vec::with_capacity(256),
+            inst_pcs: Vec::with_capacity(256),
             blocks: vec![Vec::with_capacity(64)],
         }
     }
@@ -109,7 +109,8 @@ impl Region {
     }
 
     pub fn add_block(&mut self) -> Block {
-        self.blocks.push(Vec::new());
+        // Growing from nothing would allocate several times for most blocks.
+        self.blocks.push(Vec::with_capacity(32));
         Block(self.blocks.len() as u32 - 1)
     }
 
@@ -145,7 +146,7 @@ impl Region {
     /// If `v` is a constant, its value.
     pub fn as_const(&self, v: Value) -> Option<u128> {
         match self.inst(v) {
-            Inst::Const { value } => Some(*value),
+            Inst::Const { value } => Some(value.get()),
             _ => None,
         }
     }
@@ -172,7 +173,8 @@ impl Region {
         }
         let mut seen = vec![false; self.num_blocks()];
         let mut post = Vec::with_capacity(self.num_blocks());
-        let mut stack = vec![(Block::ENTRY, 0usize)];
+        let mut stack = Vec::with_capacity(self.num_blocks());
+        stack.push((Block::ENTRY, 0usize));
         seen[0] = true;
         while let Some(&mut (b, ref mut i)) = stack.last_mut() {
             if let Some(s) = self.successors(b).nth(*i) {
@@ -288,7 +290,7 @@ impl Builder {
     pub fn iconst(&mut self, ty: Type, value: u128) -> Value {
         self.push_value(
             Inst::Const {
-                value: value & ty.mask(),
+                value: (value & ty.mask()).into(),
             },
             ty,
         )

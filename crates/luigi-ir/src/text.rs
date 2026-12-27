@@ -72,7 +72,7 @@ fn format_inst(inst: &Inst, name: &dyn Fn(Value) -> String) -> String {
     };
     let mut ops: Vec<String> = Vec::new();
     match inst {
-        Inst::Const { value } => ops.push(format!("{value:#x}")),
+        Inst::Const { value } => ops.push(format!("{:#x}", value.get())),
         Inst::GetReg { reg } => ops.push(reg.to_string()),
         Inst::SetReg { reg, value } => ops.extend([reg.to_string(), name(*value)]),
         Inst::Icmp { cc, lhs, rhs } => ops.extend([cc.to_string(), name(*lhs), name(*rhs)]),
@@ -406,7 +406,7 @@ fn parse_inst(body: &str, values: &HashMap<&str, Value>, blocks: &HashMap<&str, 
         "const" => {
             want(1)?;
             Inst::Const {
-                value: parse_u128(ops[0])?,
+                value: parse_u128(ops[0])?.into(),
             }
         }
         "get_reg" => {

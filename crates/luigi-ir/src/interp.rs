@@ -143,7 +143,7 @@ pub fn eval_pure(region: &Region, v: Value, get: impl Fn(Value) -> u128) -> Opti
     let bits = |x: Value| region.ty(x).bits();
     let result_ty = region.data(v).ty;
     Some(match *region.inst(v) {
-        Inst::Const { value } => value,
+        Inst::Const { value } => value.get(),
         Inst::Unary { op, arg } => eval_unary(op, get(arg), bits(arg)),
         Inst::Binary { op, lhs, rhs } => eval_binary(op, get(lhs), get(rhs), bits(lhs)),
         Inst::Icmp { cc, lhs, rhs } => cc.eval(get(lhs), get(rhs), bits(lhs)) as u128,

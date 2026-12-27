@@ -1,7 +1,8 @@
 //! IR instructions.
 
 use crate::types::{
-    AlignCheck, AtomicOp, BinaryOp, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type, UnaryOp,
+    AlignCheck, AtomicOp, BinaryOp, Cond, ConstValue, ExceptionKind, ExtOp, FenceKind, GuestReg, IntCC, Ordering, Type,
+    UnaryOp,
 };
 
 /// Expands to a match over every instruction that calls `$f` on each value operand, in order.
@@ -144,7 +145,7 @@ impl Block {
 pub enum Inst {
     /// An integer or flags constant (masked to the result type).
     Const {
-        value: u128,
+        value: ConstValue,
     },
     /// Reads a guest register (`i64`).
     GetReg {
@@ -522,3 +523,6 @@ pub struct InstData {
     pub inst: Inst,
     pub ty: Option<Type>,
 }
+
+// Every pass reads them all, so their size shows in the translation time.
+const _: () = assert!(size_of::<InstData>() <= 32);
