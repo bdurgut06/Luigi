@@ -61,6 +61,8 @@ cargo xtask coremark [--iterations N] [-- HARNESS-OPTIONS]
                                   # fetch pinned CoreMark into target/, build it with clang, run it hosted
 cargo xtask kvm-unit-tests [--accel <luigi|tcg>] [NAME...]
                                   # build pinned kvm-unit-tests and run the arm64 tests that apply on -accel luigi
+cargo xtask acs [--accel <luigi|tcg>]
+                                  # run Arm's compliance suite for virtual machines (VBSA ACS) through UEFI
 ```
 
 `luigi-harness run [--interp] [--no-opt] [--no-chain] [--max-insns N] [--regs N] [--stats] IMAGE.elf` runs a
@@ -120,6 +122,12 @@ each failing one. `EXPECTED_FAILURES` in `xtask/src/kvm_unit_tests.rs` lists wha
 that passes is an error too. `--accel tcg` runs the same tests on TCG and ignores the list, to tell a bug in Luigi from
 a wrong expectation.
 
+`cargo xtask acs` downloads the prebuilt VBSA suite from Arm's
+[sysarch-acs](https://github.com/ARM-software/sysarch-acs) (pinned by commit and SHA-256) into `target/acs`, boots it
+through UEFI on QEMU with 4 vCPUs and reads the results from the console; the log is `target/acs/<accel>.log`. It takes
+about 17 s. Any rule that fails is an error, and the rules in `MUST_PASS` in `xtask/src/acs.rs` must pass. Rules that
+need a PMU are left out ([Arm features §4](arm-features.md#4-tests)).
+
 **There is no hosted CI.** The GitHub Actions workflow was removed on 2026-12-24 to save credits, so nothing checks a push
 or a pull request. Run these on a machine with `/dev/kvm` before you push or merge:
 
@@ -127,6 +135,7 @@ or a pull request. Run these on a machine with `/dev/kvm` before you push or mer
 cargo xtask ci
 cargo xtask test --kvm
 cargo xtask qemu --release && cargo xtask linux-boot --smp 4   # after changes to the VMM, stub, JIT or QEMU patch
+cargo xtask acs                                                # the same
 ```
 
 `cargo xtask build` writes the stub image to `target/luigi/<profile>/luigi-stub.elf` and the C header to

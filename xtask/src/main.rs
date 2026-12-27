@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 
+mod acs;
 mod alpine;
 mod arch_reference;
 mod coremark;
@@ -63,6 +64,9 @@ commands:
   kvm-unit-tests [--accel <luigi|tcg>] [NAME...]
                       fetch and build kvm-unit-tests for arm64 and run those that apply (default accel: luigi;
                       needs git, make, clang, ld.lld, llvm binutils and the QEMU that `qemu` builds)
+  acs [--accel <luigi|tcg>]
+                      run Arm's compliance suite for virtual machines (VBSA ACS) through UEFI (needs curl,
+                      sha256sum and the QEMU that `qemu` builds)
   libvirt <xml|define|test> [--name N] [--disk PATH] [--iso PATH] [--memory MIB] [--smp N]
                       libvirt/virt-manager phase 1 (qemu:///session + LUIGI_REPLACE_TCG=1)
 ";
@@ -124,6 +128,7 @@ fn main() -> ExitCode {
             let root = workspace_root();
             kvm_unit_tests::kvm_unit_tests(&target_dir(&root), &args)
         }),
+        "acs" => acs::parse(rest).and_then(|accel| acs::acs(&target_dir(&workspace_root()), &accel)),
         "qemu" => parse_build(rest).and_then(|profile| {
             let root = workspace_root();
             qemu::qemu(&root, &target_dir(&root), profile)
