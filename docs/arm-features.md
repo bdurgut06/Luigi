@@ -73,6 +73,7 @@ become mandatory later. The tables are generated, and a unit test compares them 
 | FEAT_LSMAOC | optional | no | SCTLR_EL1.nTLSMD and LSMAOE |
 | FEAT_LVA | optional | no | 52-bit virtual addresses with 64 KiB pages |
 | FEAT_LPA | optional | no | 52-bit physical addresses with 64 KiB pages |
+| FEAT_E0PD | optional | advertised | TCR_EL1.E0PD0 and E0PD1; mandatory from ARMv8.5 |
 | FEAT_FP16 | optional | advertised | Half-precision data processing |
 | FEAT_DotProd | optional | advertised | SDOT and UDOT |
 | FEAT_FHM | optional | no | FMLAL and FMLSL, half to single precision |

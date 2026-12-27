@@ -62,6 +62,9 @@ pub const TCR_A1: u64 = 1 << 22;
 pub const TCR_EPD1: u64 = 1 << 23;
 pub const TCR_TBI0: u64 = 1 << 37;
 pub const TCR_TBI1: u64 = 1 << 38;
+/// Unprivileged accesses to the addresses of `TTBR0_EL1` or `TTBR1_EL1` fault without a walk (`FEAT_E0PD`).
+pub const TCR_E0PD0: u64 = 1 << 55;
+pub const TCR_E0PD1: u64 = 1 << 56;
 
 /// Address bits of a `TCR_EL1.IPS` or `ID_AA64MMFR0_EL1.PARange` value. Larger and reserved values mean 48 here, as
 /// there is no `FEAT_LPA`.
@@ -266,10 +269,11 @@ pub fn walk<R: PhysReader + ?Sized>(
         });
     }
 
-    let (txsz, epd, tbi, tg_ok, ttbr) = if is_ttbr1 {
+    let (txsz, epd, e0pd, tbi, tg_ok, ttbr) = if is_ttbr1 {
         (
             cfg.t1sz(),
             (cfg.tcr & TCR_EPD1) != 0,
+            (cfg.tcr & TCR_E0PD1) != 0,
             cfg.tbi1(),
             cfg.tg1() == 0b10,
             cfg.ttbr1,
@@ -278,6 +282,7 @@ pub fn walk<R: PhysReader + ?Sized>(
         (
             cfg.t0sz(),
             (cfg.tcr & TCR_EPD0) != 0,
+            (cfg.tcr & TCR_E0PD0) != 0,
             cfg.tbi0(),
             cfg.tg0() == 0b00,
             cfg.ttbr0,
@@ -308,7 +313,7 @@ pub fn walk<R: PhysReader + ?Sized>(
         });
     }
 
-    if epd {
+    if epd || (e0pd && (ctx.unpriv || ctx.el == 0)) {
         return Err(WalkFault {
             kind: WalkFaultKind::Translation,
             level: 0,

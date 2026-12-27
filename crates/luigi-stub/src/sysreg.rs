@@ -407,7 +407,7 @@ pub fn handle_mrs(priv_state: &mut VcpuPrivState, pc: u64, imm: u32) {
             sysreg::ID_AA64ISAR1_EL1 => sysreg::VAL_ID_AA64ISAR1,
             sysreg::ID_AA64MMFR0_EL1 => sysreg::VAL_ID_AA64MMFR0,
             sysreg::ID_AA64MMFR1_EL1 => sysreg::VAL_ID_AA64MMFR1,
-            sysreg::ID_AA64MMFR2_EL1 => 0,
+            sysreg::ID_AA64MMFR2_EL1 => sysreg::VAL_ID_AA64MMFR2,
             sysreg::MVFR0_EL1 => sysreg::VAL_MVFR0,
             sysreg::MVFR1_EL1 => sysreg::VAL_MVFR1,
             sysreg::MVFR2_EL1 => sysreg::VAL_MVFR2,

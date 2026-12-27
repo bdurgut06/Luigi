@@ -254,6 +254,56 @@ TEST(v82, common_not_private, "FEAT_TTCNP")
     EXPECT_EQ("load", *(volatile u64 *)va, 8);
 }
 
+/* Unprivileged accesses to one half of the address space fault at level 0, whatever the tables say. */
+EL0_CODE(el0_e0pd_load, "ldr x1, [x0]");
+EL0_CODE(el0_e0pd_jump, "br x0");
+TEST(v82, unprivileged_walks_disabled, "FEAT_E0PD")
+{
+    SKIP_UNLESS(ID_FIELD("id_aa64mmfr2_el1", 60), "no FEAT_E0PD");
+    mmu_on();
+    map_el0_code();
+    *(volatile u64 *)page_a = 5;
+    u64 low = map(0, page_a, NORMAL | D_USER | D_PXN), high = low | 0xFFFF000000000000UL, par, v = 0;
+    const u64 dabt = (u64)EC_DABT_EL0 << 26 | 1UL << 25 | 4, iabt = (u64)EC_IABT_EL0 << 26 | 1UL << 25 | 4;
+
+    /* Everything is allowed first, so that cached translations exist. */
+    run_el0(el0_e0pd_load, high);
+    EXPECT_EL0_DONE("E0PD1 = 0: load");
+    EXPECT_EQ("E0PD1 = 0: loaded", trap.regs[1], 5);
+    TRY("ldtr %0, [%1]", A("=&r"(v)), A("r"(high)));
+    EXPECT_NO_TRAP("E0PD1 = 0: LDTR");
+    EXPECT_EQ("E0PD1 = 0: LDTR result", v, 5);
+
+    write_sysreg("tcr_el1", TCR_BASE | TCR_E0PD1);
+    tlbi_all();
+    run_el0(el0_e0pd_load, high);
+    EXPECT_EQ("E0PD1 = 1: load: ESR", trap.esr, dabt);
+    EXPECT_EQ("E0PD1 = 1: load: FAR", trap.far, high);
+    run_el0(el0_e0pd_load, high + 4096);
+    EXPECT_EQ("E0PD1 = 1: a page that is not mapped looks the same", trap.esr, dabt);
+    run_el0(el0_e0pd_jump, high);
+    EXPECT_EQ("E0PD1 = 1: fetch: ESR", trap.esr, iabt);
+    TRY("ldtr x16, [%0]", , A("r"(high)));
+    EXPECT_EQ("E0PD1 = 1: LDTR: DFSC", trap.count ? ESR_FSC(trap.esr) : 0, 4);
+    TRY("sttr xzr, [%0]", , A("r"(high)));
+    EXPECT_EQ("E0PD1 = 1: STTR: DFSC", trap.count ? ESR_FSC(trap.esr) : 0, 4);
+    __asm__ volatile("at s1e0r, %1\n isb\n mrs %0, par_el1" : "=r"(par) : "r"(high));
+    EXPECT_EQ("E0PD1 = 1: AT S1E0R", par & 0x7F, 4 << 1 | 1);
+    TRY("ldr %0, [%1]", A("=&r"(v)), A("r"(high)));
+    EXPECT_NO_TRAP("E0PD1 = 1: EL1 load");
+    run_el0(el0_e0pd_load, low);
+    EXPECT_EL0_DONE("E0PD1 = 1: load from the low half");
+
+    write_sysreg("tcr_el1", TCR_BASE | TCR_E0PD0);
+    tlbi_all();
+    TRY("ldtr x16, [%0]", , A("r"(low)));
+    EXPECT_EQ("E0PD0 = 1: LDTR: DFSC", trap.count ? ESR_FSC(trap.esr) : 0, 4);
+    TRY("ldtr %0, [%1]", A("=&r"(v)), A("r"(high)));
+    EXPECT_NO_TRAP("E0PD0 = 1: LDTR from the high half");
+    TRY("ldr %0, [%1]", A("=&r"(v)), A("r"(low)));
+    EXPECT_NO_TRAP("E0PD0 = 1: EL1 load");
+}
+
 TEST(v82, ras, "FEAT_RAS")
 {
     RUNS("ESB is a hint without FEAT_RAS", "hint #16");

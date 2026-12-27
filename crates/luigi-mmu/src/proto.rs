@@ -809,6 +809,9 @@ pub mod sysreg {
     pub const VAL_ID_AA64MMFR0: u64 = 0x0000_0000_0F00_0005;
     /// `ID_AA64MMFR1_EL1`: PAN=1 (bits 23:20 = 1), HAFDBS=0.
     pub const VAL_ID_AA64MMFR1: u64 = 1u64 << 20;
+    /// `ID_AA64MMFR2_EL1`: E0PD=1 (bits 63:60). Linux with KASLR then leaves its page table isolation (KPTI) off, which
+    /// would replace `TTBR1_EL1` twice per system call and interrupt.
+    pub const VAL_ID_AA64MMFR2: u64 = 1u64 << 60;
     /// `MVFR0/1/2_EL1` standard ARMv8-A FP/SIMD identification values.
     pub const VAL_MVFR0: u64 = 0x1011_0222;
     pub const VAL_MVFR1: u64 = 0x1211_1111;
