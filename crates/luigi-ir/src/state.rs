@@ -80,7 +80,7 @@ impl GuestState {
     pub const CAS_OLD_LO_OFFSET: usize = 824;
     pub const CAS_OLD_HI_OFFSET: usize = 832;
     pub const SYS_OFFSET: usize = 840;
-    pub const SIZE: usize = 904;
+    pub const SIZE: usize = 920;
 
     /// Offset of register `index` (0–31) in the struct.
     pub const fn reg_offset(index: usize) -> usize {

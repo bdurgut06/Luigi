@@ -59,7 +59,7 @@ pub mod ctx {
     pub const PC_PAGE: i32 = 888;
     /// System registers without side effects, indexed by [`luigi_ir::PlainSysReg`], 8 bytes each.
     pub const SYS: i32 = 896;
-    pub const SIZE: usize = 960;
+    pub const SIZE: usize = 976;
 
     pub const fn reg(reg: GuestReg) -> i32 {
         match reg {

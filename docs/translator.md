@@ -116,6 +116,13 @@ in a block are dropped unless a possible fault separates them; writes needed at 
   `ESR_EL1`, `FAR_EL1`) are fields of the context block, and `MRS`/`MSR` of them become `get_reg`/`set_reg`. Linux
   reads `SP_EL0` to find the current task, so leaving translated code for each read dominated the boot time. The lifter
   is told the exception level and does this only where the access is allowed; every other access goes to the stub.
+- **`DAIF`** at EL1 works the same way (`MRS`/`MSR DAIF`, `MSR DAIFSet`/`DAIFClr`), because Linux masks interrupts around
+  nearly everything: a boot of Alpine had 3.7 million such exits. The dispatcher copies `PSTATE.DAIF` to the context
+  block when it enters translated code, and back after it. Clearing a mask must deliver what it held back, so the
+  block also has a *waiting* word: the `DAIF` bits for which an interrupt line is up (or, for `D`, any debug feature is
+  on). An unmask of one of those takes the exception exit as before, and the stub delivers. A line that goes up while
+  translated code runs sets `pending`, so the next block entry reaches the dispatcher, which updates the word.
+- `MRS DCZID_EL0` is a constant for the block. Every `memset` in Linux reads it.
 
 ## 4. Optimization passes (`luigi-opt`)
 
@@ -190,7 +197,7 @@ before a possibly faulting access, so guest state stays precise at faults. Pass 
   compares the guest address before jumping to a cached host address, falling back to the lookup table) was
   considered for M8 and **left out**. The inline lookup probe is already about six instructions and the hosted
   call-heavy loop keeps returning through it, so the win was not clear, and stale host addresses would have to be
-  cleared by the stub on invalidation, address-space switches and `PC_PAGE` changes. The fixed layout stays at 960
+  cleared by the stub on invalidation, address-space switches and `PC_PAGE` changes. The fixed layout stays at 976
   bytes, ending at `SYS`; revisit with in-VM measurements.
 - **Guest memory accesses are lowered per view** (see [memory §3](memory-and-mmu.md#3-solution-two-address-space-views--a-reserved-window)):
 

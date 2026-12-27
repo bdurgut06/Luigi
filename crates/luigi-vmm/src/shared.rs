@@ -182,7 +182,11 @@ impl KickHandle {
         if let Some(t) = guard.as_ref() {
             let word = (irq as u32) | ((fiq as u32) << 1) | (((timer_en_mask & 3) as u32) << 8);
             // SAFETY: the mutex guarantees the control memory is still alive while the slot is `Some`.
-            unsafe { (*t.irq_pending).store(word, Ordering::Release) };
+            unsafe {
+                if (*t.irq_pending).swap(word, Ordering::AcqRel) != word {
+                    (*t.ctx_pending).store(1, Ordering::Release);
+                }
+            }
         }
     }
 }
@@ -1566,7 +1570,10 @@ impl ExternalVcpu {
 
     pub fn set_irq_lines(&self, irq: bool, fiq: bool, timer_en_mask: u64) {
         let word = (irq as u32) | ((fiq as u32) << 1) | (((timer_en_mask & 3) as u32) << 8);
-        self.priv_state().irq_pending.store(word, Ordering::Release);
+        // Translated code only looks for a new interrupt between blocks, and only if `pending` is set.
+        if self.priv_state().irq_pending.swap(word, Ordering::AcqRel) != word {
+            self.context().pending.store(1, Ordering::Release);
+        }
     }
 
     /// Replaces the breakpoints and watchpoints of the host's debugger. Returns false and changes nothing if the lists
@@ -2273,6 +2280,8 @@ const _: () = {
     assert!(offset_of!(PlainSysRegs, spsr_el1) == PlainSysReg::SpsrEl1 as usize * 8);
     assert!(offset_of!(PlainSysRegs, esr_el1) == PlainSysReg::EsrEl1 as usize * 8);
     assert!(offset_of!(PlainSysRegs, far_el1) == PlainSysReg::FarEl1 as usize * 8);
+    assert!(offset_of!(PlainSysRegs, daif) == PlainSysReg::Daif as usize * 8);
+    assert!(offset_of!(PlainSysRegs, waiting) == PlainSysReg::Waiting as usize * 8);
 };
 
 /// `OSLSR_EL1.OSLM` value for "OS lock implemented".

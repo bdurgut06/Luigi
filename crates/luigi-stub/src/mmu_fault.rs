@@ -732,6 +732,7 @@ fn complete_atomic_physmap(frame: &mut TrapFrame, entry: &luigi_mmu::proto::Faul
 pub extern "C" fn luigi_trap_dispatch(frame: &mut TrapFrame) {
     // SAFETY: `PRIV_VA` is mapped RW at supervisor privilege (`U=0`).
     let priv_state = unsafe { &mut *(luigi_mmu::views::PRIV_VA as *mut VcpuPrivState) };
+    sysreg::sync_daif_from_ctx(priv_state);
     match frame.vector {
         14 => handle_pf(priv_state, frame),
         13 => handle_gp(priv_state, frame),
@@ -746,4 +747,7 @@ pub extern "C" fn luigi_trap_dispatch(frame: &mut TrapFrame) {
             frame.rip, frame.error_code
         ),
     }
+    // The host may have raised an interrupt line during an exit.
+    let (irq, fiq) = sysreg::pending_interrupts(priv_state);
+    sysreg::sync_daif_to_ctx(priv_state, irq, fiq);
 }

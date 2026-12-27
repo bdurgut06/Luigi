@@ -184,6 +184,10 @@ named_enum! {
         SpsrEl1 = "spsr_el1",
         EsrEl1 = "esr_el1",
         FarEl1 = "far_el1",
+        /// `PSTATE.{D,A,I,F}` in bits 9:6. Clearing a bit that is set in [`PlainSysReg::Waiting`] is left to the stub.
+        Daif = "daif",
+        /// The bits of `DAIF` that hold something back, such as a pending interrupt. Not an arm64 register.
+        Waiting = "waiting",
     }
 }
 

@@ -599,7 +599,10 @@ impl Machine {
 
     pub fn set_irq_state(&self, external_irq: bool, timer_en_mask: u64) {
         let word = (external_irq as u32) | (((timer_en_mask & 3) as u32) << 8);
-        self.priv_state().irq_pending.store(word, Ordering::Release);
+        // Translated code only looks for a new interrupt between blocks, and only if `pending` is set.
+        if self.priv_state().irq_pending.swap(word, Ordering::AcqRel) != word {
+            self.context().pending.store(1, Ordering::Release);
+        }
     }
 
     pub fn write_ram(&mut self, guest_pa: u64, bytes: &[u8]) {

@@ -117,6 +117,28 @@ pub fn sync_nzcv_from_ctx(priv_state: &mut VcpuPrivState) {
     priv_state.pstate = (priv_state.pstate & !PSTATE_NZCV_MASK) | (u64::from(unpack_nzcv(packed)) << 28);
 }
 
+/// Copies `DAIF` to where translated code reads and writes it, with the bits that hold something back: `irq` or `fiq`
+/// lines that are up, and whatever a debug feature may do when `PSTATE.D` is cleared.
+pub fn sync_daif_to_ctx(priv_state: &VcpuPrivState, irq: bool, fiq: bool) {
+    // A timer that the stub itself watches may expire at any time.
+    let timers = priv_state.irq_pending.load(Ordering::Relaxed) >> 8 & 3 != 0;
+    let debug = priv_state.debug_flags.load(Ordering::Relaxed) != 0;
+    let sys = plain(priv_state);
+    sys.daif = priv_state.pstate & PSTATE_DAIF_MASK;
+    sys.waiting = 0;
+    for (set, bit) in [(irq || timers, PSTATE_I), (fiq, PSTATE_F), (debug, PSTATE_D)] {
+        if set {
+            sys.waiting |= bit;
+        }
+    }
+}
+
+/// Copies back the `DAIF` that translated code left.
+pub fn sync_daif_from_ctx(priv_state: &mut VcpuPrivState) {
+    let daif = plain(priv_state).daif & PSTATE_DAIF_MASK;
+    priv_state.pstate = (priv_state.pstate & !PSTATE_DAIF_MASK) | daif;
+}
+
 /// Writes `PSTATE_NZCV_MASK` to `ctx.flags`.
 pub fn sync_nzcv_to_ctx(priv_state: &VcpuPrivState) {
     let nzcv = ((priv_state.pstate & PSTATE_NZCV_MASK) >> 28) as u8;

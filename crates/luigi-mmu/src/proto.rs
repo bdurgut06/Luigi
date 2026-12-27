@@ -477,6 +477,10 @@ pub struct PlainSysRegs {
     pub spsr_el1: u64,
     pub esr_el1: u64,
     pub far_el1: u64,
+    /// The `DAIF` bits of [`VcpuPrivState::pstate`] while translated code runs.
+    pub daif: u64,
+    /// The `DAIF` bits that translated code must not clear itself, because the dispatcher has to act on it.
+    pub waiting: u64,
 }
 
 /// Offset of [`PlainSysRegs`] in the context block.

@@ -323,6 +323,7 @@ pub extern "C" fn _start() -> ! {
     // The direct form of the user view keeps EL0 out of the window only if the CPU checks the `gs:` offset. Try exactly
     // what a wild pointer would do: read a window page through an offset that is not canonical.
     shadow.load_gs(USER_GS_BASE);
+    sysreg::sync_daif_to_ctx(ps, false, false);
     // SAFETY: the address is mapped, and `handle_gp` continues at `luigi_probe_gs_fault` if the read faults.
     ps.gs_offset_checked = unsafe { trap::luigi_probe_gs(ps.ctx_va.wrapping_sub(USER_GS_BASE)) } as u8;
     ps.user_direct = 0;
@@ -457,6 +458,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
             shadow.load_gs(0);
         }
 
+        sysreg::sync_daif_to_ctx(ps, irq, fiq);
         let run_status = if el == 0 {
             ctx_write_u64(ctx, CTX_PC_PAGE, pc & !0xFFF);
             ctx_write_u64(ctx, CTX_LOOKUP, ps.el0_lookup_va);
@@ -484,6 +486,7 @@ fn dispatch_loop(ps: &mut VcpuPrivState) -> ! {
             step_report |= ps.debug_stop.kind != DEBUG_STOP_STEP;
             continue;
         }
+        sysreg::sync_daif_from_ctx(ps);
 
         let raw_reason = ctx_read_u32(ctx, CTX_EXIT_REASON);
         let reason = raw_reason & 0xFF;
