@@ -170,6 +170,8 @@ u64 el0_address(const char *code);
 #define TCR_TBI0  (1UL << 37)
 #define TCR_HA    (1UL << 39)
 #define TCR_HPD0  (1UL << 41)
+#define TCR_E0PD0 (1UL << 55)
+#define TCR_E0PD1 (1UL << 56)
 /* 48-bit addresses, 4 KiB pages, 40-bit output addresses, inner shareable write-back walks. */
 #define TCR_BASE  (16UL | 16UL << 16 | 1UL << 8 | 1UL << 10 | 3UL << 12 | 1UL << 24 | 1UL << 26 | 3UL << 28 | 2UL << 30 | 2UL << 32)
 

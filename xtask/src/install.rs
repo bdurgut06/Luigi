@@ -554,7 +554,7 @@ fn sha256_file(path: &Path) -> Result<String> {
         .to_owned())
 }
 
-fn download_verified(url: &str, dest: &Path, expected: &str) -> Result {
+pub(crate) fn download_verified(url: &str, dest: &Path, expected: &str) -> Result {
     if dest.is_file() {
         let actual = sha256_file(dest)?;
         if actual != expected {

@@ -58,9 +58,9 @@ pub const CTRL_OFF_PRIV: usize = CTRL_OFF_EL0_LOOKUP + CTRL_LOOKUP_SIZE;
 pub const CTRL_PRIV_SIZE: usize = 0x4000;
 /// EL1 indirect-branch lookup table (512 KiB, `U=0, R/W=1, NX=1`).
 pub const CTRL_OFF_EL1_LOOKUP: usize = CTRL_OFF_PRIV + CTRL_PRIV_SIZE;
-/// `LDTR`/`STTR` software TLB (4 KiB, `U=0, R/W=1, NX=1`).
+/// Software TLB (16 KiB, `U=0, R/W=1, NX=1`).
 pub const CTRL_OFF_SOFT_TLB: usize = CTRL_OFF_EL1_LOOKUP + CTRL_LOOKUP_SIZE;
-pub const CTRL_SOFT_TLB_SIZE: usize = 256 * 16; // 4 KiB
+pub const CTRL_SOFT_TLB_SIZE: usize = crate::proto::SOFT_TLB_ENTRIES * 16;
 /// GDT + TSS (4 KiB, `U=0, R/W=1, NX=1`).
 pub const CTRL_OFF_GDT: usize = CTRL_OFF_SOFT_TLB + CTRL_SOFT_TLB_SIZE;
 /// IDT (4 KiB, `U=0, R/W=1, NX=1`).

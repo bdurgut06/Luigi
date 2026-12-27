@@ -47,7 +47,8 @@ virtio net, virtio-rng, virtio-gpu, a pl011 serial console, the QEMU guest-agent
 </qemu:commandline>
 ```
 
-(along with `xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'` on `<domain>`).
+(along with `xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'` on `<domain>`, and
+`LUIGI_CACHE_DIR`, [below](#translation-cache)).
 
 Firmware comes from `target/firmware/` (`edk2-aarch64-code.fd` and the `edk2-arm-vars.fd` template,
 unpacked from `target/qemu-src/pc-bios`).
@@ -59,6 +60,29 @@ virt-manager --connect qemu:///session
 ```
 
 Start the domain. The window shows the VNC display; **View → Text Consoles** has the serial console.
+
+## Translation cache
+
+Luigi keeps translations across runs ([translator §9.1](translator.md#91-persistent-translation-cache)), which shortens
+later boots. libvirt gives each domain its own `XDG_CACHE_HOME` and deletes it when the domain stops, so Luigi uses no
+default cache there: name a directory in the domain XML.
+
+```xml
+<qemu:commandline>
+  <qemu:env name='LUIGI_REPLACE_TCG' value='1'/>
+  <qemu:env name='LUIGI_CACHE_DIR' value='/home/you/.cache/luigi'/>
+</qemu:commandline>
+```
+
+`cargo xtask libvirt xml` and `define` write your cache directory there (or the value of `LUIGI_CACHE_DIR`; `off`
+disables it); `libvirt test` writes `off`. The cache is saved when QEMU exits, including `virsh shutdown` and
+`virsh destroy` (which sends `SIGTERM` first), not when it is killed with `SIGKILL`.
+
+With **`qemu:///system`** there is no cache unless you set one up, and `xtask` does not. The directory must belong to
+the QEMU user (`libvirt-qemu` or `qemu`) with mode `0700`, and AppArmor or SELinux must let QEMU write to it; neither
+is tested. Do **not** share one directory between system domains that must be isolated from each other: its content is
+executed inside the VMs, so a compromised QEMU could write code that another VM runs. SELinux's per-domain categories
+(sVirt) also keep one domain from reading files that another wrote. Use one directory per domain.
 
 ## virt-manager wizard + XML editing
 

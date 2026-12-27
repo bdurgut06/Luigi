@@ -2,16 +2,18 @@
 
 use core::sync::atomic::Ordering;
 
+use luigi_helpers::recovery::{self, Source};
 use luigi_mmu::debug::dbg_watchpoints;
 use luigi_mmu::proto::{
     ExitCmd, FAULT_ATOMIC_CMPXCHG, FAULT_ATOMIC_CMPXCHG_SET_ZF, FAULT_ATOMIC_CMPXCHG8B, FAULT_ATOMIC_CMPXCHG16B,
     FAULT_ATOMIC_LOAD, FAULT_ATOMIC_NONE, FAULT_ATOMIC_XADD, FAULT_ATOMIC_XCHG, FAULT_IMM, FAULT_NO_REG,
     FAULT_PAIR_VA_IN_SLOT, FAULT_SEXT, FAULT_SEXT32, FAULT_SP_CHECK, FAULT_UNPRIV, FAULT_VA_IN_RDX, FAULT_WRITE,
-    FAULT_ZVA_CHECK, PSTATE_PAN, SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent, VcpuPrivState, soft_tlb_tag,
+    FAULT_ZVA_CHECK, FaultEntry, PSTATE_PAN, SoftTlbEntry, TRACE_MMU_FAULT, TraceEvent, VcpuPrivState, soft_tlb_index,
+    soft_tlb_tag,
 };
 use luigi_mmu::views::{
-    CODE_EL0_VA_BASE, CTRL_FAULT_HALF_SIZE, in_window, kernel_va_to_x86, pa_to_physmap, user_va_is_direct,
-    user_va_to_x86,
+    CODE_EL0_VA_BASE, CTRL_FAULT_HALF_SIZE, code_exec_to_rw, in_window, kernel_va_to_x86, pa_to_physmap,
+    user_va_is_direct, user_va_to_x86,
 };
 use luigi_mmu::walk::{AccessCtx, AccessKind, MmuConfig, WalkFault, WalkFaultKind, walk};
 
@@ -21,11 +23,45 @@ use crate::shadow::{self, PhysmapReader};
 use crate::sysreg;
 use crate::trap::{self, TrapFrame};
 
-fn find_fault_entry(priv_state: &VcpuPrivState, rip: u64) -> Option<luigi_mmu::proto::FaultEntry> {
+/// Finds the entry of the faulting instruction and completes the guest state in the context block: translated code does
+/// not store what it overwrites later. The access may still succeed; then the block goes on with the same registers.
+fn take_fault_entry(priv_state: &VcpuPrivState, frame: &TrapFrame) -> Option<FaultEntry> {
+    let entry = find_fault_entry(priv_state, frame.rip)?;
+    if entry.recovery != 0 {
+        let record = entry.host_rip + entry.recovery as u64;
+        let Some(mut at) = code_exec_to_rw(record) else {
+            panic!("recovery record outside the code cache: {record:#x}");
+        };
+        let ctx = priv_state.ctx_va;
+        let next = || {
+            // SAFETY: the host wrote a complete record behind the code of this block before it published the entry, and the
+            // supervisor alias of the code cache is mapped.
+            let byte = unsafe { (at as *const u8).read() };
+            at += 1;
+            byte
+        };
+        let read = |source| match source {
+            Source::Reg(reg) => frame.reg(reg),
+            // SAFETY: spill slots lie inside the active frame at `frame.rsp`.
+            Source::Slot(slot) => unsafe { ((frame.rsp + slot as u64 * 8) as *const u64).read() },
+            Source::Guest(reg) => crate::ctx_read_u64(ctx, crate::CTX_REGS + reg as u64 * 8),
+            Source::Imm(value) => value,
+        };
+        recovery::apply(
+            next,
+            read,
+            |reg, value| crate::ctx_write_u64(ctx, crate::CTX_REGS + reg as u64 * 8, value),
+            |flags| crate::ctx_write_u16(ctx, crate::CTX_FLAGS, flags),
+        );
+    }
+    Some(entry)
+}
+
+fn find_fault_entry(priv_state: &VcpuPrivState, rip: u64) -> Option<FaultEntry> {
     // EL0 code lives at and above `CODE_EL0_VA_BASE`; each EL has its own sorted half.
     let el = if rip >= CODE_EL0_VA_BASE { 0usize } else { 1usize };
     let count = crate::shared().fault_count[el].load(Ordering::Acquire) as usize;
-    let base = (priv_state.fault_table_va + (el * CTRL_FAULT_HALF_SIZE) as u64) as *const luigi_mmu::proto::FaultEntry;
+    let base = (priv_state.fault_table_va + (el * CTRL_FAULT_HALF_SIZE) as u64) as *const FaultEntry;
     let mut lo = 0usize;
     let mut hi = count;
     while lo < hi {
@@ -57,7 +93,7 @@ fn mmu_cfg(priv_state: &VcpuPrivState) -> MmuConfig {
     }
 }
 
-fn reconstruct_va(frame: &TrapFrame, entry: &luigi_mmu::proto::FaultEntry) -> u64 {
+fn reconstruct_va(frame: &TrapFrame, entry: &FaultEntry) -> u64 {
     if (entry.flags & FAULT_PAIR_VA_IN_SLOT) != 0 {
         // SAFETY: `SCRATCH_SLOT_VA` (slot 254) lives inside the active spill frame at `frame.rsp`.
         return unsafe { ((frame.rsp + 254 * 8) as *const u64).read() };
@@ -105,15 +141,22 @@ fn do_mmio(priv_state: &mut VcpuPrivState, pa: u64, size: u8, is_write: bool, va
     Ok(priv_state.exit_res[0])
 }
 
-fn store_value_from_frame(frame: &TrapFrame, entry: &luigi_mmu::proto::FaultEntry) -> u64 {
-    if (entry.flags & FAULT_IMM) != 0 {
+fn store_value_from_frame(frame: &TrapFrame, entry: &FaultEntry) -> u64 {
+    let value = if (entry.flags & FAULT_IMM) != 0 {
         entry.imm_val as i64 as u64
     } else {
+        // The register can hold anything above the stored bits.
         frame.reg(entry.val_reg)
+    };
+    match entry.size {
+        1 => value as u8 as u64,
+        2 => value as u16 as u64,
+        4 => value as u32 as u64,
+        _ => value,
     }
 }
 
-fn finish_load(frame: &mut TrapFrame, entry: &luigi_mmu::proto::FaultEntry, mut val: u64) {
+fn finish_load(frame: &mut TrapFrame, entry: &FaultEntry, mut val: u64) {
     let bits = (entry.size as u32) * 8;
     if bits < 64 {
         let mask = (1u64 << bits) - 1;
@@ -215,7 +258,7 @@ fn inject_alignment_abort(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame,
 fn abort_unaligned(
     priv_state: &mut VcpuPrivState,
     frame: &mut TrapFrame,
-    entry: &luigi_mmu::proto::FaultEntry,
+    entry: &FaultEntry,
     va: u64,
     is_write: bool,
 ) -> bool {
@@ -236,12 +279,7 @@ fn abort_unaligned(
 
 /// Abandons the access and returns true if it touches a watched byte: the guest takes the Watchpoint exception, or the
 /// vCPU stops for the host's debugger.
-fn abort_watched(
-    priv_state: &mut VcpuPrivState,
-    frame: &mut TrapFrame,
-    entry: &luigi_mmu::proto::FaultEntry,
-    va: u64,
-) -> bool {
+fn abort_watched(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame, entry: &FaultEntry, va: u64) -> bool {
     let (load, store) = match entry.atomic_op {
         FAULT_ATOMIC_NONE => (entry.flags & FAULT_WRITE == 0, entry.flags & FAULT_WRITE != 0),
         FAULT_ATOMIC_LOAD => (true, false),
@@ -271,7 +309,7 @@ fn abort_watched(
 fn emulate_slow_access(
     priv_state: &mut VcpuPrivState,
     frame: &mut TrapFrame,
-    entry: &luigi_mmu::proto::FaultEntry,
+    entry: &FaultEntry,
     va: u64,
     el: u8,
     fill_soft_tlb: bool,
@@ -329,7 +367,7 @@ fn emulate_slow_access(
             } else {
                 complete_atomic_physmap(frame, entry, walk_res.pa);
             }
-            frame.rip = entry.next_rip;
+            frame.rip = entry.next_rip();
             return;
         }
 
@@ -341,11 +379,11 @@ fn emulate_slow_access(
         let cacheable =
             !device && (unpriv || !walk_res.perms.el0_accessible) && !debug::page_watched(priv_state, watch_el, va);
         if fill_soft_tlb && cacheable && (if is_write { is_writable_ram } else { is_any_ram }) {
-            let idx = ((va >> 12) & 0xFF) as usize;
+            let idx = soft_tlb_index(va, is_write);
             let table = priv_state.soft_tlb_va as *mut SoftTlbEntry;
             let tag = soft_tlb_tag(va, is_write, unpriv);
             let host_page = pa_to_physmap(walk_res.pa & !0xFFF);
-            // SAFETY: `idx < 256` inside the dedicated 4 KiB `CTRL_OFF_SOFT_TLB` page.
+            // SAFETY: `idx < SOFT_TLB_ENTRIES`, the size of the dedicated `CTRL_OFF_SOFT_TLB` area.
             unsafe { table.add(idx).write(SoftTlbEntry { tag, host_page }) };
         }
 
@@ -372,7 +410,7 @@ fn emulate_slow_access(
                 }
             }
         }
-        frame.rip = entry.next_rip;
+        frame.rip = entry.next_rip();
         return;
     }
 
@@ -429,7 +467,7 @@ fn emulate_slow_access(
     if !is_write {
         finish_load(frame, entry, val_in);
     }
-    frame.rip = entry.next_rip;
+    frame.rip = entry.next_rip();
 }
 
 fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
@@ -440,7 +478,7 @@ fn handle_pf(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
             frame.rip, frame.error_code
         );
     }
-    let Some(entry) = find_fault_entry(priv_state, frame.rip) else {
+    let Some(entry) = take_fault_entry(priv_state, frame) else {
         panic!(
             "unregistered #PF: cr2={cr2:#x} rip={:#x} cs={:#x} err={:#x}",
             frame.rip, frame.cs, frame.error_code
@@ -573,7 +611,7 @@ fn handle_gp(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
         frame.rip = trap::luigi_probe_gs_fault as *const () as u64;
         return;
     }
-    let Some(entry) = find_fault_entry(priv_state, frame.rip) else {
+    let Some(entry) = take_fault_entry(priv_state, frame) else {
         panic!(
             "unregistered #GP/#SS: rip={:#x} cs={:#x} err={:#x} rdx={:#x} rcx={:#x}",
             frame.rip, frame.cs, frame.error_code, frame.rdx, frame.rcx
@@ -587,7 +625,7 @@ fn handle_gp(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
     if el == 0
         && priv_state.active_mmu != 0
         && priv_state.user_direct != 0
-        && frame.rip == entry.next_rip
+        && frame.rip == entry.next_rip()
         && !user_va_is_direct(va)
         && user_va_to_x86(va, true).is_some()
     {
@@ -602,14 +640,14 @@ fn handle_soft_tlb_miss(priv_state: &mut VcpuPrivState, frame: &mut TrapFrame) {
     if (frame.cs & 3) != 0 {
         panic!("ring-3 attempted int 0x80: rip={:#x}", frame.rip);
     }
-    let Some(entry) = find_fault_entry(priv_state, frame.rip) else {
+    let Some(entry) = take_fault_entry(priv_state, frame) else {
         panic!("unregistered soft-TLB miss: rip={:#x} rdx={:#x}", frame.rip, frame.rdx);
     };
     let va = reconstruct_va(frame, &entry);
     emulate_slow_access(priv_state, frame, &entry, va, 1, true);
 }
 
-fn complete_atomic_physmap(frame: &mut TrapFrame, entry: &luigi_mmu::proto::FaultEntry, pa: u64) {
+fn complete_atomic_physmap(frame: &mut TrapFrame, entry: &FaultEntry, pa: u64) {
     use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering as AO};
     let va = pa_to_physmap(pa);
     let src = frame.reg(entry.val_reg);
@@ -731,6 +769,7 @@ fn complete_atomic_physmap(frame: &mut TrapFrame, entry: &luigi_mmu::proto::Faul
 pub extern "C" fn luigi_trap_dispatch(frame: &mut TrapFrame) {
     // SAFETY: `PRIV_VA` is mapped RW at supervisor privilege (`U=0`).
     let priv_state = unsafe { &mut *(luigi_mmu::views::PRIV_VA as *mut VcpuPrivState) };
+    sysreg::sync_daif_from_ctx(priv_state);
     match frame.vector {
         14 => handle_pf(priv_state, frame),
         13 => handle_gp(priv_state, frame),
@@ -745,4 +784,7 @@ pub extern "C" fn luigi_trap_dispatch(frame: &mut TrapFrame) {
             frame.rip, frame.error_code
         ),
     }
+    // The host may have raised an interrupt line during an exit.
+    let (irq, fiq) = sysreg::pending_interrupts(priv_state);
+    sysreg::sync_daif_to_ctx(priv_state, irq, fiq);
 }

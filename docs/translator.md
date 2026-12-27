@@ -87,6 +87,10 @@ bit 8, V = bit 0; `luigi_helpers::flags`). An addition adds `cmc` on both sides.
 after an addition (`HI`/`LS`) fall back to building the nibble. `set_flags`/`set_reg` writes overwritten before use
 in a block are dropped unless a possible fault separates them; writes needed at a side exit stay.
 
+For a `CCMP`/`CCMN`, the optimizer turns the conditions on its flags into boolean logic (pass 6), which the
+backend branches on with `test`, `cmp` or `or`; the flags themselves are selected as packed words, so `set_flags`
+stores them without converting them to a nibble and back.
+
 ### 2.4 Tooling
 
 - **Textual format** with parser and printer (round-trip tested). This is how tests and bug reports carry IR.
@@ -106,9 +110,10 @@ in a block are dropped unless a possible fault separates them; writes needed at 
   once. A backward branch to code already in the region goes through a chain exit, never an internal edge, so the
   region stays acyclic; `pending` is checked only at region entry and a guest loop revisits it on every iteration
   through chaining. The only other internal branches are the side exits and the acyclic expansions above.
-- Guest state at every side exit is exact: writes are emitted before the branch, and the taken block only ends with
-  `exit_direct`. A load/store that may fault keeps all preceding guest register and flag writes in the context block
-  at that point, with its own guest PC. The host fetch closure never returns a word outside the region's page.
+- Guest state at every side exit is exact: in the IR, writes come before the branch, and the taken block only ends with
+  `exit_direct`. A load/store that may fault has its own guest PC, and the state of all preceding guest register and
+  flag writes can be restored there. The backend may delay the stores themselves (§5.1). The host fetch closure never
+  returns a word outside the region's page.
 - Complex or rare instructions (for example `FRECPE`, `SHA512H`, cache maintenance, some sysregs) lower to
   `call_helper`. Each helper is a plain Rust function, easy to test against architecture pseudocode.
 - PC-relative values (`ADR`, `ADRP`, literal loads) are folded to constants at lift time.
@@ -116,6 +121,13 @@ in a block are dropped unless a possible fault separates them; writes needed at 
   `ESR_EL1`, `FAR_EL1`) are fields of the context block, and `MRS`/`MSR` of them become `get_reg`/`set_reg`. Linux
   reads `SP_EL0` to find the current task, so leaving translated code for each read dominated the boot time. The lifter
   is told the exception level and does this only where the access is allowed; every other access goes to the stub.
+- **`DAIF`** at EL1 works the same way (`MRS`/`MSR DAIF`, `MSR DAIFSet`/`DAIFClr`), because Linux masks interrupts around
+  nearly everything: a boot of Alpine had 3.7 million such exits. The dispatcher copies `PSTATE.DAIF` to the context
+  block when it enters translated code, and back after it. Clearing a mask must deliver what it held back, so the
+  block also has a *waiting* word: the `DAIF` bits for which an interrupt line is up (or, for `D`, any debug feature is
+  on). An unmask of one of those takes the exception exit as before, and the stub delivers. A line that goes up while
+  translated code runs sets `pending`, so the next block entry reaches the dispatcher, which updates the word.
+- `MRS DCZID_EL0` is a constant for the block. Every `memset` in Linux reads it.
 
 ## 4. Optimization passes (`luigi-opt`)
 
@@ -129,16 +141,18 @@ Ordered roughly by expected payoff:
    instruction selection in `luigi-x86`, since only the backend knows what an x86 operand can hold.
 5. **Dead code elimination.**
 6. **Peephole simplification:** canonicalize `sub x, 0`, `and x, -1`, `extract`/`deposit` chains, `select` of
-   constants → `setcc`/`sbb` patterns.
+   constants → `setcc`/`sbb` patterns, `clz(rbit x)` → `ctz x`, and `cond(select(c, f, K), cc)` with constant flags
+   `K` (a conditional compare) → `!c | cond(f, cc)` if `K` satisfies `cc`, else `c & cond(f, cc)`.
 7. **Superblock passes (later):** cross-block forwarding along hot traces, and loop-invariant guest register
    caching.
 
 Passes must be **linear or near-linear** in region size. Superlinear passes need an explicit size cap.
 
 **Status (M2):** passes 1, 2, 3 (with identity simplifications such as `x - x`, `trunc(zext x)` and constant
-`cond_br`) and 5 run in `luigi_opt::optimize`; 4 is in the backend. Forwarding keeps every `set_reg` that comes
-before a possibly faulting access, so guest state stays precise at faults. Pass 3 also shares repeated `trunc` and
-`extract` operations within a block, because the lifter truncates at every 32-bit use of a register.
+`cond_br`), the two rewrites named under 6 and 5 run in `luigi_opt::optimize`; 4 is in the backend. Forwarding keeps
+every `set_reg` that comes before a possibly faulting access, so guest state stays precise at faults; the backend then
+decides where to store it (§5.1). Pass 3 also shares repeated `trunc` and `extract` operations within a block, because
+the lifter truncates at every 32-bit use of a register.
 
 ## 5. Register allocation
 
@@ -166,29 +180,53 @@ before a possibly faulting access, so guest state stays precise at faults. Pass 
 - BMI2 (`shlx/shrx/sarx/rorx`, `andn`) gives flag-free, 3-operand forms that reduce copies and avoid clobbering
   fused EFLAGS.
 
+### 5.1 Deferred guest-state writes
+
+A `set_reg` or `set_flags` that a later one on the straight path overwrites matters only in between: to side exits, and
+to accesses that may fault. The backend (`codegen/deferred.rs`) emits no store for such a write.
+
+- **Side exits** store the pending values in their cold block before they leave.
+- **Faults.** The fault table entry of an access names a *recovery record* (`luigi_helpers::recovery`): a few bytes
+  behind the block's code that say, for each pending write, which register, spill slot, guest register or constant holds
+  the value. Pending flags are described by the operation and its operands. The stub applies the record in
+  `take_fault_entry`, before anything looks at guest state, so exceptions, MMIO exits and debug stops see exact state.
+  Records are position-independent and are saved in the persistent cache with the code.
+- **Registers.** A deferred value has to stay in its register until the last place that needs it. The allocator grants
+  that only while registers are free; otherwise the write stays where it was. Deferring never causes a spill.
+- Writes that a *backward* side exit needs are not deferred: that exit is probably a loop, taken more often than not.
+
+Related: a value read from a guest register that is not written again while the value is used is not spilled to the
+frame; the context block already holds it.
+
+`crates/luigi-vmm/tests/precise_faults_kvm.rs` compares the state at faults and MMIO accesses with the interpreter's.
+
 ## 6. x86-64 backend (`luigi-x86`)
 
 - **Hand-written encoder:** a small, fully tested x86-64 assembler (REX/VEX/EVEX prefixes, ModRM/SIB, rel8/rel32
   branch relaxation). It is verified against a disassembler (`iced-x86`, dev-dependency only) by encoding
   round-trip tests.
 - **Instruction selection:** a tree-pattern matcher over IR with per-tier rules (`v3`, `v4`, plus optional extension
-  features). The tier is chosen once at startup from CPUID. See [host CPU](host-cpu.md).
-- **Code cache:** a memfd-backed memslot. The host maps it **RW and non-executable**, and the VM maps it
-  **read-only + executable**, so W^X holds and generated code never runs in the host process. Blocks carry exit
-  stubs that the stub can patch for chaining through a supervisor-only RW alias.
-- **Status (M2/M8, hosted mode):** for tests and `luigi-harness`, `luigi-jit` maps the same kind of memfd twice
+  features). The tier is chosen once at startup from CPUID. See [host CPU](host-cpu.md). `lea` computes sums with
+  another destination and `add` with a shifted register, `rorx` + `and` extracts bit fields, and `RBIT` uses
+  `gf2p8affineqb` when the host has GFNI.
+- **Code cache:** a memslot backed by huge pages of anonymous memory. With 4 KiB pages in the host, nested paging
+  splits the VM's 2 MiB mappings again, and a kernel build in the guest had 100 times as many instruction TLB misses.
+  The host maps it **RW and non-executable**, and the VM maps it **read-only + executable**, so W^X holds and
+  generated code never runs in the host process. Blocks carry exit stubs that the stub can patch for chaining through
+  a supervisor-only RW alias.
+- **Status (M2/M8, hosted mode):** for tests and `luigi-harness`, `luigi-jit` maps a memfd twice
   in its own process (RW alias + RX view) and runs translations there on a flat 4 GiB guest memory reached through
   `GS` with 32-bit addressing. Blocks are laid out in reverse postorder: the main superblock path first, side exits
-  after it. A direct exit is a `jmp rel32` with a 4-byte-aligned `rel32`, first aimed at a stub that reports the
-  chain site, then patched with one atomic store. An indirect exit probes a 4096-entry `{guest pc, host address}`
+  after it. A direct exit is a `jmp rel32` whose `rel32` does not cross an 8-byte boundary, first aimed at a stub
+  that reports the chain site, then patched with one atomic store of the aligned 8 bytes around it. An indirect exit probes a 4096-entry `{guest pc, host address}`
   table inline before returning to the dispatcher. Each region starts with a one-byte pending-work check. The ABI
   between generated code and the runtime is in `luigi_x86::abi`. Flag fusion pairs are listed in [§2.3](#23-flags-as-values)
   and covered by `crates/luigi-x86/tests/flag_fusion.rs`.
 - **Return-address prediction:** a return stack appended to the context block (`BL`/`BLR` push, `RET` pops and
   compares the guest address before jumping to a cached host address, falling back to the lookup table) was
-  considered for M8 and **left out**. The inline lookup probe is already about six instructions and the hosted
+  considered for M8 and **left out**. The inline lookup probe is already six instructions and the hosted
   call-heavy loop keeps returning through it, so the win was not clear, and stale host addresses would have to be
-  cleared by the stub on invalidation, address-space switches and `PC_PAGE` changes. The fixed layout stays at 960
+  cleared by the stub on invalidation, address-space switches and `PC_PAGE` changes. The fixed layout stays at 976
   bytes, ending at `SYS`; revisit with in-VM measurements.
 - **Guest memory accesses are lowered per view** (see [memory §3](memory-and-mmu.md#3-solution-two-address-space-views--a-reserved-window)):
 
@@ -296,16 +334,33 @@ FEAT_LS64 single-copy atomicity is not needed (and not advertised).
 **Implemented so far:** inline scalar FMOV/FABS/FNEG (from the lifter), FADD/FSUB/FMUL/FDIV/FNMUL, FSQRT,
 FRINTN/P/M/Z/X/I, FMAX/FMIN/FMAXNM/FMINNM, FCMP/FCMPE (including zero), FCSEL, FCVT single↔double, SCVTF/UCVTF
 from 32/64-bit integers, FCVTZS/FCVTZU, and FMADD/FMSUB/FNMADD/FNMSUB; vector FADD/FSUB/FMUL/FDIV/FMLA/FMLS,
-FABS/FNEG, FMAX/FMIN/FMAXNM/FMINNM, FCMEQ/FCMGE/FCMGT/FACGE/FACGT (including compare-with-zero), SCVTF/UCVTF and
-FCVTZS/FCVTZU in the 4S/2S/2D forms. FEAT_FP16 is implemented entirely through `luigi-helpers`: scalar H forms
-(arithmetic, fused multiply-add with single rounding, sqrt, rounding, compare, select, immediate and W/X FMOV,
-integer/fixed-point conversions and float conversions), vector 4H/8H three-same (including FMLA/FMLS, FABD,
-comparisons, pairwise), two-register miscellaneous (FABS/FNEG/FSQRT/FRINT/FCVT/SCVTF/FRECPE/FRSQRTE and zero
-compares), across-lanes FMAXV/FMINV/FMAXNMV/FMINNMV, by-element FMLA/FMLS/FMUL/FMULX, scalar-SIMD H forms, and
-vector FMOV immediate. All half arithmetic honours FPCR.FZ16 (bit 19) independently of FZ, default NaN,
-NaN propagation, and rounding modes; FZ16 input flushing does not set IDC, and `FCVT` between formats ignores FZ16. `luigi-helpers` stays the reference;
-`FRINTA`, reciprocal estimates, partial fixed-point conversions and the remaining AdvSIMD forms still call the
-helper.
+FABS/FNEG, FMAX/FMIN/FMAXNM/FMINNM, FCMEQ/FCMGE/FCMGT/FACGE/FACGT, SCVTF/UCVTF and
+FCVTZS/FCVTZU in the 4S/2S/2D forms. In these forms the compares with zero, FSQRT, FCVTL/FCVTN and the by-element
+instructions still call helpers.
+
+**FP16** (`codegen/fp/half.rs`) widens with F16C `vcvtph2ps`, operates in single or double, and narrows with
+`vcvtps2ph`, under the same `FPCR == 0` rule, so FZ16 and AHP are always clear inline:
+
+- Inline: scalar H FADD/FSUB/FMUL/FDIV/FNMUL, FSQRT, FMAX/FMIN/FMAXNM/FMINNM, FCMP/FCMPE, FCVT to and from S and
+  D, SCVTF/UCVTF and FCVTZS/FCVTZU with integer registers, and FMADD/FMSUB/FNMADD/FNMSUB (scalar H FABS/FNEG come
+  from the lifter); vector 4H/8H FADD/FSUB/FMUL/FDIV, FSQRT, FABS/FNEG, FMAX/FMIN/FMAXNM/FMINNM, FCMEQ/FCMGE/FCMGT/
+  FACGE/FACGT and the compares with zero, SCVTF/UCVTF, FCVTZS/FCVTZU, FMLA/FMLS, by-element FMLA/FMLS/FMUL, and
+  FCVTL(2)/FCVTN(2) between 4H and 4S.
+- Single precision is enough for `+ - * / sqrt`: it has at least 2 × 11 + 2 bits, so rounding twice gives the
+  correctly rounded half result. Fused multiply-add is computed in double and rounded to odd at single precision
+  before narrowing; D→H conversion rounds to odd the same way.
+- NaNs, results with the magnitude of the smallest normal (x86 detects tininess after rounding, arm64 before it)
+  and out-of-range float-to-integer conversions go to the cold stub. The MXCSR flags of the whole sequence are
+  otherwise the arm64 flags, so unused lanes are zeroed before converting.
+- Only 128-bit registers are used, because the VM stub does not preserve `ymm` upper halves.
+
+The other FP16 instructions call `luigi-helpers`: rounding (FRINT*), conversions to integer in other rounding modes,
+fixed-point conversions, FCCMP, FABD, FMULX, reciprocal and square-root estimates and steps, FRECPX, pairwise and
+across-lanes forms, and the scalar AdvSIMD H forms. In all of them FZ16 input flushing does not set IDC, and `FCVT`
+between formats ignores FZ16.
+
+`luigi-helpers` stays the reference; `FRINTA`, reciprocal estimates, partial fixed-point conversions and the
+remaining AdvSIMD forms still call the helper.
 `luigi-x86/src/codegen/simd.rs` also emits inline code for crypto/AdvSIMD integer instructions: AES, SHA-1,
 SHA-256, 64-bit `PMULL`, CRC32, bitwise (`AND`/`ORR`/`EOR`, `BIC`/`ORN`, `BSL`/`BIT`/`BIF`; `vpternlogq` on v4),
 `ADD`/`SUB`/`ADDP`, integer compares (`CMEQ`/`CMTST`/`CMGT`/`CMHI`/`CMGE`/`CMHS`), `MUL`/`MLA`/`MLS` for
@@ -334,11 +389,34 @@ call the helper. An `AESE`+`AESMC` or `AESD`+`AESIMC` pair becomes one host inst
 
 ### 9.1 Persistent translation cache
 
-`LUIGI_CACHE_DIR=<dir>` enables a persistent cache across runs (`LUIGI_CACHE_MAX_MB`, default 256); it is off by
-default. An empty or unusable directory prints one warning and runs without it. At VM shutdown the cache is flushed
-with the `LUIGI_STATS` report, which also prints hit/miss/loaded counters.
+Translations are kept across runs. Under QEMU the cache is **on by default**, in `$XDG_CACHE_HOME/luigi`, else
+`$HOME/.cache/luigi` (a relative `XDG_CACHE_HOME` is ignored).
 
-Entries are keyed by EL, MMU/TBI/FPEN/direct mode, PC (page offset only for relocatable EL0 code, full PC for EL1),
+- `LUIGI_CACHE_DIR=<dir>` puts it elsewhere; `LUIGI_CACHE_DIR=` (empty) or `off` turns it off.
+- `LUIGI_CACHE_MAX_MB` (default 256) limits the files in the directory.
+- The directory holds x86 code that runs inside the VM: it must be ours, not writable by group or others, and
+  writable for us, and it is created with mode `0700`. A default directory that fails this is ignored silently; an
+  explicit one prints one warning. The VM runs without the cache either way.
+- The default needs `LuigiVmConfig::default_cache`, which QEMU sets. `luigi-harness`, the tests and the `cargo xtask`
+  commands (which set `LUIGI_CACHE_DIR=off` unless it is set, except `libvirt`) do not write into the user's home.
+- Under libvirt, set the directory in the domain XML ([virt-manager](virt-manager.md#translation-cache)).
+
+At VM shutdown the cache is flushed along with the `LUIGI_STATS` report, which also prints hit/miss/loaded counters.
+A killed QEMU (`SIGKILL`) saves nothing.
+
+**Sharing and eviction.** Any number of VMs may use one directory. A flush takes an advisory lock, merges its new
+entries into the file as it is now and replaces the file with `rename`; it waits at most 2 s for the lock. When the
+new entries are less than 1/256 of the file, it is not rewritten. A full file evicts, in this order: entries never
+hit (oldest first), the new ones, then entries hit in earlier runs; entries hit in this run stay. A hit gives an entry
+three *credits*, and each rewrite that evicts takes one from the entries not hit, so those of an abandoned guest give
+way. So translations that can never hit again (below) do not push out useful ones. Each build of the translator has its
+own file; files of other builds are removed when they do not fit in the limit or were not opened for 30 days.
+
+On a 2026 laptop (btrfs) with 139,000 entries of about 1.8 KB (243 MiB): opening takes 3–15 ms (only the index is
+read), a flush with nothing or little new 4–5 ms, and a rewrite 0.25–0.35 s.
+
+Entries are keyed by EL, MMU/TBI/FPEN/direct mode, PC (page offset only for relocatable EL0 code, full PC for EL1), the four
+instruction words from the PC on (they keep the number of candidates for one EL0 page offset small),
 the compile configuration (max instructions, optimization, max registers, SMP, cross-page chaining) and the host CPU
 feature flags, in a store partition identified by a build id hashed from the translator crate sources at build time.
 A hit also requires every guest word read by the lifter (including PC-relative literals and any peeks through the
@@ -347,4 +425,5 @@ while the block counter or block profile is enabled, because that code embeds a 
 
 - **KASLR limit:** EL0 translations are relocatable, so the same user code hits at any virtual page. EL1 translations
   keep the full guest PC in the key and embed kernel addresses, so a kernel booted at a different KASLR base misses
-  every entry. Boot with `nokaslr` (or a fixed seed) to reuse kernel translations across runs.
+  every entry, and the entries it adds are never hit (they are the first evicted). Boot with `nokaslr` (or a fixed
+  seed) to reuse kernel translations across runs.

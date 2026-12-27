@@ -4,28 +4,57 @@
 //! private, the file is opened with `O_NOFOLLOW`, must be owned by our effective uid and not group/world-writable,
 //! and every length is bounds-checked before it is used. The per-entry checksum detects accidental damage only,
 //! not tampering by someone who can write our files.
+//!
+//! File layout (little-endian): a 64-byte header, one *credit* byte per record, the index (48 bytes per record,
+//! sorted by key), then the records. Opening reads the header, the credits and the index and no record. Records are
+//! stored in eviction order: the ones at the end go first when the file is full.
+//!
+//! Writers serialize on an advisory lock in the directory and replace the file with `rename`, so a reader sees either
+//! the old or the new file, and a writer killed half way leaves only a temporary file that the next writer removes.
+//! Nothing is synced: after a power loss a damaged file fails its checksums and costs only the cache. The credit
+//! bytes are the one part that is updated in place; they are hints, so no checksum covers them.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAGIC: [u8; 8] = *b"LUIGILTC";
-const VERSION: u32 = 1;
-const HEADER_SIZE: usize = 56;
+const VERSION: u32 = 2;
+const HEADER_SIZE: usize = 64;
+const INDEX_SIZE: usize = 48;
+/// What a record costs besides its own bytes: its index slot and its credit byte.
+const SLOT_SIZE: u64 = INDEX_SIZE as u64 + 1;
 const RECORD_HEADER: usize = 52;
 const CHECKSUM_SIZE: usize = 8;
 const RECORD_MIN: usize = RECORD_HEADER + CHECKSUM_SIZE;
 const WORDS_ENTRY_SIZE: usize = 6;
-const FAULT_SIZE: usize = 40;
+const FAULT_SIZE: usize = 44;
 const EXIT_SIZE: usize = 8;
 const CHECKSUM_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 const CHECKSUM_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Credit of a record that was hit in the run that last wrote it. A record that was never hit has 0. Each rewrite
+/// that has to evict takes one from the records that were not hit, so entries of a guest that is no longer booted
+/// give way after a while.
+const MAX_CREDIT: u8 = 3;
+/// A rewrite is skipped while the new entries are smaller than this fraction of the file: they are cheap to
+/// translate again, and the whole file is not.
+const REWRITE_FRACTION: u64 = 256;
+/// How long a flush waits for another writer before it gives up, so a stuck process cannot stall a shutdown.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Files of other builds that were not opened for this long are removed.
+const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const LOCK_NAME: &str = "lock";
+const TEMP_PREFIX: &str = ".ltc-";
+const TEMP_SUFFIX: &str = ".tmp";
 
 /// One compiled translation stored in the persistent cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,12 +79,12 @@ pub(crate) struct StoreStats {
 
 #[derive(Clone, Copy)]
 struct IndexEntry {
-    key: [u8; 32],
     off: usize,
     len: usize,
 }
 
-/// Read-only mapping of a cache file snapshot. The VM never modifies it after `open`.
+/// Read-only mapping of a cache file snapshot. A file is never changed after its `rename`, except for its credit
+/// bytes, which are therefore never borrowed from the mapping.
 struct Mapping {
     ptr: NonNull<u8>,
     len: usize,
@@ -100,12 +129,16 @@ impl Mapping {
         Ok(Mapping { ptr, len })
     }
 
-    fn bytes(&self) -> &[u8] {
-        if self.len == 0 {
-            return &[];
+    fn range(&self, off: usize, len: usize) -> Option<&[u8]> {
+        if off.checked_add(len)? > self.len {
+            return None;
         }
-        // SAFETY: `self.ptr` is a valid read-only mapping of `self.len` bytes while `self` is alive.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        if len == 0 {
+            return Some(&[]);
+        }
+        // SAFETY: `off + len <= self.len`, checked above, so the slice lies inside the live read-only mapping. The
+        // callers never ask for the credit bytes, the only ones that another process may change.
+        Some(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(off), len) })
     }
 }
 
@@ -120,7 +153,12 @@ impl Drop for Mapping {
 
 struct LoadedFile {
     map: Mapping,
-    index: Vec<IndexEntry>,
+    count: usize,
+    /// Where the index starts in the file; it is `count * INDEX_SIZE` bytes long.
+    index_off: usize,
+    /// Copied from the file when it was loaded.
+    credits: Vec<u8>,
+    /// The sum of all records and their slots.
     bytes: u64,
 }
 
@@ -128,43 +166,68 @@ impl LoadedFile {
     fn empty() -> LoadedFile {
         LoadedFile {
             map: Mapping::empty(),
-            index: Vec::new(),
+            count: 0,
+            index_off: 0,
+            credits: Vec::new(),
             bytes: 0,
         }
     }
 
-    fn record(&self, idx: &IndexEntry) -> Option<&[u8]> {
-        let end = idx.off.checked_add(idx.len)?;
-        self.map.bytes().get(idx.off..end)
-    }
-
-    fn decode_index(&self, idx: &IndexEntry) -> Option<Entry> {
-        let entry = decode_entry(self.record(idx)?)?;
-        // The index key was copied at open; a record whose checksum is valid must still agree with it.
-        if entry.key != idx.key {
+    fn slot(&self, i: usize) -> Option<&[u8]> {
+        if i >= self.count {
             return None;
         }
-        Some(entry)
+        self.map.range(self.index_off + i * INDEX_SIZE, INDEX_SIZE)
     }
 
-    fn find(&self, key: &[u8; 32], mut matches: impl FnMut(&[(u16, u32)]) -> bool) -> Option<Entry> {
-        let start = self.index.partition_point(|e| e.key < *key);
-        for idx in self.index.get(start..)? {
-            if idx.key != *key {
-                break;
+    fn entry(&self, i: usize) -> Option<IndexEntry> {
+        let slot = self.slot(i)?;
+        Some(IndexEntry {
+            off: usize::try_from(u64_at(slot, 32)?).ok()?,
+            len: usize::try_from(u32_at(slot, 40)?).ok()?,
+        })
+    }
+
+    fn record(&self, i: usize) -> Option<&[u8]> {
+        let idx = self.entry(i)?;
+        self.map.range(idx.off, idx.len)
+    }
+
+    /// The positions of `key` in the index.
+    fn candidates<'a>(&'a self, key: &'a [u8; 32]) -> impl Iterator<Item = usize> + 'a {
+        let (mut low, mut high) = (0, self.count);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.slot(mid).is_some_and(|slot| slot.get(0..32) < Some(&key[..])) {
+                low = mid + 1;
+            } else {
+                high = mid;
             }
-            let Some(record) = self.record(idx) else {
+        }
+        (low..self.count).take_while(move |&i| self.slot(i).is_some_and(|slot| slot.get(0..32) == Some(&key[..])))
+    }
+
+    fn find(&self, key: &[u8; 32], mut matches: impl FnMut(&[(u16, u32)]) -> bool) -> Option<(usize, Entry)> {
+        for i in self.candidates(key) {
+            let Some(record) = self.record(i) else {
                 continue;
             };
             let Some(entry) = decode_entry_matching(record, &mut matches) else {
                 continue;
             };
+            // The record's checksum is valid, but it must also agree with the index.
             if entry.key == *key {
-                return Some(entry);
+                return Some((i, entry));
             }
         }
         None
     }
+}
+
+/// The encoded words of a record, without checking the record.
+fn record_words(record: &[u8]) -> Option<&[u8]> {
+    let n = usize::try_from(u32_at(record, 32)?).ok()?;
+    record.get(RECORD_HEADER..RECORD_HEADER.checked_add(n.checked_mul(WORDS_ENTRY_SIZE)?)?)
 }
 
 #[derive(Default)]
@@ -172,10 +235,15 @@ struct MemState {
     entries: Vec<Arc<Entry>>,
     by_key: HashMap<[u8; 32], Vec<usize>>,
     inserted_bytes: u64,
-    version: u64,
 }
 
-type Seen = HashMap<[u8; 32], Vec<Vec<(u16, u32)>>>;
+/// What earlier flushes of this store already wrote.
+#[derive(Default)]
+struct Flushed {
+    /// How many of `MemState::entries`.
+    entries: usize,
+    hits: u64,
+}
 
 /// Shared persistent translation cache. Lookups take a short lock only for the in-memory entries;
 /// entries loaded from disk are decoded lock-free from an immutable mapping.
@@ -186,9 +254,10 @@ pub(crate) struct Store {
     max_bytes: u64,
     loaded: u64,
     file: LoadedFile,
+    /// Which records of `file` were hit.
+    hit: Vec<AtomicBool>,
     mem: Mutex<MemState>,
-    flush_lock: Mutex<()>,
-    flushed_version: AtomicU64,
+    flushed: Mutex<Flushed>,
     hits: AtomicU64,
     misses: AtomicU64,
     inserted: AtomicU64,
@@ -221,14 +290,15 @@ fn hex(bytes: &[u8; 32]) -> String {
     s
 }
 
-fn make_header(entry_count: u32, build_id: &[u8; 32]) -> [u8; HEADER_SIZE] {
+fn make_header(entry_count: u32, build_id: &[u8; 32], index_sum: u64) -> [u8; HEADER_SIZE] {
     let mut h = [0u8; HEADER_SIZE];
     h[0..8].copy_from_slice(&MAGIC);
     h[8..12].copy_from_slice(&VERSION.to_le_bytes());
     h[12..16].copy_from_slice(&entry_count.to_le_bytes());
     h[16..48].copy_from_slice(build_id);
-    let sum = checksum(&h[..48]);
-    h[48..56].copy_from_slice(&sum.to_le_bytes());
+    h[48..56].copy_from_slice(&index_sum.to_le_bytes());
+    let sum = checksum(&h[..56]);
+    h[56..64].copy_from_slice(&sum.to_le_bytes());
     h
 }
 
@@ -244,7 +314,17 @@ fn ensure_dir(dir: &Path) -> bool {
         // The umask cannot widen this, but can narrow it on unusual hosts; set the exact mode.
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
-    check_dir(dir)
+    check_dir(dir) && writable(dir)
+}
+
+/// Whether files can be created in `dir`: false on a read-only file system, for example.
+fn writable(dir: &Path) -> bool {
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that lives across the call.
+    let result = unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) };
+    result == 0
 }
 
 fn check_dir(dir: &Path) -> bool {
@@ -282,20 +362,6 @@ fn open_secure(path: &Path) -> io::Result<(File, u64)> {
     Ok((file, meta.len()))
 }
 
-fn create_if_missing(path: &Path, build_id: &[u8; 32]) {
-    let Ok(mut file) = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-    else {
-        return;
-    };
-    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    let _ = file.write_all(&make_header(0, build_id));
-}
-
 fn u32_at(data: &[u8], pos: usize) -> Option<u32> {
     let end = pos.checked_add(4)?;
     let bytes: [u8; 4] = data.get(pos..end)?.try_into().ok()?;
@@ -308,60 +374,57 @@ fn u64_at(data: &[u8], pos: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes))
 }
 
-fn parse_index(data: &[u8], build_id: &[u8; 32], max_bytes: u64) -> Option<(Vec<IndexEntry>, u64)> {
-    if data.len() < HEADER_SIZE || data.get(0..8)? != &MAGIC[..] {
+/// Checks the header and the index of `map`. No record is read.
+fn parse_index(map: Mapping, file: &File, build_id: &[u8; 32], max_bytes: u64) -> Option<LoadedFile> {
+    let header = map.range(0, HEADER_SIZE)?;
+    if header.get(0..8)? != &MAGIC[..] || u32_at(header, 8)? != VERSION {
         return None;
     }
-    if u32_at(data, 8)? != VERSION {
+    if checksum(header.get(0..56)?) != u64_at(header, 56)? || header.get(16..48)? != &build_id[..] {
         return None;
     }
-    if checksum(data.get(0..48)?) != u64_at(data, 48)? {
+    let count = usize::try_from(u32_at(header, 12)?).ok()?;
+    if count > (map.len - HEADER_SIZE) / (RECORD_MIN + SLOT_SIZE as usize) {
         return None;
     }
-    if data.get(16..48)? != &build_id[..] {
+    let index_off = HEADER_SIZE + count;
+    let records_off = index_off + count * INDEX_SIZE;
+    let index = map.range(index_off, count * INDEX_SIZE)?;
+    if checksum(index) != u64_at(header, 48)? {
         return None;
     }
-    let count = u32_at(data, 12)? as usize;
-    let max_count = (data.len() - HEADER_SIZE) / RECORD_MIN;
-    if count > max_count {
-        return None;
-    }
-    let mut index = Vec::with_capacity(count);
-    let mut off = HEADER_SIZE;
     let mut total = 0u64;
-    for _ in 0..count {
-        let hdr = data.get(off..off.checked_add(RECORD_HEADER)?)?;
-        let key: [u8; 32] = hdr.get(0..32)?.try_into().ok()?;
-        let words_n = u32_at(hdr, 32)? as u64;
-        let code_n = u64::from(u32_at(hdr, 36)?);
-        let faults_n = u32_at(hdr, 40)? as u64;
-        let exits_n = u64::from(u32_at(hdr, 44)?);
-        let payload = words_n
-            .checked_mul(WORDS_ENTRY_SIZE as u64)?
-            .checked_add(code_n)?
-            .checked_add(faults_n.checked_mul(FAULT_SIZE as u64)?)?
-            .checked_add(exits_n.checked_mul(EXIT_SIZE as u64)?)?;
-        let rec_len = payload.checked_add(RECORD_MIN as u64)?;
-        let rec_len = usize::try_from(rec_len).ok()?;
-        let end = off.checked_add(rec_len)?;
-        if end > data.len() {
+    let mut previous: &[u8] = &[];
+    for slot in index.as_chunks::<INDEX_SIZE>().0 {
+        let key = slot.get(0..32)?;
+        let off = usize::try_from(u64_at(slot, 32)?).ok()?;
+        let len = usize::try_from(u32_at(slot, 40)?).ok()?;
+        if key < previous || off < records_off || len < RECORD_MIN || off.checked_add(len)? > map.len {
             return None;
         }
-        total = total.checked_add(rec_len as u64)?;
-        if total > max_bytes {
-            return None;
-        }
-        index.push(IndexEntry { key, off, len: rec_len });
-        off = end;
+        previous = key;
+        total = total.checked_add(len as u64)?;
     }
-    if off != data.len() {
+    // Also catches a truncated file.
+    if total != (map.len - records_off) as u64 {
         return None;
     }
-    index.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(a.off.cmp(&b.off)));
-    Some((index, total))
+    let bytes = total.checked_add(count as u64 * SLOT_SIZE)?;
+    if bytes > max_bytes {
+        return None;
+    }
+    let mut credits = vec![0u8; count];
+    file.read_exact_at(&mut credits, HEADER_SIZE as u64).ok()?;
+    Some(LoadedFile {
+        map,
+        count,
+        index_off,
+        credits,
+        bytes,
+    })
 }
 
-fn load_file(path: &Path, build_id: &[u8; 32], max_bytes: u64) -> Option<LoadedFile> {
+fn load_file(path: &Path, build_id: &[u8; 32], max_bytes: u64) -> Option<(LoadedFile, File)> {
     let (file, len) = open_secure(path).ok()?;
     let limit = (HEADER_SIZE as u64).checked_add(max_bytes)?;
     if len > limit {
@@ -372,8 +435,8 @@ fn load_file(path: &Path, build_id: &[u8; 32], max_bytes: u64) -> Option<LoadedF
         return None;
     }
     let map = Mapping::mmap(&file, len).ok()?;
-    let (index, bytes) = parse_index(map.bytes(), build_id, max_bytes)?;
-    Some(LoadedFile { map, index, bytes })
+    let loaded = parse_index(map, &file, build_id, max_bytes)?;
+    Some((loaded, file))
 }
 
 struct Reader<'a> {
@@ -432,6 +495,7 @@ fn encode_fault_site(site: &luigi_x86::FaultSite, out: &mut Vec<u8>) -> Option<(
         is_imm,
         atomic_op,
         aux_reg,
+        recovery,
     } = *site;
     out.extend_from_slice(&u64::try_from(rip_offset).ok()?.to_le_bytes());
     out.extend_from_slice(&u64::try_from(next_rip_offset).ok()?.to_le_bytes());
@@ -446,6 +510,7 @@ fn encode_fault_site(site: &luigi_x86::FaultSite, out: &mut Vec<u8>) -> Option<(
         | (u8::from(unpriv) << 5)
         | (u8::from(is_imm) << 6);
     out.extend_from_slice(&[base_reg, index_reg, scale, val_reg, size, atomic_op, aux_reg, flags]);
+    out.extend_from_slice(&recovery.to_le_bytes());
     Some(())
 }
 
@@ -457,6 +522,7 @@ fn decode_fault_site(r: &mut Reader<'_>) -> Option<luigi_x86::FaultSite> {
     let imm_val = r.i32()?;
     let f = r.take(8)?;
     let flags = f[7];
+    let recovery = r.u32()?;
     Some(luigi_x86::FaultSite {
         rip_offset,
         next_rip_offset,
@@ -477,6 +543,7 @@ fn decode_fault_site(r: &mut Reader<'_>) -> Option<luigi_x86::FaultSite> {
         is_imm: flags & 64 != 0,
         atomic_op: f[5],
         aux_reg: f[6],
+        recovery,
     })
 }
 
@@ -589,7 +656,7 @@ fn create_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     for _ in 0..128 {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".ltc-{}-{}.tmp", std::process::id(), n));
+        let path = dir.join(format!("{TEMP_PREFIX}{}-{n}{TEMP_SUFFIX}", std::process::id()));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -614,94 +681,228 @@ fn create_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
-fn push_entry(
-    out: &mut BufWriter<File>,
-    seen: &mut Seen,
-    count: &mut u32,
-    bytes: &mut u64,
-    max_bytes: u64,
-    entry: &Entry,
-) -> io::Result<()> {
-    let lists = seen.entry(entry.key).or_default();
-    if lists.iter().any(|words| words.as_slice() == entry.words.as_slice()) {
-        return Ok(());
+/// Takes the writer lock of `dir`. The lock is released when the returned file is closed.
+fn lock_dir(dir: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join(LOCK_NAME))?;
+    let start = Instant::now();
+    loop {
+        // SAFETY: `file` is an open descriptor; `flock` has no memory effects.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+            || start.elapsed() >= LOCK_TIMEOUT
+        {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    let Some(size) = record_size(entry) else {
-        return Ok(());
-    };
-    let Some(new_bytes) = bytes.checked_add(size) else {
-        return Ok(());
-    };
-    if new_bytes > max_bytes || *count == u32::MAX {
-        return Ok(());
-    }
-    let Some(serialized) = serialize_entry(entry) else {
-        return Ok(());
-    };
-    out.write_all(&serialized)?;
-    *bytes = new_bytes;
-    *count += 1;
-    lists.push(entry.words.clone());
-    Ok(())
 }
 
-fn write_file(mut file: File, store: &Store, snapshot: &[Arc<Entry>], current: Option<&LoadedFile>) -> io::Result<()> {
-    file.write_all(&make_header(0, &store.build_id))?;
-    let mut out = BufWriter::new(file);
-    let mut seen = Seen::new();
-    let mut count = 0u32;
-    let mut bytes = 0u64;
-    // Our own entries first so an already-accepted insert is never dropped by the budget; then whatever
-    // another process wrote to the file since this store opened it.
-    for idx in &store.file.index {
-        if let Some(entry) = store.file.decode_index(idx) {
-            push_entry(&mut out, &mut seen, &mut count, &mut bytes, store.max_bytes, &entry)?;
+/// Removes the temporary files of writers that were killed. The caller holds the writer lock, so none is in use.
+fn remove_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(TEMP_PREFIX) && n.ends_with(TEMP_SUFFIX))
+        {
+            let _ = fs::remove_file(entry.path());
         }
     }
-    for entry in snapshot {
-        push_entry(&mut out, &mut seen, &mut count, &mut bytes, store.max_bytes, entry)?;
+}
+
+fn is_store_name(name: &str) -> bool {
+    name.strip_suffix(".ltc")
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Every build of the translator has its own file. Keeps the most recently opened files of other builds as long as
+/// they fit in `room` bytes, and removes the rest.
+fn remove_other_builds(dir: &Path, own: &Path, mut room: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut others: Vec<(SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(is_store_name))
+        .filter_map(|e| {
+            let meta = fs::symlink_metadata(e.path()).ok()?;
+            meta.is_file().then_some(())?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .filter(|(_, _, path)| path != own)
+        .collect();
+    others.sort_by_key(|o| std::cmp::Reverse(o.0));
+    for (used, len, path) in others {
+        if len <= room && used.elapsed().map_or(true, |age| age < STALE_AFTER) {
+            room -= len;
+        } else {
+            let _ = fs::remove_file(path);
+        }
     }
-    if let Some(current) = current {
-        for idx in &current.index {
-            if let Some(entry) = current.decode_index(idx) {
-                push_entry(&mut out, &mut seen, &mut count, &mut bytes, store.max_bytes, &entry)?;
+}
+
+/// A record on its way into a new file.
+struct Pending<'a> {
+    record: &'a [u8],
+    credit: u8,
+}
+
+/// Merges `fresh` into `base` and returns the records to keep, in eviction order: those hit in this run, those hit in
+/// an earlier one, the new ones, then those never hit.
+fn merge<'a>(
+    base: &'a LoadedFile,
+    hit: &[bool],
+    fresh: &'a [(Vec<u8>, Arc<Entry>)],
+    max_bytes: u64,
+) -> Vec<Pending<'a>> {
+    let mut dropped = vec![false; base.count];
+    let mut added = Vec::with_capacity(fresh.len());
+    for (record, entry) in fresh {
+        let mut present = false;
+        for i in base.candidates(&entry.key) {
+            let Some(old) = base.record(i) else {
+                continue;
+            };
+            if record_words(old) != record_words(record) {
+                continue;
+            }
+            // A damaged record gives way to the new translation of the same code.
+            if decode_entry(old).is_some() {
+                present = true;
+            } else if let Some(d) = dropped.get_mut(i) {
+                *d = true;
             }
         }
+        if !present {
+            added.push(record.as_slice());
+        }
+    }
+
+    let mut order: Vec<(usize, usize)> = (0..base.count)
+        .filter(|&i| !dropped.get(i).copied().unwrap_or(false))
+        .filter_map(|i| Some((base.entry(i)?.off, i)))
+        .collect();
+    order.sort_unstable();
+    let cost = |record: &[u8]| record.len() as u64 + SLOT_SIZE;
+    let total: u64 = order
+        .iter()
+        .filter_map(|&(_, i)| base.record(i))
+        .chain(added.iter().copied())
+        .map(cost)
+        .sum();
+    let evicting = total > max_bytes;
+
+    let (mut now, mut before, mut never) = (Vec::new(), Vec::new(), Vec::new());
+    for (_, i) in order {
+        let Some(record) = base.record(i) else {
+            continue;
+        };
+        if hit.get(i).copied().unwrap_or(false) {
+            now.push(Pending {
+                record,
+                credit: MAX_CREDIT,
+            });
+            continue;
+        }
+        let mut credit = base.credits.get(i).copied().unwrap_or(0).min(MAX_CREDIT);
+        if evicting {
+            credit = credit.saturating_sub(1);
+        }
+        let list = if credit > 0 { &mut before } else { &mut never };
+        list.push(Pending { record, credit });
+    }
+    // Stable: equal credits keep their order.
+    before.sort_by_key(|p| std::cmp::Reverse(p.credit));
+
+    let mut used = 0u64;
+    now.into_iter()
+        .chain(before)
+        .chain(added.into_iter().map(|record| Pending { record, credit: 0 }))
+        .chain(never)
+        .filter(|p| {
+            let fits = used + cost(p.record) <= max_bytes;
+            if fits {
+                used += cost(p.record);
+            }
+            fits
+        })
+        .collect()
+}
+
+fn write_file(file: File, build_id: &[u8; 32], records: &[Pending<'_>]) -> io::Result<u64> {
+    let count = u32::try_from(records.len()).map_err(io::Error::other)?;
+    let records_off = HEADER_SIZE + records.len() * SLOT_SIZE as usize;
+    let mut off = records_off as u64;
+    let mut slots = Vec::with_capacity(records.len());
+    for (i, p) in records.iter().enumerate() {
+        let mut slot = [0u8; INDEX_SIZE];
+        let len = u32::try_from(p.record.len()).map_err(io::Error::other)?;
+        slot[0..32].copy_from_slice(p.record.get(0..32).ok_or_else(|| io::Error::other("short record"))?);
+        slot[32..40].copy_from_slice(&off.to_le_bytes());
+        slot[40..44].copy_from_slice(&len.to_le_bytes());
+        off += u64::from(len);
+        slots.push((slot, i));
+    }
+    slots.sort_unstable_by(|a, b| a.0[..32].cmp(&b.0[..32]).then(a.1.cmp(&b.1)));
+    let mut index = Vec::with_capacity(records.len() * INDEX_SIZE);
+    let mut credits = Vec::with_capacity(records.len());
+    for (slot, i) in &slots {
+        index.extend_from_slice(slot);
+        credits.push(records.get(*i).map_or(0, |p| p.credit));
+    }
+
+    let mut out = BufWriter::with_capacity(1 << 20, file);
+    out.write_all(&make_header(count, build_id, checksum(&index)))?;
+    out.write_all(&credits)?;
+    out.write_all(&index)?;
+    for p in records {
+        out.write_all(p.record)?;
     }
     out.flush()?;
-    let mut file = out.into_inner().map_err(|e| e.into_error())?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&make_header(count, &store.build_id))?;
-    file.flush()?;
-    Ok(())
+    Ok(off)
 }
 
 impl Store {
-    /// Opens or creates `<dir>/<build_id in hex>.ltc`. A damaged file gives an empty store; an
-    /// error means that the directory is not private, and the VM runs without the cache.
+    /// Opens `<dir>/<build_id in hex>.ltc`, creating `dir` if needed. A missing or damaged file gives an empty store;
+    /// an error means that the directory is not private or not writable, and the VM runs without the cache.
     pub(crate) fn open(dir: &Path, build_id: [u8; 32], max_bytes: u64) -> io::Result<Store> {
         if !ensure_dir(dir) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "the cache directory cannot be created, is not ours, or is writable by others",
+                "the cache directory cannot be created, is not ours, is writable by others, or is read-only",
             ));
         }
         let path = dir.join(format!("{}.ltc", hex(&build_id)));
-        let file = load_file(&path, &build_id, max_bytes).unwrap_or_else(|| {
-            create_if_missing(&path, &build_id);
-            LoadedFile::empty()
-        });
-        let loaded = file.index.len() as u64;
+        let file = match load_file(&path, &build_id, max_bytes) {
+            Some((loaded, file)) => {
+                // Marks the file as in use, for `remove_other_builds`.
+                let _ = file.set_modified(SystemTime::now());
+                loaded
+            }
+            None => LoadedFile::empty(),
+        };
         Ok(Store {
             dir: dir.to_path_buf(),
             path,
             build_id,
             max_bytes,
-            loaded,
+            loaded: file.count as u64,
+            hit: std::iter::repeat_with(AtomicBool::default).take(file.count).collect(),
             file,
             mem: Mutex::new(MemState::default()),
-            flush_lock: Mutex::new(()),
-            flushed_version: AtomicU64::new(0),
+            flushed: Mutex::new(Flushed::default()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             inserted: AtomicU64::new(0),
@@ -710,7 +911,10 @@ impl Store {
 
     /// Candidates for `key`: the same key can hold several entries that differ in `words`.
     pub(crate) fn lookup(&self, key: &[u8; 32], mut matches: impl FnMut(&[(u16, u32)]) -> bool) -> Option<Entry> {
-        if let Some(entry) = self.file.find(key, &mut matches) {
+        if let Some((i, entry)) = self.file.find(key, &mut matches) {
+            if let Some(hit) = self.hit.get(i) {
+                hit.store(true, Ordering::Relaxed);
+            }
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Some(entry);
         }
@@ -731,9 +935,10 @@ impl Store {
         None
     }
 
-    /// Buffers an entry in memory; ignores duplicates and anything over `max_bytes`.
+    /// Buffers an entry in memory; ignores duplicates and anything over `max_bytes`. A full file does not stop new
+    /// entries: `flush` decides what is evicted.
     pub(crate) fn insert(&self, entry: Entry) {
-        let Some(size) = record_size(&entry) else {
+        let Some(size) = record_size(&entry).and_then(|size| size.checked_add(SLOT_SIZE)) else {
             return;
         };
         if self
@@ -755,29 +960,31 @@ impl Store {
         let Some(new_inserted) = st.inserted_bytes.checked_add(size) else {
             return;
         };
-        let Some(used) = self.file.bytes.checked_add(new_inserted) else {
-            return;
-        };
-        if used > self.max_bytes {
+        if new_inserted > self.max_bytes {
             return;
         }
         let idx = st.entries.len();
         st.entries.push(Arc::clone(&arc));
         st.by_key.entry(arc.key).or_default().push(idx);
         st.inserted_bytes = new_inserted;
-        st.version = st.version.wrapping_add(1);
         drop(st);
         self.inserted.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Writes a merged cache file at VM shutdown. Skips the write if nothing was inserted since the last flush.
+    /// Saves what this run learned, at VM shutdown: merges the new entries into the file as it is now. When they are
+    /// few, only the credits of the hit records are updated and the entries stay buffered for a later flush; at process
+    /// exit they are dropped.
     pub(crate) fn flush(&self) -> io::Result<()> {
-        let _flush = lock(&self.flush_lock);
-        let (snapshot, version) = {
+        let mut flushed = lock(&self.flushed);
+        let (entries, total) = {
             let st = lock(&self.mem);
-            (st.entries.clone(), st.version)
+            (
+                st.entries.get(flushed.entries..).unwrap_or(&[]).to_vec(),
+                st.entries.len(),
+            )
         };
-        if version == self.flushed_version.load(Ordering::Acquire) {
+        let hits = self.hits.load(Ordering::Relaxed);
+        if entries.is_empty() && hits == flushed.hits {
             return Ok(());
         }
         if !check_dir(&self.dir) {
@@ -786,15 +993,39 @@ impl Store {
                 "cache directory is not private",
             ));
         }
+        let _writer = lock_dir(&self.dir)?;
         let current = load_file(&self.path, &self.build_id, self.max_bytes);
+        // Without a readable file, what we loaded at open is the best base.
+        let base = current.as_ref().map_or(&self.file, |(loaded, _)| loaded);
+        let hit = self.hits_in(base);
+        let new_bytes: u64 = entries
+            .iter()
+            .filter_map(|e| record_size(e))
+            .map(|size| size + SLOT_SIZE)
+            .sum();
+        let few = new_bytes.saturating_mul(REWRITE_FRACTION) < base.bytes;
+        if entries.is_empty() || (current.is_some() && few) {
+            if current.is_some() {
+                self.update_credits(base, &hit)?;
+                flushed.hits = hits;
+            }
+            return Ok(());
+        }
+        remove_temps(&self.dir);
+        let fresh: Vec<(Vec<u8>, Arc<Entry>)> = entries
+            .into_iter()
+            .filter_map(|e| Some((serialize_entry(&e)?, e)))
+            .collect();
+        let records = merge(base, &hit, &fresh, self.max_bytes);
         let (tmp_path, file) = create_temp(&self.dir)?;
-        match write_file(file, self, &snapshot, current.as_ref()) {
-            Ok(()) => {
-                if let Err(e) = fs::rename(&tmp_path, &self.path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e);
-                }
-                self.flushed_version.store(version, Ordering::Release);
+        match write_file(file, &self.build_id, &records).and_then(|len| {
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(len)
+        }) {
+            Ok(len) => {
+                flushed.entries = total;
+                flushed.hits = hits;
+                remove_other_builds(&self.dir, &self.path, self.max_bytes.saturating_sub(len));
                 Ok(())
             }
             Err(e) => {
@@ -802,6 +1033,52 @@ impl Store {
                 Err(e)
             }
         }
+    }
+
+    /// Which records of `base` are records that this run hit in the file it opened.
+    fn hits_in(&self, base: &LoadedFile) -> Vec<bool> {
+        let mut out = vec![false; base.count];
+        for (i, hit) in self.hit.iter().enumerate() {
+            if !hit.load(Ordering::Relaxed) {
+                continue;
+            }
+            let Some(record) = self.file.record(i) else {
+                continue;
+            };
+            let Some(key) = record.first_chunk::<32>() else {
+                continue;
+            };
+            // The same length and checksum: the same record.
+            for j in base.candidates(key) {
+                if base
+                    .record(j)
+                    .is_some_and(|r| r.len() == record.len() && r.last_chunk::<8>() == record.last_chunk::<8>())
+                    && let Some(slot) = out.get_mut(j)
+                {
+                    *slot = true;
+                }
+            }
+        }
+        out
+    }
+
+    /// Writes the credits of the hit records into the current file. The caller holds the writer lock, so the file at
+    /// `path` is still the one that `base` was loaded from.
+    fn update_credits(&self, base: &LoadedFile, hit: &[bool]) -> io::Result<()> {
+        let credits: Vec<u8> = base
+            .credits
+            .iter()
+            .zip(hit)
+            .map(|(&credit, &hit)| if hit { MAX_CREDIT } else { credit })
+            .collect();
+        if credits == base.credits {
+            return Ok(());
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&self.path)?;
+        file.write_all_at(&credits, HEADER_SIZE as u64)
     }
 
     pub(crate) fn stats(&self) -> StoreStats {
@@ -884,6 +1161,7 @@ mod tests {
             is_imm: seed.is_multiple_of(13),
             atomic_op: s % 6,
             aux_reg: 0xee,
+            recovery: seed.wrapping_mul(0x0101_0101),
         }
     }
 
@@ -948,10 +1226,7 @@ mod tests {
         let st = store.stats();
         assert_eq!(st.inserted, 3);
         assert_eq!(st.loaded, 0);
-        assert_eq!(
-            st.bytes,
-            record_size(&e1).unwrap() + record_size(&e2).unwrap() + record_size(&e3).unwrap()
-        );
+        assert_eq!(st.bytes, cost(&e1) + cost(&e2) + cost(&e3));
         assert_eq!(store.lookup(&e1.key, |w| w == e1.words.as_slice()), Some(e1.clone()));
         assert_eq!(store.lookup(&e1.key, |w| w == e2.words.as_slice()), Some(e2.clone()));
         assert_eq!(store.lookup(&e3.key, |w| w == e3.words.as_slice()), Some(e3.clone()));
@@ -978,10 +1253,19 @@ mod tests {
         assert_eq!(reopened.stats().bytes, store_bytes(&path));
     }
 
-    fn store_bytes(path: &Path) -> u64 {
+    fn cost(e: &Entry) -> u64 {
+        record_size(e).unwrap() + SLOT_SIZE
+    }
+
+    fn load(path: &Path) -> LoadedFile {
         let data = fs::read(path).unwrap();
-        let (_, bytes) = parse_index(&data, &data[16..48].try_into().unwrap(), u64::MAX).expect("valid index");
-        bytes
+        load_file(path, &data[16..48].try_into().unwrap(), 1 << 40)
+            .expect("valid index")
+            .0
+    }
+
+    fn store_bytes(path: &Path) -> u64 {
+        load(path).bytes
     }
 
     #[test]
@@ -1069,7 +1353,7 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let path = cache_path(&dir, &bid);
         let mut state = 0xfeed_face_cafe_beefu64;
-        for len in [0usize, 1, 7, 55, 56, 57, 100, 1000] {
+        for len in [0usize, 1, 7, 63, 64, 65, 100, 1000] {
             let mut data = Vec::with_capacity(len);
             for _ in 0..len {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -1168,7 +1452,7 @@ mod tests {
         let bid = build_id(10);
         let e1 = sample_entry(60);
         let e2 = sample_entry(61);
-        let size1 = record_size(&e1).unwrap();
+        let size1 = cost(&e1);
 
         let tiny = Store::open(&dir, bid, 1).unwrap();
         tiny.insert(e1.clone());
@@ -1176,7 +1460,6 @@ mod tests {
         assert_eq!(tiny.stats().bytes, 0);
         assert!(tiny.lookup(&e1.key, |w| w == e1.words.as_slice()).is_none());
         drop(tiny);
-        fs::remove_file(cache_path(&dir, &bid)).unwrap();
 
         let store = Store::open(&dir, bid, size1).unwrap();
         store.insert(e1.clone());
@@ -1204,12 +1487,10 @@ mod tests {
         let dir = td.cache_dir();
         let bid = build_id(11);
         let store = Store::open(&dir, bid, 1 << 20).unwrap();
-        let path = cache_path(&dir, &bid);
-        let before = fs::read(&path).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         // No inserts since open: flush must not touch the directory.
         store.flush().expect("flush should skip");
-        assert_eq!(before, make_header(0, &bid));
+        assert!(!dir.exists());
 
         store.insert(sample_entry(70));
         assert!(store.flush().is_err(), "writing without a directory must fail");
@@ -1334,5 +1615,394 @@ mod tests {
             "80k entries, {file_bytes} bytes: flush {flush_time:?}, open {open_time:?}, \
              {probes} lookups {lookup_time:?} ({per_lookup:?}/lookup), matched {matched}"
         );
+    }
+
+    fn open_with(dir: &Path, seeds: &[u32], max: u64) -> Store {
+        let store = Store::open(dir, build_id(20), max).unwrap();
+        for &seed in seeds {
+            store.insert(sized_entry(seed));
+        }
+        store
+    }
+
+    /// Entries of one size, so that a byte limit is a number of entries.
+    fn sized_entry(seed: u32) -> Entry {
+        Entry {
+            code: (0..256u32).map(|i| (i ^ seed) as u8).collect(),
+            ..sample_entry(seed)
+        }
+    }
+
+    fn get(store: &Store, seed: u32) -> bool {
+        let want = sized_entry(seed);
+        match store.lookup(&want.key, |w| w == want.words.as_slice()) {
+            Some(got) => {
+                assert_eq!(got, want, "entry {seed} is damaged");
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn present(dir: &Path, max: u64, seeds: std::ops::Range<u32>) -> Vec<u32> {
+        let store = open_with(dir, &[], max);
+        seeds.filter(|&seed| get(&store, seed)).collect()
+    }
+
+    #[test]
+    fn entries_never_hit_are_evicted_first() {
+        let td = TempDir::new("evict");
+        let dir = td.cache_dir();
+        let max = 6 * cost(&sized_entry(0));
+        open_with(&dir, &[0, 1, 2, 3, 4, 5], max).flush().unwrap();
+        let store = open_with(&dir, &[], max);
+        assert!(get(&store, 1) && get(&store, 4));
+        store.flush().unwrap();
+        // Runs like a KASLR kernel: every one brings entries that nobody will ask for again.
+        for run in 1..3 {
+            let base = 100 * run;
+            open_with(&dir, &[base, base + 1, base + 2, base + 3], max)
+                .flush()
+                .unwrap();
+            let kept = present(&dir, max, 0..6);
+            assert_eq!(kept, [1, 4], "run {run}");
+            assert_eq!(
+                present(&dir, max, base..base + 4).len(),
+                4,
+                "the newest entries stay, run {run}"
+            );
+        }
+    }
+
+    #[test]
+    fn hit_entries_age_out_under_pressure_only() {
+        let td = TempDir::new("age");
+        let dir = td.cache_dir();
+        let max = 2 * cost(&sized_entry(0));
+        open_with(&dir, &[0, 1], max).flush().unwrap();
+        let store = open_with(&dir, &[], max);
+        assert!(get(&store, 0) && get(&store, 1));
+        store.flush().unwrap();
+        assert_eq!(load(&cache_path(&dir, &build_id(20))).credits, [MAX_CREDIT; 2]);
+        // Nothing hits them again and every run needs room: they give way after `MAX_CREDIT` rewrites.
+        for run in 1..=u32::from(MAX_CREDIT) {
+            open_with(&dir, &[100 + run, 200 + run], max).flush().unwrap();
+            let kept = present(&dir, max, 0..2).len();
+            assert_eq!(kept, if run < u32::from(MAX_CREDIT) { 2 } else { 0 }, "run {run}");
+        }
+    }
+
+    #[test]
+    fn a_few_new_entries_do_not_rewrite_the_file() {
+        let td = TempDir::new("few");
+        let dir = td.cache_dir();
+        let max = 1 << 24;
+        let seeds: Vec<u32> = (0..600).collect();
+        open_with(&dir, &seeds, max).flush().unwrap();
+        let path = cache_path(&dir, &build_id(20));
+        let inode = fs::metadata(&path).unwrap().ino();
+
+        let store = open_with(&dir, &[1000], max);
+        assert!(get(&store, 7));
+        store.flush().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode, "rewritten");
+        // The hit is remembered all the same.
+        assert_eq!(load(&path).credits.iter().filter(|&&c| c == MAX_CREDIT).count(), 1);
+        assert_eq!(present(&dir, max, 0..1001).len(), 600);
+
+        // The entry left out stays buffered and goes in once there is enough to write.
+        for seed in 1001..1010 {
+            store.insert(sized_entry(seed));
+        }
+        store.flush().unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(present(&dir, max, 0..1100).len(), 610);
+    }
+
+    #[test]
+    fn a_damaged_record_is_replaced() {
+        let td = TempDir::new("damaged");
+        let dir = td.cache_dir();
+        open_with(&dir, &[1, 2], 1 << 20).flush().unwrap();
+        let path = cache_path(&dir, &build_id(20));
+        let mut data = fs::read(&path).unwrap();
+        *data.last_mut().unwrap() ^= 1;
+        fs::write(&path, &data).unwrap();
+        assert_eq!(present(&dir, 1 << 20, 1..3).len(), 1);
+        // The next run translates the lost one again.
+        open_with(&dir, &[1, 2], 1 << 20).flush().unwrap();
+        assert_eq!(present(&dir, 1 << 20, 1..3), [1, 2]);
+        assert_eq!(load(&path).count, 2);
+    }
+
+    #[test]
+    fn leftovers_of_killed_writers_and_old_builds_are_removed() {
+        let td = TempDir::new("leftovers");
+        let dir = td.cache_dir();
+        let max = 1 << 20;
+        let other = |seed: u8, age: u64| {
+            let path = cache_path(&dir, &build_id(seed));
+            let store = Store::open(&dir, build_id(seed), max).unwrap();
+            store.insert(sized_entry(u32::from(seed)));
+            store.flush().unwrap();
+            let file = File::open(&path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+            path
+        };
+        let stale = other(30, STALE_AFTER.as_secs() + 60);
+        let recent = other(31, 60);
+        let older = other(32, 120);
+        let temp = dir.join(format!("{TEMP_PREFIX}1-0{TEMP_SUFFIX}"));
+        fs::write(&temp, b"half a file").unwrap();
+        let unrelated = dir.join("notes.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+
+        // Room for this build's file and for one of the others.
+        let room = fs::metadata(&recent).unwrap().len();
+        let limit = room + 2 * cost(&sized_entry(1));
+        open_with(&dir, &[1], limit).flush().unwrap();
+        assert!(!temp.exists() && !stale.exists() && !older.exists());
+        assert!(recent.exists() && unrelated.exists());
+    }
+
+    #[test]
+    fn a_held_lock_delays_a_flush_only_for_a_while() {
+        let td = TempDir::new("locked");
+        let dir = td.cache_dir();
+        let store = open_with(&dir, &[1], 1 << 20);
+        let held = lock_dir(&dir).unwrap();
+        let start = Instant::now();
+        assert_eq!(store.flush().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(start.elapsed() >= LOCK_TIMEOUT && start.elapsed() < LOCK_TIMEOUT * 3);
+        drop(held);
+        store.flush().unwrap();
+        assert_eq!(present(&dir, 1 << 20, 1..2), [1]);
+    }
+
+    #[test]
+    fn a_read_only_or_shared_directory_is_refused() {
+        let td = TempDir::new("readonly");
+        let dir = td.cache_dir();
+        open_with(&dir, &[1], 1 << 20).flush().unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let root = unsafe { libc::geteuid() } == 0;
+        for mode in [0o500, 0o770, 0o707] {
+            if root && mode == 0o500 {
+                continue;
+            }
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(Store::open(&dir, build_id(20), 1 << 20).is_err(), "mode {mode:o}");
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    const STRESS_ENV: &str = "LUIGI_PCACHE_STRESS";
+
+    /// Opens, looks up, inserts and flushes the shared directory over and over. Every hit must be intact and the file
+    /// valid and within the limit at every moment.
+    fn stress(dir: &Path, worker: u32, rounds: u32, max: u64) {
+        let path = cache_path(dir, &build_id(20));
+        for round in 0..rounds {
+            let store = Store::open(dir, build_id(20), max).unwrap();
+            for seed in (round % 7..400).step_by(7) {
+                get(&store, seed);
+            }
+            for i in 0..4 {
+                store.insert(sized_entry(worker * 100 + (round * 4 + i) % 100));
+            }
+            store.flush().unwrap();
+            if let Ok(meta) = fs::metadata(&path) {
+                assert!(meta.len() <= HEADER_SIZE as u64 + max, "{} bytes", meta.len());
+                assert!(load_file(&path, &build_id(20), max).is_some(), "invalid file");
+            }
+        }
+    }
+
+    /// The body of the processes that the stress tests start; does nothing in a normal test run.
+    #[test]
+    fn stress_child() {
+        let Ok(spec) = std::env::var(STRESS_ENV) else {
+            return;
+        };
+        let mut parts = spec.split('|');
+        let dir = PathBuf::from(parts.next().unwrap());
+        let mut number = || parts.next().unwrap().parse::<u64>().unwrap();
+        let (worker, rounds, max) = (number() as u32, number() as u32, number());
+        stress(&dir, worker, rounds, max);
+    }
+
+    fn spawn_stress(dir: &Path, worker: u32, rounds: u32, max: u64) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pcache::tests::stress_child", "--test-threads=1"])
+            .env(STRESS_ENV, format!("{}|{worker}|{rounds}|{max}", dir.display()))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn run_stress(dir: &Path, rounds: u32, max: u64) {
+        let mut children: Vec<_> = (0..4).map(|w| spawn_stress(dir, w, rounds, max)).collect();
+        std::thread::scope(|scope| {
+            for w in 4..8 {
+                scope.spawn(move || stress(dir, w, rounds, max));
+            }
+        });
+        for child in &mut children {
+            assert!(child.wait().unwrap().success(), "a stress process failed");
+        }
+    }
+
+    #[test]
+    fn threads_and_processes_lose_no_update() {
+        let td = TempDir::new("stress-all");
+        let dir = td.cache_dir();
+        // No eviction: whatever any writer inserted must be there at the end.
+        run_stress(&dir, 25, 1 << 24);
+        let store = open_with(&dir, &[], 1 << 24);
+        for worker in 0..8 {
+            for i in 0..100 {
+                assert!(get(&store, worker * 100 + i), "lost entry {i} of worker {worker}");
+            }
+        }
+        assert_eq!(store.stats().loaded, 800);
+    }
+
+    #[test]
+    fn threads_and_processes_stay_within_the_limit() {
+        let td = TempDir::new("stress-evict");
+        let dir = td.cache_dir();
+        let max = 120 * cost(&sized_entry(0));
+        run_stress(&dir, 25, max);
+        let path = cache_path(&dir, &build_id(20));
+        assert!(fs::metadata(&path).unwrap().len() <= HEADER_SIZE as u64 + max);
+        let loaded = load(&path);
+        assert_eq!(loaded.count, 120);
+        for i in 0..loaded.count {
+            assert!(decode_entry(loaded.record(i).unwrap()).is_some(), "record {i}");
+        }
+    }
+
+    #[test]
+    fn a_killed_writer_leaves_a_valid_cache() {
+        let td = TempDir::new("stress-kill");
+        let dir = td.cache_dir();
+        let max = 1 << 24;
+        // Large enough that a flush takes a while.
+        open_with(&dir, &(10_000..14_000).collect::<Vec<_>>(), max)
+            .flush()
+            .unwrap();
+        for i in 0..20u64 {
+            let mut child = spawn_stress(&dir, i as u32 % 8, 100_000, max);
+            std::thread::sleep(Duration::from_millis(20 + i * 7 % 50));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let loaded = load(&cache_path(&dir, &build_id(20)));
+            assert!(loaded.count >= 4000);
+            for r in 0..loaded.count {
+                assert!(decode_entry(loaded.record(r).unwrap()).is_some(), "record {r}");
+            }
+        }
+        // Enough new entries to rewrite the file, which also removes what the killed processes left.
+        open_with(&dir, &(20_000..20_100).collect::<Vec<_>>(), max)
+            .flush()
+            .unwrap();
+        let temps = fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(TEMP_PREFIX)
+            })
+            .count();
+        assert_eq!(temps, 0);
+        assert_eq!(present(&dir, max, 10_000..14_000).len(), 4000);
+    }
+
+    /// Open and flush cost on a synthetic 256 MiB store:
+    /// `cargo test --release -p luigi-vmm bench_open_and_flush -- --ignored --nocapture`.
+    /// `LUIGI_BENCH_DIR` picks the file system (default: the temp directory).
+    #[test]
+    #[ignore = "benchmark: writes about 256 MiB"]
+    fn bench_open_and_flush() {
+        fn entry(seed: u32) -> Entry {
+            Entry {
+                key: {
+                    let mut k = [0u8; 32];
+                    k[..8].copy_from_slice(&u64::from(seed).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+                    k[8..12].copy_from_slice(&seed.to_le_bytes());
+                    k
+                },
+                words: (0..60).map(|i| (i * 4, seed.wrapping_add(u32::from(i)))).collect(),
+                code: (0..1024u32).map(|i| (i ^ seed) as u8).collect(),
+                fault_sites: (0..8).map(|i| sample_fault(seed + i)).collect(),
+                exits: vec![u64::from(seed), 0x1000],
+                guest_insns: 60,
+            }
+        }
+        fn drop_page_cache(path: &Path) {
+            let f = File::open(path).unwrap();
+            f.sync_all().unwrap();
+            // SAFETY: advice on an open descriptor has no memory effects.
+            unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        }
+        let root = std::env::var_os("LUIGI_BENCH_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = root.join(format!("luigi-pcache-bench-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bid = build_id(99);
+        let max = 256u64 << 20;
+        let path = cache_path(&dir, &bid);
+        // Fill to about 95 % of the limit.
+        let n = u32::try_from(max * 95 / 100 / (cost(&entry(0)))).unwrap();
+        let store = Store::open(&dir, bid, max).unwrap();
+        for i in 0..n {
+            store.insert(entry(i));
+        }
+        let t = Instant::now();
+        store.flush().unwrap();
+        println!(
+            "{n} entries, {} MiB; first flush {:?}",
+            fs::metadata(&path).unwrap().len() >> 20,
+            t.elapsed()
+        );
+        drop(store);
+
+        drop_page_cache(&path);
+        let t = Instant::now();
+        let store = Store::open(&dir, bid, max).unwrap();
+        println!("open, cold page cache: {:?}", t.elapsed());
+        assert_eq!(store.stats().loaded, u64::from(n));
+        drop(store);
+        let t = Instant::now();
+        let store = Store::open(&dir, bid, max).unwrap();
+        println!("open, warm page cache: {:?}", t.elapsed());
+        for i in 0..n / 10 {
+            let e = entry(i);
+            assert!(store.lookup(&e.key, |w| w == e.words.as_slice()).is_some());
+        }
+        let t = Instant::now();
+        store.flush().unwrap();
+        println!("flush, 10 % hit, nothing new: {:?}", t.elapsed());
+        for i in 0..10 {
+            store.insert(entry(n + i));
+        }
+        let t = Instant::now();
+        store.flush().unwrap();
+        println!("flush, 10 new entries: {:?}", t.elapsed());
+        drop(store);
+        let store = Store::open(&dir, bid, max).unwrap();
+        for i in 0..n / 10 {
+            let e = entry(i);
+            store.lookup(&e.key, |w| w == e.words.as_slice());
+        }
+        for i in 0..n / 20 {
+            store.insert(entry(2 * n + i));
+        }
+        let t = Instant::now();
+        store.flush().unwrap();
+        println!("flush, 5 % new entries: {:?}", t.elapsed());
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

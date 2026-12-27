@@ -3,15 +3,18 @@
 //! `luigi-helpers` stays the reference. The inline code runs only when `FPCR == 0` and the fast result is ordinary:
 //! NaNs, and the few operations whose x86 flags or rounding-boundary behaviour differ, branch to a cold stub that
 //! calls the helper and jumps back. Flags are left in MXCSR, which is folded into `FPSR` whenever it is read, before a
-//! helper call, and when translated code exits.
+//! helper call, and when translated code exits. Half precision is in [`half`].
 
+mod half;
+
+use half::{Fallback, LaneOp, Lanes, Shape, Src};
 use luigi_helpers::HelperId;
 
 use super::*;
 use crate::asm::{Sse, SseImm, SseShift, Xmm};
 
 /// The FP16 vector instructions share a helper with the other element sizes, and their remaining fields read as
-/// integer, single or double instructions. No inline code handles them.
+/// integer, single or double instructions. Only [`half`] may inline them.
 pub(super) fn is_vector_fp16(id: HelperId, insn: u32) -> bool {
     match id {
         HelperId::SimdThreeSame => insn >> 21 & 3 == 0b10,
@@ -26,6 +29,9 @@ pub(super) fn can_inline(id: u16, imm: u32) -> bool {
     let Some(id) = HelperId::from_u16(id) else {
         return false;
     };
+    if half::decode_vector(id, imm).is_some() {
+        return true;
+    }
     if is_vector_fp16(id, imm) {
         return false;
     }
@@ -95,6 +101,16 @@ impl Emitter<'_> {
         let Some(id) = HelperId::from_u16(id) else {
             return false;
         };
+        if let Some(insn) = half::decode_vector(id, imm) {
+            let fallback = Fallback {
+                id: id as u16,
+                imm,
+                arg0,
+                arg1,
+            };
+            self.half_vector(insn, fallback);
+            return true;
+        }
         if is_vector_fp16(id, imm) {
             return false;
         }
@@ -301,6 +317,11 @@ impl Emitter<'_> {
         let rn = ((imm >> 5) & 31) as u8;
         let fmt = (imm >> 10) & 3;
         let op = (imm >> 12) & 0xF;
+        if fmt == 3 && op == 0 {
+            let lanes = Lanes::new(LaneOp::Sqrt, Shape::Scalar, rd, rn, Src::Zero);
+            self.half_lanes(lanes, Fallback { id, imm, arg0, arg1 });
+            return true;
+        }
         if fmt > 1 {
             return false;
         }
@@ -334,8 +355,10 @@ impl Emitter<'_> {
         self.finalize_scalar(x, double);
         self.set_vreg(rd, x);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -357,6 +380,20 @@ impl Emitter<'_> {
         let rm = ((imm >> 10) & 31) as u8;
         let fmt = (imm >> 15) & 3;
         let op = (imm >> 17) & 0xF;
+        if fmt == 3 && op <= 8 {
+            let op = match op {
+                0 => LaneOp::Mul,
+                1 => LaneOp::Div,
+                2 => LaneOp::Add,
+                3 => LaneOp::Sub,
+                4 | 6 => LaneOp::Max,
+                5 | 7 => LaneOp::Min,
+                _ => LaneOp::NegMul,
+            };
+            let lanes = Lanes::new(op, Shape::Scalar, rd, rn, Src::Reg(rm));
+            self.half_lanes(lanes, Fallback { id, imm, arg0, arg1 });
+            return true;
+        }
         if fmt > 1 || op > 8 {
             return false;
         }
@@ -420,8 +457,10 @@ impl Emitter<'_> {
         self.finalize_scalar(x, double);
         self.set_vreg(rd, x);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -444,6 +483,14 @@ impl Emitter<'_> {
         let ra = ((imm >> 15) & 31) as u8;
         let fmt = (imm >> 20) & 3;
         let op = (imm >> 22) & 3;
+        if fmt == 3 {
+            let mut lanes = Lanes::new(LaneOp::Fma, Shape::Scalar, rd, rn, Src::Reg(rm));
+            lanes.a = ra;
+            lanes.neg_a = op == 2 || op == 3;
+            lanes.neg_n = op == 1 || op == 2;
+            self.half_lanes(lanes, Fallback { id, imm, arg0, arg1 });
+            return true;
+        }
         if fmt > 1 {
             return false;
         }
@@ -469,8 +516,10 @@ impl Emitter<'_> {
         self.finalize_scalar(x, double);
         self.set_vreg(rd, x);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -491,15 +540,26 @@ impl Emitter<'_> {
         let rm = ((imm >> 5) & 31) as u8;
         let fmt = (imm >> 10) & 3;
         let cmp_zero = imm & (1 << 12) != 0;
-        if fmt > 1 {
+        if fmt == 2 {
             return false;
         }
         let double = fmt == 1;
         self.xmm.tick();
         let cold = self.a.new_label();
         let done = self.a.new_label();
-        let x = self.vreg(rn);
-        let y = if cmp_zero { self.vconst(0) } else { self.vreg(rm) };
+        // A widened half NaN is still unordered.
+        let (x, y) = if fmt == 3 {
+            let x = self.half_widen_scalar(rn);
+            let y = if cmp_zero {
+                self.vconst(0)
+            } else {
+                self.half_widen_scalar(rm)
+            };
+            (x, y)
+        } else {
+            let x = self.vreg(rn);
+            (x, if cmp_zero { self.vconst(0) } else { self.vreg(rm) })
+        };
         let cmp = if double { Sse::Ucomisd } else { Sse::Ucomiss };
         self.a.sse(cmp, x, y);
         self.a.jcc(Cc::P, cold);
@@ -512,8 +572,10 @@ impl Emitter<'_> {
         self.a.alu_rr(Alu::Or, Size::D, Reg::RAX, Reg::RCX);
         self.a.store(Size::W, ctx_mem(ctx::FLAGS), Reg::RAX);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -533,6 +595,11 @@ impl Emitter<'_> {
         let rn = ((imm >> 5) & 31) as u8;
         let src = (imm >> 10) & 3;
         let dst = (imm >> 12) & 3;
+        // The lifter encodes a half destination as 2.
+        if matches!((src, dst), (3, 0 | 1) | (0 | 1, 2 | 3)) {
+            self.half_cvt_float(src, dst, rd, rn, Fallback { id, imm, arg0, arg1 });
+            return true;
+        }
         if !matches!((src, dst), (0, 1) | (1, 0)) {
             return false;
         }
@@ -553,8 +620,10 @@ impl Emitter<'_> {
         self.finalize_scalar(x, out_double);
         self.set_vreg(rd, x);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -577,7 +646,7 @@ impl Emitter<'_> {
         let unsigned = imm & (1 << 10) != 0;
         let sf = imm & (1 << 11) != 0;
         let fbits = (imm >> 12) & 0x7F;
-        if fmt > 1 || fbits != 0 || rmode != 3 {
+        if fmt == 2 || fbits != 0 || rmode != 3 {
             return false;
         }
         let double = fmt == 1;
@@ -585,7 +654,11 @@ impl Emitter<'_> {
         self.emit_fold_mxcsr();
         let cold = self.a.new_label();
         let done = self.a.new_label();
-        let x = self.vreg(rn);
+        let x = if fmt == 3 {
+            self.half_widen_scalar(rn)
+        } else {
+            self.vreg(rn)
+        };
         let d = self.dst(v);
         match (unsigned, sf) {
             (false, false) => {
@@ -617,8 +690,10 @@ impl Emitter<'_> {
         }
         self.finish(v, d);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm,
@@ -639,7 +714,7 @@ impl Emitter<'_> {
         let unsigned = imm & (1 << 7) != 0;
         let sf = imm & (1 << 8) != 0;
         let fbits = (imm >> 9) & 0x7F;
-        if fmt > 1 || fbits != 0 {
+        if fmt == 2 || fbits != 0 {
             return false;
         }
         let double = fmt == 1;
@@ -663,11 +738,17 @@ impl Emitter<'_> {
             (true, true) => self.a.cvt_int_to_fp(double, Size::Q, x, src),
         }
         self.finalize_scalar(x, double);
+        if fmt == 3 {
+            // Exact in single up to 2^24, and everything above that overflows half either way.
+            self.a.vcvtps2ph(x, x);
+        }
         self.set_vreg(rd, x);
         if needs_cold {
             self.a.bind(done);
+            let at = self.at;
             self.stubs.push((
                 cold,
+                at,
                 Stub::FpCold {
                     id,
                     imm,
@@ -844,8 +925,10 @@ impl Emitter<'_> {
         }
         self.set_vreg_q(insn, x);
         self.a.bind(done);
+        let at = self.at;
         self.stubs.push((
             cold,
+            at,
             Stub::FpCold {
                 id,
                 imm: insn,
@@ -925,8 +1008,10 @@ impl Emitter<'_> {
                 self.a.sse(Sse::Cvtdq2ps, x, x);
                 self.set_vreg_q(insn, x);
                 self.a.bind(done);
+                let at = self.at;
                 self.stubs.push((
                     cold,
+                    at,
                     Stub::FpCold {
                         id,
                         imm: insn,
@@ -964,8 +1049,10 @@ impl Emitter<'_> {
                 }
                 self.set_vreg_q(insn, x);
                 self.a.bind(done);
+                let at = self.at;
                 self.stubs.push((
                     cold,
+                    at,
                     Stub::FpCold {
                         id,
                         imm: insn,
@@ -1028,8 +1115,10 @@ impl Emitter<'_> {
                 self.set_vreg_q(insn, x);
             }
             self.a.bind(done);
+            let at = self.at;
             self.stubs.push((
                 cold,
+                at,
                 Stub::FpCold {
                     id,
                     imm: insn,
@@ -1064,8 +1153,10 @@ impl Emitter<'_> {
                 self.a.jcc(Cc::Ne, cold);
                 self.set_vreg_q(insn, x);
                 self.a.bind(done);
+                let at = self.at;
                 self.stubs.push((
                     cold,
+                    at,
                     Stub::FpCold {
                         id,
                         imm: insn,
@@ -1098,8 +1189,10 @@ impl Emitter<'_> {
                 }
                 self.set_vreg_q(insn, x);
                 self.a.bind(done);
+                let at = self.at;
                 self.stubs.push((
                     cold,
+                    at,
                     Stub::FpCold {
                         id,
                         imm: insn,

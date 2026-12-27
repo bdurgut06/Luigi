@@ -95,7 +95,7 @@ CPU is rejected with `error_report()`.
 ## 4. CPU model
 
 - `-cpu max`: the ID registers advertise exactly what Luigi implements (for example `ASIDBits = 8`, `CSV3 = 1`,
-  no FEAT_LVA/HAFDBS/MTE/SVE, `CTR_EL0.DIC = 0`), so guests never pick unsupported paths.
+  `E0PD = 1`, no FEAT_LVA/HAFDBS/MTE/SVE, `CTR_EL0.DIC = 0`), so guests never pick unsupported paths.
 - This is Luigi's one fixed baseline, not QEMU's TCG `max`. Every other `-cpu` model is rejected with an error. `-cpu max`
   is the default on `virt`, and `-cpu max,cntfrq=<Hz>` sets the counter frequency (default 62.5 MHz).
 - `ID_AA64PFR0_EL1.GIC = 1` advertises the GICv3 CPU interface (`ICC_*_EL1`) that Luigi forwards, so `-M virt` with

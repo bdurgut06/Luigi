@@ -211,7 +211,7 @@ pub struct SharedState {
 /// `ESR_EL1` for an Undefined Instruction exception: EC = 0x00 (Unknown reason), IL = 1.
 pub const ESR_UNDEF: u64 = 1 << 25;
 
-/// Software TLB entry for EL1 accesses that the kernel view cannot serve (256 entries = 4 KiB).
+/// Software TLB entry for EL1 accesses that the kernel view cannot serve.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SoftTlbEntry {
@@ -221,13 +221,24 @@ pub struct SoftTlbEntry {
     pub host_page: u64,
 }
 
-pub const SOFT_TLB_ENTRIES: usize = 256;
+/// The same as `luigi_x86::abi::SOFT_TLB_ENTRIES`. UEFI firmware runs in the low half, so all its accesses use the table,
+/// and it follows lists through many pages: with 256 entries it spent a third of its time on misses.
+pub const SOFT_TLB_ENTRIES: usize = 1024;
 
 /// The tag of an entry for the page of `va`. `unpriv` accesses (`LDTR`/`STTR`) have the permissions of EL0, so they do
 /// not share entries with others. Translated code computes the same value inline.
 pub const fn soft_tlb_tag(va: u64, is_write: bool, unpriv: bool) -> u64 {
     (va & !0xFFF) | (!unpriv as u64) << 2 | (is_write as u64) << 1 | 1
 }
+
+/// The index of the entry for the page of `va`. A page that is read and written in turns, such as a stack, needs both of
+/// its entries at once, so they are in different places. Translated code computes the same value inline.
+pub const fn soft_tlb_index(va: u64, is_write: bool) -> usize {
+    ((va >> 12) as usize & (SOFT_TLB_ENTRIES - 1)) ^ if is_write { SOFT_TLB_WRITE } else { 0 }
+}
+
+/// What [`soft_tlb_index`] flips for a write.
+pub const SOFT_TLB_WRITE: usize = SOFT_TLB_ENTRIES / 2;
 
 /// Fault recovery metadata record emitted by the host JIT for every guest memory instruction.
 ///
@@ -238,7 +249,10 @@ pub const fn soft_tlb_tag(va: u64, is_write: bool, unpriv: bool) -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FaultEntry {
     pub host_rip: u64,
-    pub next_rip: u64,
+    /// Where to go on once the access is done, relative to `host_rip`.
+    pub next: i32,
+    /// Offset from `host_rip` to the `luigi_helpers::recovery` record that completes the guest state, or 0.
+    pub recovery: u32,
     /// Guest address of the instruction; for EL0, its offset from the page the code runs from (`ctx.pc_page`).
     pub guest_pc: u64,
     pub disp: i32,
@@ -258,6 +272,12 @@ pub struct FaultEntry {
     pub atomic_op: u8,
     /// Auxiliary register (e.g. `expected` register for `FAULT_ATOMIC_CMPXCHG`).
     pub aux_reg: u8,
+}
+
+impl FaultEntry {
+    pub const fn next_rip(&self) -> u64 {
+        self.host_rip.wrapping_add_signed(self.next as i64)
+    }
 }
 
 pub const FAULT_NO_REG: u8 = 0xFF;
@@ -466,6 +486,10 @@ pub struct PlainSysRegs {
     pub spsr_el1: u64,
     pub esr_el1: u64,
     pub far_el1: u64,
+    /// The `DAIF` bits of [`VcpuPrivState::pstate`] while translated code runs.
+    pub daif: u64,
+    /// The `DAIF` bits that translated code must not clear itself, because the dispatcher has to act on it.
+    pub waiting: u64,
 }
 
 /// Offset of [`PlainSysRegs`] in the context block.
@@ -809,6 +833,9 @@ pub mod sysreg {
     pub const VAL_ID_AA64MMFR0: u64 = 0x0000_0000_0F00_0005;
     /// `ID_AA64MMFR1_EL1`: PAN=1 (bits 23:20 = 1), HAFDBS=0.
     pub const VAL_ID_AA64MMFR1: u64 = 1u64 << 20;
+    /// `ID_AA64MMFR2_EL1`: E0PD=1 (bits 63:60). Linux with KASLR then leaves its page table isolation (KPTI) off, which
+    /// would replace `TTBR1_EL1` twice per system call and interrupt.
+    pub const VAL_ID_AA64MMFR2: u64 = 1u64 << 60;
     /// `MVFR0/1/2_EL1` standard ARMv8-A FP/SIMD identification values.
     pub const VAL_MVFR0: u64 = 0x1011_0222;
     pub const VAL_MVFR1: u64 = 0x1211_1111;

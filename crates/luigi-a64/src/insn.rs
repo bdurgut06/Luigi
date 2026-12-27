@@ -221,6 +221,8 @@ pub struct SysReg(pub u16);
 
 impl SysReg {
     pub const NZCV: SysReg = SysReg::new(3, 3, 4, 2, 0);
+    pub const DAIF: SysReg = SysReg::new(3, 3, 4, 2, 1);
+    pub const DCZID_EL0: SysReg = SysReg::new(3, 3, 0, 0, 7);
     pub const FPCR: SysReg = SysReg::new(3, 3, 4, 4, 0);
     pub const FPSR: SysReg = SysReg::new(3, 3, 4, 4, 1);
     pub const SPSR_EL1: SysReg = SysReg::new(3, 0, 4, 0, 0);

@@ -14,15 +14,20 @@
 //! Registers holding a value narrower than 64 bits keep it zero-extended.
 
 use luigi_ir::{
-    AlignCheck, AtomicOp, BinaryOp, Block, Cond, ExceptionKind, ExtOp, FenceKind, Inst, IntCC, Ordering, Region, Type,
-    UnaryOp, Value, mask,
+    AlignCheck, AtomicOp, BinaryOp, Block, Cond, ExceptionKind, ExtOp, FenceKind, GuestReg, Inst, IntCC, Ordering,
+    Region, Type, UnaryOp, Value, mask,
 };
 
-use crate::abi::{self, PACKED_FLAGS, PACKED_N, PACKED_NOT_C, PACKED_Z, ctx, exit, pack_nzcv};
-use crate::asm::{Alu, Asm, Cc, Label, Mem, Reg, Rm, ShiftOp, ShiftX, Size, Unary};
+use luigi_helpers::recovery::{self, FlagsOp, Source};
 
+use crate::abi::{self, PACKED_FLAGS, PACKED_N, PACKED_NOT_C, PACKED_Z, ctx, exit, pack_nzcv};
+use crate::asm::{Alu, Asm, Cc, Label, Mem, Reg, Rm, ShiftOp, ShiftX, Size, SseImm, Unary, Xmm};
+
+mod deferred;
 mod fp;
 mod simd;
+
+use deferred::{Deferred, SideExit, What};
 
 /// Software interrupt vector emitted by `LDTR`/`STTR` inline soft-TLB misses (ring-0 only, `DPL=0`).
 pub const SOFT_TLB_INT: u8 = 0x80;
@@ -106,6 +111,11 @@ fn slow_pext(vendor: &[u8; 12], family: u32) -> bool {
 }
 
 fn has_slow_pext() -> bool {
+    static SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SLOW.get_or_init(cpuid_slow_pext)
+}
+
+fn cpuid_slow_pext() -> bool {
     use std::arch::x86_64::__cpuid;
     let id = __cpuid(0);
     let mut vendor = [0; 12];
@@ -133,6 +143,12 @@ fn require(features: &[(&str, bool)]) -> Result<(), String> {
 /// Fails, naming what is missing, if the host is below x86-64-v3 or lacks FSGSBASE, which is not part of v3 but which
 /// the stub cannot do without.
 fn require_baseline() -> Result<(), String> {
+    // `cpuid` is slow, and traps in a virtual machine.
+    static BASELINE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    BASELINE.get_or_init(check_baseline).clone()
+}
+
+fn check_baseline() -> Result<(), String> {
     use std::arch::is_x86_feature_detected as has;
     use std::arch::x86_64::{__cpuid, __cpuid_count};
     let fsgsbase = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & 1 != 0;
@@ -311,13 +327,18 @@ pub struct FaultSite {
     pub is_imm: bool,
     pub atomic_op: u8,
     pub aux_reg: u8,
+    /// Offset in [`Compiled::code`] of the [`luigi_helpers::recovery`] record to apply before looking at the guest state,
+    /// or 0 if the context block is up to date.
+    pub recovery: u32,
 }
 
 /// Generated code for one region.
 #[derive(Clone, Debug)]
 pub struct Compiled {
-    /// Position-independent machine code; the region's entry is offset 0.
+    /// Position-independent machine code; the region's entry is offset 0. Recovery records follow the last instruction.
     pub code: Vec<u8>,
+    /// Size of the instructions at the start of [`Compiled::code`].
+    pub text_size: usize,
     /// Direct exits: offset of each patchable `rel32` and the guest PC it leads to.
     pub chain_sites: Vec<(usize, u64)>,
     /// Fault recovery sites for guest memory accesses (empty in [`MemMode::Hosted32`]).
@@ -358,6 +379,9 @@ pub const ALLOCATABLE: [Reg; 10] = [
     Reg::RBP,
 ];
 
+/// `GF2P8AFFINEQB` matrix that reverses the bits of each byte.
+const BIT_REVERSE: u64 = 0x8040_2010_0804_0201;
+
 /// Destination scratch for spilled results.
 const DST: Reg = Reg::R11;
 const CTX: Reg = Reg::R15;
@@ -371,8 +395,9 @@ pub fn compile(region: &Region, cfg: &Config) -> Result<Compiled, CodegenError> 
 pub fn compile_owned(mut region: Region, cfg: &Config) -> Result<Compiled, CodegenError> {
     schedule_flags(&mut region);
     let sel = Selection::new(&region, cfg)?;
-    let alloc = allocate(&region, &sel, cfg)?;
-    Emitter::new(&region, &sel, &alloc, cfg).emit()
+    let mut deferred = Deferred::find(&region, &sel, cfg);
+    let alloc = allocate(&region, &sel, &mut deferred, cfg)?;
+    Emitter::new(&region, &sel, &alloc, &deferred, cfg).emit()
 }
 
 // ---- Flags scheduling ----------------------------------------------------------------------------------
@@ -394,6 +419,7 @@ const fn is_flags_producer(inst: &Inst) -> bool {
 fn schedule_flags(region: &mut Region) {
     // `(i, is not set_flags, j)`: instruction `j` of the block moves to just behind `i`, and set_flags go first.
     let mut moves: Vec<(usize, bool, usize)> = Vec::new();
+    let mut order = Vec::new();
     for b in region.blocks() {
         moves.clear();
         let insts = region.block_insts(b);
@@ -422,7 +448,8 @@ fn schedule_flags(region: &mut Region) {
             continue;
         }
         moves.sort_unstable();
-        let mut order = Vec::with_capacity(insts.len());
+        order.clear();
+        order.reserve(insts.len());
         let mut next = moves.iter().peekable();
         for (i, &v) in insts.iter().enumerate() {
             if moves.iter().any(|&(_, _, j)| j == i) {
@@ -433,7 +460,8 @@ fn schedule_flags(region: &mut Region) {
                 order.push(insts[j]);
             }
         }
-        *region.block_insts_mut(b) = order;
+        // The old list becomes the buffer for the next block.
+        std::mem::swap(region.block_insts_mut(b), &mut order);
     }
 }
 
@@ -530,11 +558,8 @@ struct Users {
 }
 
 impl Users {
-    fn new(r: &Region, linear: &[Value]) -> Users {
-        let mut start = vec![0u32; r.num_insts() + 1];
-        for &v in linear {
-            r.inst(v).for_each_arg(|a| start[a.index()] += 1);
-        }
+    /// `start` holds the number of uses of each value by the instructions of `linear`, and one more element, 0.
+    fn new(r: &Region, linear: &[Value], mut start: Vec<u32>) -> Users {
         // Turn the counts into the end of each range; filling the ranges from the back makes them the starts.
         let mut total = 0;
         for s in &mut start {
@@ -565,6 +590,8 @@ fn uses_soft_tlb(r: &Region, cfg: &Config, unpriv: bool) -> bool {
 
 struct Selection {
     order: Vec<Block>,
+    /// The linear position at which each block of `order` starts, and the end of the last one.
+    block_starts: Vec<usize>,
     /// Linear position of each placed instruction (`usize::MAX` if unreachable).
     pos: Vec<usize>,
     kind: Vec<Kind>,
@@ -583,6 +610,11 @@ struct Selection {
     narrow: Vec<bool>,
     /// For a guest load whose only user sign-extends it: that user's type. The load does the extension.
     load_sext: Vec<Option<Type>>,
+    /// Flags values held as the packed word of [`ctx::FLAGS`] instead of the NZCV nibble: the select of a
+    /// `CCMP` and the producer it selects, when only `set_flags` reads the select.
+    packed: Vec<bool>,
+    /// Arithmetic whose EFLAGS are read later, so it cannot become an `lea`.
+    needs_flags: Vec<bool>,
 }
 
 fn unsupported(what: impl Into<String>) -> CodegenError {
@@ -595,17 +627,49 @@ impl Selection {
         let order = r.reverse_postorder();
         let mut pos = vec![usize::MAX; n];
         let mut linear = Vec::with_capacity(n);
+        let mut block_starts = Vec::with_capacity(order.len() + 1);
+        let mut kind = vec![Kind::None; n];
+        let mut use_counts = vec![0u32; n + 1];
+        // The instructions that the patterns below start from, and whether the others occur at all.
+        let mut producers = Vec::with_capacity(16);
+        let mut compares = Vec::with_capacity(16);
+        let mut accesses = Vec::with_capacity(16);
+        let (mut get_flags, mut logic) = (false, false);
         for &b in &order {
+            block_starts.push(linear.len());
             for &v in r.block_insts(b) {
                 pos[v.index()] = linear.len();
                 linear.push(v);
+                let inst = r.inst(v);
+                inst.for_each_arg(|a| use_counts[a.index()] += 1);
+                match inst {
+                    Inst::Icmp { .. } | Inst::Cond { .. } => compares.push(v),
+                    Inst::Load { .. } | Inst::Store { .. } => accesses.push(v),
+                    Inst::GetFlags => get_flags = true,
+                    Inst::Binary {
+                        op: BinaryOp::And | BinaryOp::Or,
+                        ..
+                    } => logic = true,
+                    _ if is_flags_producer(inst) => producers.push(v),
+                    _ => {}
+                }
+                let Some(ty) = r.data(v).ty else { continue };
+                if ty.bits() > 64 || !(ty.is_int() || ty == Type::Flags) {
+                    return Err(unsupported(format!("values of type {ty}")));
+                }
+                kind[v.index()] = match inst {
+                    Inst::Const { value } => Kind::Const(value.get() as u64),
+                    _ => Kind::Reg,
+                };
             }
         }
-        let users = Users::new(r, &linear);
+        block_starts.push(linear.len());
+        let users = Users::new(r, &linear, use_counts);
         let mut sel = Selection {
             order,
+            block_starts,
             pos,
-            kind: vec![Kind::None; n],
+            kind,
             emit_pos: vec![usize::MAX; n],
             users,
             addrs: vec![None; n],
@@ -614,26 +678,14 @@ impl Selection {
             bit_test: vec![None; n],
             narrow: vec![false; n],
             load_sext: vec![None; n],
+            packed: vec![false; n],
+            needs_flags: vec![false; n],
         };
 
-        // Types and constants.
-        for &v in &linear {
-            let Some(ty) = r.data(v).ty else { continue };
-            if ty.bits() > 64 || !(ty.is_int() || ty == Type::Flags) {
-                return Err(unsupported(format!("values of type {ty}")));
-            }
-            sel.kind[v.index()] = match r.inst(v) {
-                Inst::Const { value } => Kind::Const(*value as u64),
-                _ => Kind::Reg,
-            };
-        }
-
         // Flags producers whose consumers all sit right behind them and can read EFLAGS.
-        for (k, &v) in linear.iter().enumerate() {
+        for &v in &producers {
+            let k = sel.pos[v.index()];
             let inst = r.inst(v);
-            if !is_flags_producer(inst) {
-                continue;
-            }
             let p = polarity(inst);
             let users = sel.users.of(v);
             let group_end = linear[k + 1..]
@@ -657,19 +709,22 @@ impl Selection {
             }
         }
 
+        sel.find_packed_flags(r, &linear);
+
         // Conditions folded into their branch or select.
-        for &v in &linear {
+        for &v in &compares {
             let inst = r.inst(v);
-            if !matches!(inst, Inst::Cond { .. } | Inst::Icmp { .. }) {
-                continue;
-            }
             let [u] = *sel.users.of(v) else { continue };
             let fusable_user = match r.inst(u) {
                 Inst::CondBr { .. } => true,
                 Inst::Select { cond, then, els } => *cond == v && *then != v && *els != v,
                 _ => false,
             };
-            if !fusable_user || sel.block_of(r, u) != sel.block_of(r, v) {
+            if !fusable_user || sel.block_of(u) != sel.block_of(v) {
+                continue;
+            }
+            // Such a condition reads the EFLAGS of its producer, so it stays behind it.
+            if matches!(inst, Inst::Cond { flags, .. } if sel.packed[flags.index()]) {
                 continue;
             }
             let ok = match inst {
@@ -687,15 +742,19 @@ impl Selection {
             }
         }
 
+        if logic {
+            sel.fold_boolean_logic(r, &linear);
+        }
+
         // get_flags read directly from the context by its conds, if no set_flags intervenes.
-        for &v in &linear {
+        for &v in linear.iter().filter(|_| get_flags) {
             if !matches!(r.inst(v), Inst::GetFlags) {
                 continue;
             }
             let users = sel.users.of(v);
             let ok = !users.is_empty()
                 && users.iter().all(|&u| {
-                    if !matches!(r.inst(u), Inst::Cond { .. }) || sel.block_of(r, u) != sel.block_of(r, v) {
+                    if !matches!(r.inst(u), Inst::Cond { .. }) || sel.block_of(u) != sel.block_of(v) {
                         return false;
                     }
                     let at = if sel.kind[u.index()] == Kind::Folded {
@@ -713,7 +772,7 @@ impl Selection {
         }
 
         // Address folding.
-        for &v in &linear {
+        for &v in &accesses {
             let addr = match r.inst(v) {
                 Inst::Load { addr, .. } | Inst::Store { addr, .. } => *addr,
                 _ => continue,
@@ -723,7 +782,7 @@ impl Selection {
         }
 
         // Bit tests: `(x & bit) == 0` becomes `bt x, bit` when the masked value has no other user.
-        for &v in &linear {
+        for &v in &compares {
             let Inst::Icmp {
                 cc: cc @ (IntCC::Eq | IntCC::Ne),
                 lhs,
@@ -767,6 +826,7 @@ impl Selection {
             sel.kind[val.index()] = Kind::Folded;
         }
 
+        sel.fold_scaled_adds(r, &linear);
         sel.find_aliases(r, cfg, &linear);
 
         // Emission positions: folded values are emitted where their user is.
@@ -779,7 +839,7 @@ impl Selection {
         }
 
         // Flags producers reuse the EFLAGS of the arithmetic instruction right before them.
-        for &v in &linear {
+        for &v in &producers {
             // Aliases emit nothing.
             let Some(&prev) = linear[..sel.pos[v.index()]]
                 .iter()
@@ -788,7 +848,7 @@ impl Selection {
             else {
                 continue;
             };
-            if sel.kind[prev.index()] != Kind::Reg || sel.block_of(r, prev) != sel.block_of(r, v) {
+            if sel.kind[prev.index()] != Kind::Reg || sel.block_of(prev) != sel.block_of(v) {
                 continue;
             }
             let cur = r.inst(v);
@@ -835,11 +895,12 @@ impl Selection {
             };
             if from && matches!(sel.kind[v.index()], Kind::Eflags | Kind::Reg) {
                 sel.flags_from[v.index()] = Some(prev);
+                sel.needs_flags[prev.index()] = true;
             }
         }
 
         // A zero comparison of a value just computed reads the ZF that the arithmetic left behind.
-        for &v in &linear {
+        for &v in &compares {
             let Inst::Icmp { cc, lhs, rhs } = *r.inst(v) else {
                 continue;
             };
@@ -882,9 +943,132 @@ impl Selection {
                     .all(|&x| sel.keeps_alu_flags(r, x, to, v, cfg))
             {
                 sel.zero_from[v.index()] = Some(arg);
+                sel.needs_flags[arg.index()] = true;
             }
         }
+
         Ok(sel)
+    }
+
+    /// Finds the selects of `CCMP`s that only `set_flags` reads, and their producers. Building the packed word
+    /// directly avoids converting the producer's EFLAGS to a nibble and the selected nibble back.
+    fn find_packed_flags(&mut self, r: &Region, linear: &[Value]) {
+        for &v in linear {
+            let Inst::Select { then, els, .. } = *r.inst(v) else {
+                continue;
+            };
+            if r.ty(v) != Type::Flags
+                || !matches!(self.kind[els.index()], Kind::Const(_))
+                || !is_flags_producer(r.inst(then))
+                || self.kind[then.index()] != Kind::Reg
+            {
+                continue;
+            }
+            let stored = self.users.of(v);
+            if stored.is_empty() || !stored.iter().all(|&u| matches!(r.inst(u), Inst::SetFlags { .. })) {
+                continue;
+            }
+            // The other users of the producer must be conditions right behind it that EFLAGS can answer.
+            let p = polarity(r.inst(then));
+            let at = self.pos[then.index()];
+            let behind = linear[at + 1..]
+                .iter()
+                .take_while(
+                    |&&x| matches!(*r.inst(x), Inst::Cond { flags, cc } if flags == then && eflags_cc(p, cc).is_some()),
+                )
+                .count();
+            if self
+                .users
+                .of(then)
+                .iter()
+                .all(|&u| u == v || (at + 1..=at + behind).contains(&self.pos[u.index()]))
+            {
+                self.packed[v.index()] = true;
+                self.packed[then.index()] = true;
+            }
+        }
+    }
+
+    /// Folds `and`/`or` of booleans, and the `not` under an `or`, into the branch or select they decide.
+    fn fold_boolean_logic(&mut self, r: &Region, linear: &[Value]) {
+        for &v in linear {
+            let Inst::Binary {
+                op: BinaryOp::And | BinaryOp::Or,
+                lhs,
+                ..
+            } = *r.inst(v)
+            else {
+                continue;
+            };
+            if r.ty(v) != Type::I1 {
+                continue;
+            }
+            let [u] = *self.users.of(v) else { continue };
+            let decides = match *r.inst(u) {
+                Inst::CondBr { .. } => true,
+                Inst::Select { cond, then, els } => cond == v && then != v && els != v,
+                _ => false,
+            };
+            if !decides || self.block_of(u) != self.block_of(v) {
+                continue;
+            }
+            self.kind[v.index()] = Kind::Folded;
+            if matches!(r.inst(v), Inst::Binary { op: BinaryOp::Or, .. })
+                && matches!(r.inst(lhs), Inst::Unary { op: UnaryOp::Not, .. })
+                && self.single_user_is(lhs, v)
+            {
+                self.kind[lhs.index()] = Kind::Folded;
+            }
+        }
+    }
+
+    /// Folds `x << 1..3` into the `add` that uses it, which becomes one `lea`.
+    fn fold_scaled_adds(&mut self, r: &Region, linear: &[Value]) {
+        for &v in linear {
+            let Inst::Binary {
+                op: BinaryOp::Add,
+                lhs,
+                rhs,
+            } = *r.inst(v)
+            else {
+                continue;
+            };
+            if self.kind[v.index()] != Kind::Reg
+                || !matches!(r.ty(v), Type::I32 | Type::I64)
+                // A later zero test would read the flags that `lea` does not set.
+                || self.users.of(v).iter().any(|&u| matches!(r.inst(u), Inst::Icmp { .. }))
+            {
+                continue;
+            }
+            for (shifted, other) in [(rhs, lhs), (lhs, rhs)] {
+                if self.single_user_is(shifted, v)
+                    && self.block_of(shifted) == self.block_of(v)
+                    && !matches!(self.kind[other.index()], Kind::Const(_) | Kind::Folded)
+                    && self
+                        .scaled(r, shifted)
+                        .is_some_and(|(i, _)| matches!(self.kind[i.index()], Kind::Reg))
+                {
+                    self.kind[shifted.index()] = Kind::Folded;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// `x` and `1 << k` if `v` is `x << k` with `k` from 1 to 3.
+    fn scaled(&self, r: &Region, v: Value) -> Option<(Value, u8)> {
+        let Inst::Binary {
+            op: BinaryOp::Shl,
+            lhs,
+            rhs,
+        } = *r.inst(v)
+        else {
+            return None;
+        };
+        match self.kind[rhs.index()] {
+            Kind::Const(k @ 1..=3) => Some((lhs, 1 << k)),
+            _ => None,
+        }
     }
 
     /// True if emitting `x` leaves the EFLAGS of an earlier arithmetic instruction intact until `to`, whose
@@ -970,7 +1154,8 @@ impl Selection {
                         Inst::Ext { op: ExtOp::Sext, .. } => self.load_sext[arg.index()].is_some(),
                         _ if low_half(v) && self.narrow[arg.index()] => true,
                         Inst::Ext { op: ExtOp::Trunc, .. } => {
-                            r.ty(v) != Type::I1 && users.iter().all(|&u| reads_low_bits(r, u, v))
+                            r.ty(v) != Type::I1
+                                && (self.fits(r, arg, r.ty(v).bits()) || users.iter().all(|&u| reads_low_bits(r, u, v)))
                         }
                         _ => false,
                     };
@@ -983,6 +1168,19 @@ impl Selection {
         }
     }
 
+    /// True if the register holding `v` is known to be zero above bit `bits`.
+    fn fits(&self, r: &Region, v: Value, bits: u32) -> bool {
+        match *r.inst(v) {
+            Inst::Load { .. } => r.ty(v).bits() <= bits && self.load_sext[v.index()].is_none(),
+            Inst::Ext { op: ExtOp::Zext, arg } => r.ty(arg).bits() <= bits,
+            Inst::Unary {
+                op: UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt,
+                ..
+            } => bits >= 8,
+            _ => false,
+        }
+    }
+
     /// The value whose location holds `v`.
     fn root(&self, v: Value) -> Value {
         match self.kind[v.index()] {
@@ -991,17 +1189,11 @@ impl Selection {
         }
     }
 
-    fn block_of(&self, r: &Region, v: Value) -> Option<Block> {
+    /// The block that holds `v`, or `None` if it is unreachable.
+    fn block_of(&self, v: Value) -> Option<Block> {
         let p = self.pos[v.index()];
-        let mut start = 0;
-        for &b in &self.order {
-            let len = r.block_insts(b).len();
-            if p < start + len {
-                return Some(b);
-            }
-            start += len;
-        }
-        None
+        let after = self.block_starts.partition_point(|&start| start <= p);
+        self.order.get(after - 1).copied()
     }
 
     /// True if emitting `x` leaves EFLAGS from `producer` intact (`cond` is the fused condition being checked).
@@ -1108,8 +1300,12 @@ impl Selection {
 enum Loc {
     None,
     Reg(Reg),
+    /// A slot of the frame, or from [`CTX_SLOTS`] on, of the guest register whose unchanged value this is.
     Spill(u32),
 }
+
+/// `Loc::Spill(CTX_SLOTS + n)` is guest register `n` (`SP` is 31) in the context block.
+const CTX_SLOTS: u32 = abi::FRAME_SLOTS as u32;
 
 struct Alloc {
     loc: Vec<Loc>,
@@ -1174,10 +1370,36 @@ fn is_commutative(op: BinaryOp) -> bool {
     )
 }
 
-fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenError> {
+/// For each guest register read, the [`Loc::Spill`] slot of that register and the position at which it is next written.
+fn context_slots(r: &Region, sel: &Selection) -> Vec<Option<(u32, usize)>> {
+    let mut slots = vec![None; r.num_insts()];
+    let mut written = [usize::MAX; 32];
+    let index = |reg| match reg {
+        GuestReg::X(n) => Some(n as usize),
+        GuestReg::Sp => Some(31),
+        GuestReg::Sys(_) => None,
+    };
+    for &b in sel.order.iter().rev() {
+        for &v in r.block_insts(b).iter().rev() {
+            match *r.inst(v) {
+                Inst::SetReg { reg, .. } => {
+                    if let Some(n) = index(reg) {
+                        written[n] = sel.pos[v.index()];
+                    }
+                }
+                // Of a narrow read, users expect the upper half to be clear.
+                Inst::GetReg { reg } if !sel.narrow[v.index()] => {
+                    slots[v.index()] = index(reg).map(|n| (CTX_SLOTS + n as u32, written[n]));
+                }
+                _ => {}
+            }
+        }
+    }
+    slots
+}
+
+fn allocate(r: &Region, sel: &Selection, deferred: &mut Deferred, cfg: &Config) -> Result<Alloc, CodegenError> {
     let n = r.num_insts();
-    // Intervals [start, end] for register values, in start order.
-    let mut intervals: Vec<(usize, usize, Value)> = Vec::with_capacity(n);
     // The last use of each value, or of any alias of it.
     let mut ends = vec![0usize; n];
     for v in (0..n as u32).map(Value) {
@@ -1185,29 +1407,31 @@ fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenE
             let end = &mut ends[sel.root(v).index()];
             for u in sel.users.of(v) {
                 // A flags producer that reuses the preceding arithmetic's EFLAGS does not read its operands.
-                if is_flags_producer(r.inst(*u)) && sel.flags_from[u.index()].is_some() {
+                if sel.flags_from[u.index()].is_some() && is_flags_producer(r.inst(*u)) {
                     continue;
                 }
                 *end = (*end).max(sel.emit_pos[u.index()]);
             }
         }
     }
-    for v in (0..n as u32).map(Value) {
-        if sel.kind[v.index()] == Kind::Reg {
-            let start = sel.pos[v.index()];
-            intervals.push((start, ends[v.index()].max(start), v));
+    // Intervals [start, end] for register values, in start order.
+    let mut intervals: Vec<(usize, usize, Value)> = Vec::with_capacity(n);
+    for &b in &sel.order {
+        for &v in r.block_insts(b) {
+            if sel.kind[v.index()] == Kind::Reg {
+                let start = sel.pos[v.index()];
+                intervals.push((start, ends[v.index()].max(start), v));
+            }
         }
     }
-    intervals.sort();
 
-    let avail: Vec<Reg> = ALLOCATABLE
-        .iter()
-        .copied()
-        .filter(|&r| r != Reg::R14 || matches!(cfg.mem_mode, MemMode::Hosted32 | MemMode::Flat64))
-        .collect();
-    let regs: Vec<Reg> = avail.iter().copied().take(cfg.max_regs.clamp(1, avail.len())).collect();
+    let r14_free = matches!(cfg.mem_mode, MemMode::Hosted32 | MemMode::Flat64);
+    let avail = ALLOCATABLE.iter().copied().filter(|&r| r != Reg::R14 || r14_free);
+    let mut free: Vec<Reg> = Vec::with_capacity(ALLOCATABLE.len());
+    free.extend(avail.take(cfg.max_regs.max(1)));
+    free.reverse();
+    let num_regs = free.len();
     let mut loc = vec![Loc::None; n];
-    let mut free: Vec<Reg> = regs.iter().rev().copied().collect();
     // Latest end of any interval placed in each spill slot. A spilled interval lives in its slot from its start,
     // which for a victim lies in the past, so a slot is only reused once everything in it ended before then.
     let mut slot_end: Vec<usize> = Vec::new();
@@ -1224,12 +1448,16 @@ fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenE
         Ok(Loc::Spill(slot as u32))
     };
     // Active register intervals: (start, end, value).
-    let mut active: Vec<(usize, usize, Value)> = Vec::with_capacity(regs.len());
+    let mut active: Vec<(usize, usize, Value)> = Vec::with_capacity(num_regs);
+    // Deferred writes want some values to stay in their registers for longer, if nothing else needs those.
+    let needs = deferred.needs(sel, n);
+    // Only needed once the registers run out.
+    let in_context = std::cell::OnceCell::new();
 
     for &(start, end, v) in &intervals {
         // Expire intervals that ended before this one starts.
         active.retain(|&(_, e, a)| {
-            if e < start {
+            if e.max(needs[a.index()]) < start {
                 if let Loc::Reg(r) = loc[a.index()] {
                     free.push(r);
                 }
@@ -1242,12 +1470,17 @@ fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenE
         let reused = reusable_operands(r, v).into_iter().flatten().find_map(|a| {
             let a = sel.root(a);
             let i = active.iter().position(|&(_, e, x)| x == a && e == start)?;
+            // The move costs as much as one deferred write saves.
+            if needs[a.index()] > start && deferred.worth(sel, a, start) > 1 {
+                return None;
+            }
             match loc[a.index()] {
                 Loc::Reg(reg) => Some((i, reg)),
                 _ => None,
             }
         });
         if let Some((i, reg)) = reused {
+            deferred.give_up(sel, active[i].2, start);
             loc[v.index()] = Loc::Reg(reg);
             active[i] = (start, end, v);
             continue;
@@ -1257,7 +1490,43 @@ fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenE
             active.push((start, end, v));
             continue;
         }
-        // Spill whichever of the active intervals and this one ends last.
+        // Take the register of a value that only deferred writes still want.
+        let idle = active
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, e, _))| *e < start)
+            .min_by_key(|(_, (_, _, a))| (deferred.worth(sel, *a, start), std::cmp::Reverse(needs[a.index()])))
+            .map(|(i, _)| i);
+        if let Some(i) = idle {
+            let victim = active[i].2;
+            deferred.give_up(sel, victim, start);
+            loc[v.index()] = loc[victim.index()];
+            active[i] = (start, end, v);
+            continue;
+        }
+        // The slot in the context block that holds `v` for as long as it is needed.
+        let context_slot = |v: Value, end: usize| {
+            let (slot, until) = in_context.get_or_init(|| context_slots(r, sel))[v.index()]?;
+            (end.max(needs[v.index()]) < until).then_some(Loc::Spill(slot))
+        };
+        // A value that the context block still has needs no spill code. Otherwise spill whichever of the active
+        // intervals and this one ends last.
+        if let Some(slot) = context_slot(v, end) {
+            loc[v.index()] = slot;
+            continue;
+        }
+        let unchanged = active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(_, e, a))| Some((i, e, context_slot(a, e)?)))
+            .max_by_key(|&(_, e, _)| e);
+        if let Some((i, _, slot)) = unchanged {
+            let a = active[i].2;
+            loc[v.index()] = loc[a.index()];
+            loc[a.index()] = slot;
+            active[i] = (start, end, v);
+            continue;
+        }
         let victim = active
             .iter()
             .enumerate()
@@ -1266,10 +1535,10 @@ fn allocate(r: &Region, sel: &Selection, cfg: &Config) -> Result<Alloc, CodegenE
         match victim {
             Some((i, (vstart, e, a))) if e > end => {
                 loc[v.index()] = loc[a.index()];
-                loc[a.index()] = take_slot(vstart, e)?;
+                loc[a.index()] = take_slot(vstart, e.max(needs[a.index()]))?;
                 active[i] = (start, end, v);
             }
-            _ => loc[v.index()] = take_slot(start, end)?,
+            _ => loc[v.index()] = take_slot(start, end.max(needs[v.index()]))?,
         }
     }
     for v in 0..n {
@@ -1297,8 +1566,8 @@ struct Emitter<'a> {
     cfg: &'a Config,
     a: Asm,
     labels: Vec<Label>,
-    /// Cold code emitted after the main body: (label, what to emit).
-    stubs: Vec<(Label, Stub)>,
+    /// Cold code emitted after the main body: (label, [`Emitter::at`], what to emit).
+    stubs: Vec<(Label, usize, Stub)>,
     chain_sites: Vec<(usize, u64)>,
     fault_sites: Vec<FaultSite>,
     /// Guest vector registers held in host SSE registers.
@@ -1311,6 +1580,19 @@ struct Emitter<'a> {
     fence_active: bool,
     /// Emit FP helper calls instead of inline code (slow block copy, or a block that writes FPCR).
     fp_slow: bool,
+    deferred: &'a Deferred,
+    /// Instructions that need no code ([`Deferred::elided`]).
+    elided: Vec<bool>,
+    /// Position of the instruction being emitted, or of the one that a cold stub belongs to.
+    at: usize,
+    /// For each of `fault_sites`, the position of its instruction.
+    fault_positions: Vec<usize>,
+}
+
+/// The recovery records of a region, and for each fault site the offset of its own.
+struct Records {
+    bytes: Vec<u8>,
+    offsets: Vec<Option<usize>>,
 }
 
 enum Stub {
@@ -1354,6 +1636,9 @@ const fn size_of_bits(bits: u32) -> Size {
 }
 
 fn spill_mem(slot: u32) -> Mem {
+    if slot >= CTX_SLOTS {
+        return ctx_mem(ctx::REGS + 8 * (slot - CTX_SLOTS) as i32);
+    }
     Mem::base(Reg::RSP, 8 * slot as i32)
 }
 
@@ -1366,7 +1651,13 @@ const fn fits_i32(v: u64) -> bool {
 }
 
 impl<'a> Emitter<'a> {
-    fn new(r: &'a Region, sel: &'a Selection, alloc: &'a Alloc, cfg: &'a Config) -> Emitter<'a> {
+    fn new(
+        r: &'a Region,
+        sel: &'a Selection,
+        alloc: &'a Alloc,
+        deferred: &'a Deferred,
+        cfg: &'a Config,
+    ) -> Emitter<'a> {
         let mut a = Asm::new();
         let labels = (0..r.num_blocks()).map(|_| a.new_label()).collect();
         Emitter {
@@ -1384,6 +1675,10 @@ impl<'a> Emitter<'a> {
             fused: None,
             fence_active: false,
             fp_slow: false,
+            deferred,
+            elided: deferred.elided(sel, r.num_insts()),
+            at: 0,
+            fault_positions: Vec::new(),
         }
     }
 
@@ -1399,6 +1694,7 @@ impl<'a> Emitter<'a> {
             site.size
         );
         self.fault_sites.push(site);
+        self.fault_positions.push(self.at);
     }
 
     fn size(&self, v: Value) -> Size {
@@ -1659,6 +1955,7 @@ impl<'a> Emitter<'a> {
                     is_imm: false,
                     atomic_op: 0,
                     aux_reg: 0xFF,
+                    recovery: 0,
                 });
             }
             MemMode::KernelView | MemMode::UserDirect => {
@@ -1686,6 +1983,7 @@ impl<'a> Emitter<'a> {
                     is_imm: false,
                     atomic_op: 0,
                     aux_reg: 0xFF,
+                    recovery: 0,
                 });
             }
             MemMode::UserView { tbi } => {
@@ -1715,6 +2013,7 @@ impl<'a> Emitter<'a> {
                     is_imm: false,
                     atomic_op: 0,
                     aux_reg: 0xFF,
+                    recovery: 0,
                 });
             }
         }
@@ -1787,6 +2086,7 @@ impl<'a> Emitter<'a> {
                     is_imm,
                     atomic_op: 0,
                     aux_reg: 0xFF,
+                    recovery: 0,
                 });
             }
             MemMode::KernelView | MemMode::UserDirect => {
@@ -1823,6 +2123,7 @@ impl<'a> Emitter<'a> {
                     is_imm,
                     atomic_op: 0,
                     aux_reg: 0xFF,
+                    recovery: 0,
                 });
             }
             MemMode::UserView { tbi } => {
@@ -1861,6 +2162,7 @@ impl<'a> Emitter<'a> {
                     is_imm,
                     atomic_op: 0,
                     aux_reg: 0xFF,
+                    recovery: 0,
                 });
             }
         }
@@ -1887,8 +2189,10 @@ impl<'a> Emitter<'a> {
         let fault = self.a.new_label();
         self.a.test_ri(Size::Q, Reg::RDX, (size - 1) as i32);
         self.a.jcc(Cc::Ne, fault);
+        let at = self.at;
         self.stubs.push((
             fault,
+            at,
             Stub::AlignFault {
                 guest_pc,
                 size,
@@ -1914,8 +2218,10 @@ impl<'a> Emitter<'a> {
                 let fault = self.a.new_label();
                 self.a.test_ri(Size::D, sp, 15);
                 self.a.jcc(Cc::Ne, fault);
+                let at = self.at;
                 self.stubs.push((
                     fault,
+                    at,
                     Stub::AlignFault {
                         guest_pc,
                         size: 16,
@@ -1928,8 +2234,10 @@ impl<'a> Emitter<'a> {
                 self.move_into(Reg::RDX, addr);
                 let fault = self.a.new_label();
                 self.a.jmp(fault);
+                let at = self.at;
                 self.stubs.push((
                     fault,
+                    at,
                     Stub::AlignFault {
                         guest_pc,
                         size: 1,
@@ -2053,6 +2361,7 @@ impl<'a> Emitter<'a> {
                     is_imm: false,
                     atomic_op: 6, // FAULT_ATOMIC_CMPXCHG16B
                     aux_reg: 0xFF,
+                    recovery: 0,
                 });
             }
             self.a.setcc(Cc::Ne, Reg::RAX);
@@ -2089,6 +2398,7 @@ impl<'a> Emitter<'a> {
                     is_imm: false,
                     atomic_op: 4, // FAULT_ATOMIC_CMPXCHG_SET_ZF
                     aux_reg: Reg::RAX.0,
+                    recovery: 0,
                 });
             }
             self.a.setcc(Cc::Ne, d);
@@ -2143,6 +2453,7 @@ impl<'a> Emitter<'a> {
                         is_imm: false,
                         atomic_op: if op == AtomicOp::Add { 1 } else { 2 }, // XADD / XCHG
                         aux_reg: 0xFF,
+                        recovery: 0,
                     });
                 }
                 self.a.mov_rr(op_sz, d, Reg::R11);
@@ -2179,6 +2490,7 @@ impl<'a> Emitter<'a> {
                         is_imm: false,
                         atomic_op: 7, // FAULT_ATOMIC_LOAD
                         aux_reg: 0xFF,
+                        recovery: 0,
                     });
                 }
                 let retry = self.a.new_label();
@@ -2250,6 +2562,7 @@ impl<'a> Emitter<'a> {
                         is_imm: false,
                         atomic_op: 3, // FAULT_ATOMIC_CMPXCHG
                         aux_reg: Reg::RAX.0,
+                        recovery: 0,
                     });
                 }
                 self.a.jcc(Cc::Ne, retry);
@@ -2297,6 +2610,7 @@ impl<'a> Emitter<'a> {
                 is_imm: false,
                 atomic_op: 3, // FAULT_ATOMIC_CMPXCHG
                 aux_reg: Reg::RAX.0,
+                recovery: 0,
             });
         }
         self.a.mov_rr(op_sz, d, Reg::RAX);
@@ -2357,6 +2671,7 @@ impl<'a> Emitter<'a> {
                 is_imm: false,
                 atomic_op: if size == 16 { 6 } else { 5 }, // CMPXCHG16B / CMPXCHG8B
                 aux_reg: 0xFF,
+                recovery: 0,
             });
         }
         self.a.setcc(Cc::E, Reg::R11);
@@ -2404,7 +2719,13 @@ impl<'a> Emitter<'a> {
         // Compute soft-TLB entry pointer in RCX.
         self.a.mov_rr(Size::Q, Reg::RCX, Reg::RDX);
         self.a.shift_ri(ShiftOp::Shr, Size::Q, Reg::RCX, 12);
-        self.a.alu_ri(Alu::And, Size::D, Reg::RCX, 0xFF);
+        self.a
+            .alu_ri(Alu::And, Size::D, Reg::RCX, abi::SOFT_TLB_ENTRIES as i32 - 1);
+        if is_write {
+            // The two entries of a page must not evict each other (`luigi_mmu::proto::SOFT_TLB_WRITE`).
+            self.a
+                .alu_ri(Alu::Xor, Size::D, Reg::RCX, abi::SOFT_TLB_ENTRIES as i32 / 2);
+        }
         self.a.shift_ri(ShiftOp::Shl, Size::D, Reg::RCX, 4);
         self.a.alu_rm(Alu::Add, Size::Q, Reg::RCX, ctx_mem(ctx::SOFT_TLB));
 
@@ -2433,8 +2754,10 @@ impl<'a> Emitter<'a> {
         }
         self.a.bind(done);
 
+        let at = self.at;
         self.stubs.push((
             miss,
+            at,
             Stub::SoftTlbMiss {
                 guest_pc,
                 done,
@@ -2453,7 +2776,8 @@ impl<'a> Emitter<'a> {
         let pending = self.a.new_label();
         self.a.alu_ri(Alu::Cmp, Size::B, ctx_mem(ctx::PENDING), 0);
         self.a.jcc(Cc::Ne, pending);
-        self.stubs.push((pending, Stub::Pending));
+        let at = self.at;
+        self.stubs.push((pending, at, Stub::Pending));
 
         if let Some(counter) = self.cfg.counter {
             // A plain non-atomic increment; counts can be slightly low with several vCPUs. `rax` is a scratch
@@ -2476,12 +2800,16 @@ impl<'a> Emitter<'a> {
         order.retain(|&b| needed[b.index()] || self.only_exits(b).is_none());
         let mut slow_labels: Vec<Option<Label>> = vec![None; self.r.num_blocks()];
         for (k, &b) in order.iter().enumerate() {
+            let exit = self.deferred.exits.iter().find(|e| e.block == b);
             let insts = self.r.block_insts(b);
             let has_fp = insts
                 .iter()
                 .any(|&v| matches!(self.r.inst(v), Inst::CallHelper { id, imm, .. } if fp::can_inline(*id, *imm)));
             let writes_fpcr = insts.iter().any(|&v| matches!(self.r.inst(v), Inst::SetFpcr { .. }));
             self.a.bind(self.labels[b.index()]);
+            if let Some(exit) = exit {
+                self.store_pending(exit);
+            }
             if has_fp && !writes_fpcr {
                 let slow = self.a.new_label();
                 slow_labels[b.index()] = Some(slow);
@@ -2513,8 +2841,9 @@ impl<'a> Emitter<'a> {
         }
         self.fp_slow = false;
         let stubs = std::mem::take(&mut self.stubs);
-        for (label, stub) in stubs {
+        for (label, at, stub) in stubs {
             self.a.bind(label);
+            self.at = at;
             match stub {
                 Stub::Chain { pc, site } => {
                     self.load_pc(pc);
@@ -2583,6 +2912,7 @@ impl<'a> Emitter<'a> {
                         is_imm: false,
                         atomic_op: kind,
                         aux_reg: 0xFF,
+                        recovery: 0,
                     });
                 }
                 Stub::SoftTlbMiss {
@@ -2619,6 +2949,7 @@ impl<'a> Emitter<'a> {
                         is_imm,
                         atomic_op: 0,
                         aux_reg: 0xFF,
+                        recovery: 0,
                     });
                 }
             }
@@ -2629,11 +2960,18 @@ impl<'a> Emitter<'a> {
                 self.a.jmp_indirect(ctx_mem(ctx::EPILOGUE));
             }
         }
+        let records = self.recovery_records();
         let chain_sites = self.chain_sites;
-        let fault_sites = self.fault_sites;
-        let code = self.a.finish().map_err(|e| unsupported(format!("assembler: {e:?}")))?;
+        let mut fault_sites = self.fault_sites;
+        let mut code = self.a.finish().map_err(|e| unsupported(format!("assembler: {e:?}")))?;
+        let text_size = code.len();
+        for (site, at) in fault_sites.iter_mut().zip(records.offsets) {
+            site.recovery = at.map_or(0, |at| (text_size + at) as u32);
+        }
+        code.extend(records.bytes);
         Ok(Compiled {
             code,
+            text_size,
             chain_sites,
             fault_sites,
         })
@@ -2648,12 +2986,15 @@ impl<'a> Emitter<'a> {
             self.fused = None;
             return Ok(());
         }
-        if matches!(self.sel.kind[v.index()], Kind::Alias(_)) {
+        if matches!(self.sel.kind[v.index()], Kind::Alias(_)) || self.elided[v.index()] {
             return Ok(());
         }
+        self.at = self.sel.pos[v.index()];
         let inst = self.r.inst(v).clone();
         match inst {
             Inst::Const { .. } => {}
+            // The context block is its location.
+            Inst::GetReg { .. } if matches!(self.loc[v.index()], Loc::Spill(CTX_SLOTS..)) => {}
             Inst::GetReg { reg } => {
                 let d = self.dst(v);
                 let size = if self.sel.narrow[v.index()] { Size::D } else { Size::Q };
@@ -2661,15 +3002,7 @@ impl<'a> Emitter<'a> {
                 self.finish(v, d);
             }
             Inst::SetReg { reg, value } => {
-                let m = ctx_mem(ctx::reg(reg));
-                match self.opnd(value, Reg::RAX) {
-                    Opnd::Imm(i) => self.a.store_imm(Size::Q, m, i),
-                    Opnd::Reg(r) => self.a.store(Size::Q, m, r),
-                    Opnd::Mem(_) => {
-                        let r = self.reg(value, Reg::RAX);
-                        self.a.store(Size::Q, m, r);
-                    }
-                }
+                self.store_reg(ctx::reg(reg), value);
             }
             Inst::GetFlags => {
                 // Not folded: build the nibble N<<3 | Z<<2 | C<<1 | V.
@@ -2822,6 +3155,41 @@ impl<'a> Emitter<'a> {
                     self.finish(v, d);
                     return Ok(());
                 }
+                let top = lsb as u32 + width as u32 == bits;
+                if self.ty(v).bits() == bits && !top {
+                    // A field below the top: rotate it down and drop the rest.
+                    let low_moves = !signed && lsb == 0 && width <= 31;
+                    let narrow = lsb > 0 && matches!(width, 8 | 16 | 32) && (width as u32) < bits;
+                    if narrow {
+                        let src = self.rm(arg, Reg::RCX);
+                        self.a.rorx(size, d, src, lsb);
+                        let field = size_of_bits(width as u32);
+                        if signed {
+                            self.a.movsx(size, field, d, Rm::Reg(d));
+                        } else if width == 32 {
+                            self.a.mov_rr(Size::D, d, d);
+                        } else {
+                            self.a.movzx(Size::D, field, d, Rm::Reg(d));
+                        }
+                        self.finish(v, d);
+                        return Ok(());
+                    }
+                    if low_moves || (!signed && lsb > 0 && width <= 31) {
+                        if lsb > 0 {
+                            let src = self.rm(arg, Reg::RCX);
+                            self.a.rorx(size, d, src, lsb);
+                        } else {
+                            match self.rm(arg, Reg::RCX) {
+                                Rm::Reg(r) if r == d => {}
+                                Rm::Reg(r) => self.a.mov_rr(Size::D, d, r),
+                                Rm::Mem(m) => self.a.load(Size::D, d, m),
+                            }
+                        }
+                        self.a.alu_ri(Alu::And, Size::D, d, ((1u32 << width) - 1) as i32);
+                        self.finish(v, d);
+                        return Ok(());
+                    }
+                }
                 self.move_into(d, arg);
                 let up = bits - lsb as u32 - width as u32;
                 if up > 0 {
@@ -2843,8 +3211,21 @@ impl<'a> Emitter<'a> {
                 let d = self.dst(v);
                 if self.konst(dst) == Some(0) {
                     // `ubfiz`: two shifts put the field in place and clear everything else.
-                    self.move_into(d, src);
                     let up = bits - width as u32;
+                    if matches!(width, 8 | 16 | 32) && up > lsb as u32 {
+                        let field = self.rm(src, Reg::RCX);
+                        match (width, field) {
+                            (32, Rm::Reg(r)) => self.a.mov_rr(Size::D, d, r),
+                            (32, Rm::Mem(m)) => self.a.load(Size::D, d, m),
+                            _ => self.a.movzx(Size::D, size_of_bits(width as u32), d, field),
+                        }
+                        if lsb > 0 {
+                            self.a.shift_ri(ShiftOp::Shl, size, d, lsb);
+                        }
+                        self.finish(v, d);
+                        return Ok(());
+                    }
+                    self.move_into(d, src);
                     if up > 0 {
                         self.a.shift_ri(ShiftOp::Shl, size, d, up as u8);
                     }
@@ -2895,7 +3276,12 @@ impl<'a> Emitter<'a> {
                     self.finish(v, d);
                     return Ok(());
                 }
-                self.move_into(d, els);
+                match els_c {
+                    Some(k) if self.sel.packed[v.index()] => {
+                        self.a.mov_imm(d, u64::from(pack_nzcv(k as u8)), true);
+                    }
+                    _ => self.move_into(d, els),
+                }
                 let cc = if self.sel.kind[cond.index()] == Kind::Folded {
                     self.condition(cond)
                 } else {
@@ -2952,7 +3338,9 @@ impl<'a> Emitter<'a> {
                         _ => unreachable!(),
                     }
                 }
-                if self.sel.kind[v.index()] == Kind::Reg {
+                if self.sel.packed[v.index()] {
+                    self.packed_flags(v, polarity(&inst));
+                } else if self.sel.kind[v.index()] == Kind::Reg {
                     self.materialize_flags(v, polarity(&inst));
                 }
             }
@@ -2962,7 +3350,9 @@ impl<'a> Emitter<'a> {
                     let a = self.reg(arg, Reg::RAX);
                     self.a.test_rr(size, a, a);
                 }
-                if self.sel.kind[v.index()] == Kind::Reg {
+                if self.sel.packed[v.index()] {
+                    self.packed_flags(v, Polarity::Logic);
+                } else if self.sel.kind[v.index()] == Kind::Reg {
                     self.materialize_flags(v, Polarity::Logic);
                 }
             }
@@ -3063,6 +3453,14 @@ impl<'a> Emitter<'a> {
     /// The target of a block that does nothing but leave the region through a chained jump. A conditional branch to
     /// such a block becomes that jump.
     fn only_exits(&self, b: Block) -> Option<u64> {
+        if self
+            .deferred
+            .exits
+            .iter()
+            .any(|e| e.block == b && self.deferred.pending(e.at).next().is_some())
+        {
+            return None;
+        }
         match *self.r.block_insts(b) {
             [v] => match *self.r.inst(v) {
                 Inst::ExitDirect { pc } if self.can_chain(pc) => Some(pc),
@@ -3072,23 +3470,136 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Stores the deferred writes that a side exit needs, at the start of its cold block.
+    fn store_pending(&mut self, exit: &SideExit) {
+        // Flags first: they may still be in EFLAGS, which the stores do not change.
+        let deferred = self.deferred;
+        let is_reg = |what: &What| matches!(what, What::Reg { .. });
+        let flags = deferred.pending(exit.at).filter(|item| !is_reg(&item.what));
+        let regs = deferred.pending(exit.at).filter(|item| is_reg(&item.what));
+        for what in flags.chain(regs).map(|item| item.what) {
+            match what {
+                What::Reg { reg, value } => self.store_reg(abi::ctx::REGS + 8 * i32::from(reg), value),
+                What::ConstFlags(nzcv) => {
+                    self.a
+                        .store_imm(Size::W, ctx_mem(ctx::FLAGS), i32::from(pack_nzcv(nzcv) as i16));
+                }
+                What::Flags { producer, op, a, b } => {
+                    if exit.eflags != Some(producer) {
+                        self.flags_again(op, a, b);
+                    }
+                    self.pack_eflags(polarity(self.r.inst(producer)));
+                    self.a.store(Size::W, ctx_mem(ctx::FLAGS), Reg::RAX);
+                }
+            }
+        }
+    }
+
+    /// Computes the flags of an earlier instruction again. Overwrites `rax` and `rdx`.
+    fn flags_again(&mut self, op: FlagsOp, a: Value, b: Option<Value>) {
+        let size = self.op_size(a);
+        self.move_into(Reg::RAX, a);
+        let Some(b) = b else {
+            self.a.test_rr(size, Reg::RAX, Reg::RAX);
+            return;
+        };
+        let b = self.opnd(b, Reg::RDX);
+        match op {
+            FlagsOp::Add => self.alu(Alu::Add, size, Reg::RAX, b),
+            FlagsOp::AddResult => {
+                self.alu(Alu::Sub, size, Reg::RAX, b);
+                self.alu(Alu::Add, size, Reg::RAX, b);
+            }
+            FlagsOp::Sub => self.alu(Alu::Cmp, size, Reg::RAX, b),
+            FlagsOp::SubResult => {
+                self.alu(Alu::Add, size, Reg::RAX, b);
+                self.alu(Alu::Cmp, size, Reg::RAX, b);
+            }
+            FlagsOp::Logic => self.a.test_rr(size, Reg::RAX, Reg::RAX),
+        }
+    }
+
+    fn store_reg(&mut self, offset: i32, value: Value) {
+        let m = ctx_mem(offset);
+        match self.opnd(value, Reg::RAX) {
+            Opnd::Imm(i) => self.a.store_imm(Size::Q, m, i),
+            Opnd::Reg(r) => self.a.store(Size::Q, m, r),
+            Opnd::Mem(_) => {
+                let r = self.reg(value, Reg::RAX);
+                self.a.store(Size::Q, m, r);
+            }
+        }
+    }
+
+    /// Builds the recovery records of all fault sites.
+    fn recovery_records(&self) -> Records {
+        let mut records = Records {
+            bytes: Vec::with_capacity(8 * self.fault_sites.len()),
+            offsets: Vec::with_capacity(self.fault_sites.len()),
+        };
+        // Accesses next to each other often have the same record. For each distinct one: its items, as a range of
+        // `items`, and its offset.
+        let mut recent: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+        let mut items: Vec<recovery::Item> = Vec::new();
+        for (site, &at) in self.fault_sites.iter().zip(&self.fault_positions) {
+            let source = |v: Value| match (self.konst(v), self.loc[v.index()]) {
+                (Some(c), _) => Source::Imm(c),
+                // `cmpxchg8b` and `cmpxchg16b` use `rbx`, whose value is saved.
+                (_, Loc::Reg(Reg::RBX)) if site.pair_va_in_slot => Source::Slot(SCRATCH_SLOT_RBX as u8),
+                (_, Loc::Reg(r)) => Source::Reg(r.0),
+                (_, Loc::Spill(s @ CTX_SLOTS..)) => Source::Guest((s - CTX_SLOTS) as u8),
+                (_, Loc::Spill(s)) => Source::Slot(s as u8),
+                (_, Loc::None) => panic!("{v:?} has no location"),
+            };
+            let start = items.len();
+            items.extend(self.deferred.pending(at).map(|item| match item.what {
+                What::Reg { reg, value } => recovery::Item::Reg {
+                    reg,
+                    value: source(value),
+                },
+                What::ConstFlags(nzcv) => recovery::Item::ConstFlags(nzcv),
+                What::Flags { op, a, b, .. } => recovery::Item::Flags {
+                    op,
+                    wide: self.ty(a).bits() > 32,
+                    a: source(a),
+                    b: b.map_or(Source::Imm(0), source),
+                },
+            }));
+            let new = &items[start..];
+            if new.is_empty() {
+                records.offsets.push(None);
+            } else if let Some((_, offset)) = recent.iter().rev().take(4).find(|(r, _)| items[r.clone()] == *new) {
+                records.offsets.push(Some(*offset));
+                items.truncate(start);
+            } else {
+                let offset = records.bytes.len();
+                recovery::encode(new, &mut records.bytes);
+                records.offsets.push(Some(offset));
+                recent.push((start..items.len(), offset));
+            }
+        }
+        records
+    }
+
     /// Leaves the region to the guest address `pc` (if `cc` holds) with a jump that the runtime can aim at the target's
-    /// code. It patches the `rel32` field with one atomic store, so the field is 4-byte aligned.
+    /// code. It patches the `rel32` field with one atomic store of the aligned 8 bytes around it, so the field does
+    /// not cross an 8-byte boundary.
     fn chained_exit(&mut self, cc: Option<Cc>, pc: u64) {
         let stub = self.a.new_label();
         let at = match cc {
             None => {
-                self.a.align4(1);
+                self.a.keep_in_qword(1);
                 self.a.jmp_rel32(stub)
             }
             Some(cc) => {
-                self.a.align4(2);
+                self.a.keep_in_qword(2);
                 self.a.jcc_rel32(cc, stub)
             }
         };
         let site = self.a.new_label();
         self.a.bind_at(site, at);
-        self.stubs.push((stub, Stub::Chain { pc, site }));
+        let at = self.at;
+        self.stubs.push((stub, at, Stub::Chain { pc, site }));
         self.chain_sites.push((at, pc));
     }
 
@@ -3108,21 +3619,22 @@ impl<'a> Emitter<'a> {
 
     /// Leaves the region to the guest address in `rax`, through the lookup table.
     fn exit_to_rax(&mut self) {
-        self.a.mov_rr(Size::Q, Reg::RCX, Reg::RAX);
-        self.a.shift_ri(ShiftOp::Shr, Size::Q, Reg::RCX, 2);
+        // Entry `(pc >> 2) % LOOKUP_ENTRIES` of 16 bytes: the masked PC is already a quarter of its offset.
+        self.a.mov_rr(Size::D, Reg::RCX, Reg::RAX);
         self.a
-            .alu_ri(Alu::And, Size::D, Reg::RCX, (abi::LOOKUP_ENTRIES - 1) as i32);
-        self.a.shift_ri(ShiftOp::Shl, Size::D, Reg::RCX, 4);
-        self.a.alu_rm(Alu::Add, Size::Q, Reg::RCX, ctx_mem(ctx::LOOKUP));
-        self.a.alu_rm(Alu::Cmp, Size::Q, Reg::RAX, Mem::base(Reg::RCX, 0));
+            .alu_ri(Alu::And, Size::D, Reg::RCX, ((abi::LOOKUP_ENTRIES - 1) << 2) as i32);
+        self.a.load(Size::Q, Reg::RDX, ctx_mem(ctx::LOOKUP));
+        let entry = Mem::indexed(Some(Reg::RDX), Reg::RCX, 4, 0);
+        self.a.alu_rm(Alu::Cmp, Size::Q, Reg::RAX, entry);
         let miss = self.a.new_label();
         self.a.jcc(Cc::Ne, miss);
         if self.r.relocatable {
             self.a.alu_ri(Alu::And, Size::Q, Reg::RAX, -0x1000);
             self.a.store(Size::Q, ctx_mem(ctx::PC_PAGE), Reg::RAX);
         }
-        self.a.jmp_indirect(Mem::base(Reg::RCX, 8));
-        self.stubs.push((miss, Stub::Indirect));
+        self.a.jmp_indirect(Mem { disp: 8, ..entry });
+        let at = self.at;
+        self.stubs.push((miss, at, Stub::Indirect));
     }
 
     /// Zero-extends the low `ty.bits()` bits of `d` in place (for `i1`/`i8`/`i16` results of wider operations).
@@ -3138,6 +3650,13 @@ impl<'a> Emitter<'a> {
 
     fn unary(&mut self, v: Value, op: UnaryOp, arg: Value) -> Result<(), CodegenError> {
         let ty = self.ty(v);
+        if ty == Type::I1 && op == UnaryOp::Not {
+            let d = self.dst(v);
+            self.move_into(d, arg);
+            self.a.alu_ri(Alu::Xor, Size::D, d, 1);
+            self.finish(v, d);
+            return Ok(());
+        }
         if !matches!(ty, Type::I32 | Type::I64) {
             return Err(unsupported(format!("{op} on {ty}")));
         }
@@ -3159,6 +3678,17 @@ impl<'a> Emitter<'a> {
             }
             UnaryOp::Bswap => {
                 self.move_into(d, arg);
+                self.a.bswap(size, d);
+            }
+            UnaryOp::Rbit if self.cfg.host.gfni => {
+                // Reverse the bits within each byte, then the bytes. The matrix may overwrite `rax`.
+                self.xmm.tick();
+                let matrix = self.vconst(u128::from(BIT_REVERSE) << 64 | u128::from(BIT_REVERSE));
+                let src = self.rm(arg, Reg::RCX);
+                let x = Xmm(0);
+                self.a.mov_to_xmm(size, x, src);
+                self.a.sse_imm(SseImm::Gf2p8affineqb, x, matrix, 0);
+                self.a.xmm_to_gpr(size, d, x);
                 self.a.bswap(size, d);
             }
             UnaryOp::Rbit => {
@@ -3186,7 +3716,8 @@ impl<'a> Emitter<'a> {
 
     fn binary(&mut self, v: Value, op: BinaryOp, lhs: Value, rhs: Value) -> Result<(), CodegenError> {
         let ty = self.ty(v);
-        if !matches!(ty, Type::I32 | Type::I64) {
+        let boolean = ty == Type::I1 && matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::Xor);
+        if !matches!(ty, Type::I32 | Type::I64) && !boolean {
             return Err(unsupported(format!("{op} on {ty}")));
         }
         let size = self.op_size(v);
@@ -3198,6 +3729,10 @@ impl<'a> Emitter<'a> {
         } else {
             (lhs, rhs)
         };
+        if !boolean && self.lea(v, op, lhs, rhs) {
+            self.finish(v, d);
+            return Ok(());
+        }
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor => {
                 let alu = match op {
@@ -3295,6 +3830,59 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    /// Computes `v` with one `lea`, where that saves an instruction and nothing reads the flags of `v`.
+    fn lea(&mut self, v: Value, op: BinaryOp, lhs: Value, rhs: Value) -> bool {
+        let size = self.op_size(v);
+        let d = self.dst(v);
+        // An `add` with a shift folded into it has to be an `lea`.
+        for (shifted, other) in [(rhs, lhs), (lhs, rhs)] {
+            if op == BinaryOp::Add
+                && self.sel.kind[shifted.index()] == Kind::Folded
+                && let Some((index, scale)) = self.sel.scaled(self.r, shifted)
+            {
+                let base = self.reg(other, Reg::RCX);
+                let index = self.reg(index, Reg::RDX);
+                self.a.lea(size, d, Mem::indexed(Some(base), index, scale, 0));
+                return true;
+            }
+        }
+        // With `lhs` in `d` already, the two-operand form is one instruction too.
+        if self.sel.needs_flags[v.index()] || self.konst(lhs).is_some() || self.loc[lhs.index()] == Loc::Reg(d) {
+            return false;
+        }
+        let m = match (op, self.konst(rhs)) {
+            (BinaryOp::Shl, Some(k @ 1..=3)) => {
+                let x = self.reg(lhs, Reg::RCX);
+                if k == 1 {
+                    Mem::indexed(Some(x), x, 1, 0)
+                } else {
+                    Mem::indexed(None, x, 1 << k, 0)
+                }
+            }
+            (BinaryOp::Add | BinaryOp::Sub, Some(c)) => {
+                // The low 32 bits of the constant are all that a 32-bit operation sees.
+                let c = if size == Size::D {
+                    c as u32 as i32 as i64
+                } else {
+                    c as i64
+                };
+                let c = if op == BinaryOp::Sub { c.wrapping_neg() } else { c };
+                let Ok(disp) = i32::try_from(c) else {
+                    return false;
+                };
+                Mem::base(self.reg(lhs, Reg::RCX), disp)
+            }
+            (BinaryOp::Add, None) if self.loc[rhs.index()] != Loc::Reg(d) => {
+                let a = self.reg(lhs, Reg::RCX);
+                let b = self.reg(rhs, Reg::RDX);
+                Mem::indexed(Some(a), b, 1, 0)
+            }
+            _ => return false,
+        };
+        self.a.lea(size, d, m);
+        true
+    }
+
     fn ext(&mut self, v: Value, op: ExtOp, arg: Value) {
         let (from, to) = (self.ty(arg), self.ty(v));
         let d = self.dst(v);
@@ -3361,6 +3949,8 @@ impl<'a> Emitter<'a> {
                 let a = self.reg(lhs, Reg::RCX);
                 let b = self.opnd(rhs, Reg::RDX);
                 match (b, size) {
+                    // The same flags, one byte shorter.
+                    (Opnd::Imm(0), _) => self.a.test_rr(size, a, a),
                     (Opnd::Imm(i), _) => self.a.alu_ri(Alu::Cmp, size, a, i),
                     (Opnd::Reg(r), _) => self.a.alu_rr(Alu::Cmp, size, a, r),
                     (Opnd::Mem(m), _) => self.a.alu_rm(Alu::Cmp, size, a, m),
@@ -3370,11 +3960,37 @@ impl<'a> Emitter<'a> {
             Inst::Cond { flags, cc } => match self.sel.kind[flags.index()] {
                 Kind::Eflags => eflags_cc(polarity(self.r.inst(flags)), cc).expect("checked in selection"),
                 Kind::Folded => self.cond_from_context(cc),
+                _ if self.sel.packed[flags.index()] => {
+                    eflags_cc(polarity(self.r.inst(flags)), cc).expect("checked in selection")
+                }
                 _ => {
                     let f = self.reg(flags, Reg::RDX);
                     self.cond_from_nibble(f, cc)
                 }
             },
+            Inst::Binary { op, lhs, rhs } => {
+                if op == BinaryOp::And {
+                    let a = self.reg(lhs, Reg::RCX);
+                    let b = self.reg(rhs, Reg::RDX);
+                    self.a.test_rr(Size::D, a, b);
+                    return Cc::Ne;
+                }
+                match *self.r.inst(lhs) {
+                    // `!x | y` over booleans is `y >= x`.
+                    Inst::Unary { op: UnaryOp::Not, arg } if self.sel.kind[lhs.index()] == Kind::Folded => {
+                        let x = self.reg(arg, Reg::RCX);
+                        let y = self.reg(rhs, Reg::RDX);
+                        self.a.alu_rr(Alu::Cmp, Size::D, y, x);
+                        Cc::Ae
+                    }
+                    _ => {
+                        self.move_into(Reg::RAX, lhs);
+                        let y = self.reg(rhs, Reg::RDX);
+                        self.a.alu_rr(Alu::Or, Size::D, Reg::RAX, y);
+                        Cc::Ne
+                    }
+                }
+            }
             _ => unreachable!("not a condition"),
         }
     }
@@ -3505,6 +4121,14 @@ impl<'a> Emitter<'a> {
         self.finish(v, d);
     }
 
+    /// Like [`Self::materialize_flags`], but leaves the packed word in the value. Keeps EFLAGS.
+    fn packed_flags(&mut self, v: Value, p: Polarity) {
+        let d = self.dst(v);
+        self.pack_eflags(p);
+        self.a.mov_rr(Size::D, d, Reg::RAX);
+        self.finish(v, d);
+    }
+
     fn set_flags(&mut self, flags: Value) {
         let mem = ctx_mem(ctx::FLAGS);
         match self.sel.kind[flags.index()] {
@@ -3513,6 +4137,10 @@ impl<'a> Emitter<'a> {
                 self.a.store(Size::W, mem, Reg::RAX);
             }
             Kind::Const(c) => self.a.store_imm(Size::W, mem, i32::from(pack_nzcv(c as u8) as i16)),
+            _ if self.sel.packed[flags.index()] => {
+                let f = self.reg(flags, Reg::RAX);
+                self.a.store(Size::W, mem, f);
+            }
             _ => {
                 let f = self.reg(flags, Reg::RAX);
                 self.a.mov_rr(Size::D, Reg::RAX, f);

@@ -163,10 +163,15 @@ fn plain_sysreg(reg: SysReg, config: &LiftConfig, write: bool) -> Option<GuestRe
         SysReg::SPSR_EL1 => (PlainSysReg::SpsrEl1, false),
         SysReg::ESR_EL1 => (PlainSysReg::EsrEl1, false),
         SysReg::FAR_EL1 => (PlainSysReg::FarEl1, false),
+        // Writes are not plain: see `Lifter::set_daif`.
+        SysReg::DAIF if !write => (PlainSysReg::Daif, false),
         _ => return None,
     };
     (config.el? != 0 || el0).then_some(GuestReg::Sys(reg))
 }
+
+/// The bits of `DAIF`.
+const DAIF_MASK: u64 = 0xF << 6;
 
 /// Bytes that `DC ZVA` clears (`DCZID_EL0.BS`).
 const ZVA_SIZE: u64 = 64;
@@ -347,6 +352,28 @@ impl Lifter {
             self.branch(cond, taken, next);
             Flow::End
         }
+    }
+
+    /// Writes `new` to `DAIF`. If that unmasks something that is waiting, the stub executes the instruction instead, as
+    /// exception `kind` with `imm`, and delivers it.
+    fn set_daif(&mut self, new: Value, kind: ExceptionKind, imm: u32, pc: u64) -> Flow {
+        if self.side_exits >= MAX_SIDE_EXITS {
+            self.b.exit_exception(kind, pc, imm);
+            return Flow::End;
+        }
+        self.side_exits += 1;
+        let waiting = self.b.get_reg(GuestReg::Sys(PlainSysReg::Waiting));
+        // `waiting & !new`: both only have bits of `DAIF_MASK`.
+        let held = self.b.and(waiting, new);
+        let c = self.b.icmp(IntCC::Ne, held, waiting);
+        let side = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.cond_br(c, side, cont);
+        self.b.switch_to(side);
+        self.b.exit_exception(kind, pc, imm);
+        self.b.switch_to(cont);
+        self.b.set_reg(GuestReg::Sys(PlainSysReg::Daif), new);
+        Flow::Next
     }
 
     fn undef(&mut self, pc: u64, word: u32) {
@@ -562,6 +589,37 @@ impl Lifter {
                 let m = self.b.i64(luigi_helpers::FPSR_WRITABLE_MASK as u64);
                 let v = self.b.and(v, m);
                 self.b.set_fpsr(v);
+            }
+            Insn::Mrs { rt, reg } if reg == SysReg::DCZID_EL0 && self.config.el.is_some() => {
+                // `BS`, and `DZP` if `DC ZVA` traps.
+                let words = u64::from(ZVA_SIZE.trailing_zeros() - 2);
+                let v = self.b.i64(words | u64::from(!self.config.dc_zva) << 4);
+                self.set(rt, v, false);
+            }
+            Insn::Msr { reg, rt } if reg == SysReg::DAIF && self.config.el == Some(1) => {
+                let v = self.x(rt, false);
+                let mask = self.b.i64(DAIF_MASK);
+                let new = self.b.and(v, mask);
+                let imm = ((reg.0 as u32) << 5) | rt as u32;
+                return self.set_daif(new, ExceptionKind::Msr, imm, pc);
+            }
+            Insn::MsrImm {
+                op1: 3,
+                crm,
+                op2: op2 @ (6 | 7),
+            } if self.config.el == Some(1) => {
+                let old = self.b.get_reg(GuestReg::Sys(PlainSysReg::Daif));
+                let bits = u64::from(crm) << 6;
+                if op2 == 6 {
+                    let bits = self.b.i64(bits);
+                    let new = self.b.or(old, bits);
+                    self.b.set_reg(GuestReg::Sys(PlainSysReg::Daif), new);
+                    return Flow::Next;
+                }
+                let kept = self.b.i64(DAIF_MASK & !bits);
+                let new = self.b.and(old, kept);
+                let imm = (3 << 7) | (u32::from(crm) << 3) | u32::from(op2);
+                return self.set_daif(new, ExceptionKind::MsrImm, imm, pc);
             }
             Insn::Mrs { rt, reg } => {
                 if let Some(reg) = plain_sysreg(reg, &self.config, false) {

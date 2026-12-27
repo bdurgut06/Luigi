@@ -182,7 +182,11 @@ impl KickHandle {
         if let Some(t) = guard.as_ref() {
             let word = (irq as u32) | ((fiq as u32) << 1) | (((timer_en_mask & 3) as u32) << 8);
             // SAFETY: the mutex guarantees the control memory is still alive while the slot is `Some`.
-            unsafe { (*t.irq_pending).store(word, Ordering::Release) };
+            unsafe {
+                if (*t.irq_pending).swap(word, Ordering::AcqRel) != word {
+                    (*t.ctx_pending).store(1, Ordering::Release);
+                }
+            }
         }
     }
 }
@@ -232,6 +236,8 @@ pub struct ExternalConfig {
     pub trap_hvc_to_host: bool,
     pub cntfrq_hz: u64,
     pub max_vcpus: usize,
+    /// Use the per-user persistent translation cache when `LUIGI_CACHE_DIR` is unset (QEMU does; tests must not).
+    pub default_cache: bool,
 }
 
 impl Default for ExternalConfig {
@@ -244,6 +250,7 @@ impl Default for ExternalConfig {
             trap_hvc_to_host: true,
             cntfrq_hz: crate::DEFAULT_CNTFRQ_HZ,
             max_vcpus: 1,
+            default_cache: false,
         }
     }
 }
@@ -783,7 +790,13 @@ fn report_at_exit(shared: &Arc<VmShared>) {
         }
     }
     static HOOK: Once = Once::new();
-    if !profile::stats_enabled() && !profile::persistent_cache_requested() {
+    let has_cache = shared
+        .jit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cache_stats()
+        .is_some();
+    if !profile::stats_enabled() && !has_cache {
         return;
     }
     // SAFETY: the hook only takes locks without waiting and reads memory owned by the VMs that it keeps alive.
@@ -904,7 +917,7 @@ impl ExternalVm {
 
         let mut stub_mem = MmapBuf::anon(STUB_SIZE)?;
         let mut ctrl_mem = MmapBuf::anon(CTRL_SIZE)?;
-        let mut code_mem = MmapBuf::memfd(c"luigi-code-ext", CODE_RW_SIZE)?;
+        let mut code_mem = MmapBuf::anon(CODE_RW_SIZE)?;
 
         let stub_elf = elf::parse(STUB_IMAGE).map_err(VmmError::Elf)?;
         load_stub(&mut stub_mem, &stub_elf)?;
@@ -975,13 +988,14 @@ impl ExternalVm {
         let gate = WorldGate::new(max_vcpus, Box::new(move |i| interrupt_kick_slot(&kick_for_gate[i])));
 
         let memmap = Arc::new(RwLock::new(MemMap::new()));
-        let jit = Arc::new(Mutex::new(JitService::new(
+        let jit = Arc::new(Mutex::new(JitService::with_default_cache(
             config.max_insns,
             config.optimize,
             config.max_regs,
             max_vcpus > 1,
+            config.default_cache,
         )));
-        let worker_threads = worker_threads_from_env();
+        let worker_threads = worker_threads_from_env(max_vcpus);
         let jit_worker = if worker_threads > 0 {
             // SAFETY: `ctrl_mem` and `code_mem` live inside `VmShared`, whose `Drop` stops and joins the workers
             // before either mapping is freed.
@@ -1556,7 +1570,10 @@ impl ExternalVcpu {
 
     pub fn set_irq_lines(&self, irq: bool, fiq: bool, timer_en_mask: u64) {
         let word = (irq as u32) | ((fiq as u32) << 1) | (((timer_en_mask & 3) as u32) << 8);
-        self.priv_state().irq_pending.store(word, Ordering::Release);
+        // Translated code only looks for a new interrupt between blocks, and only if `pending` is set.
+        if self.priv_state().irq_pending.swap(word, Ordering::AcqRel) != word {
+            self.context().pending.store(1, Ordering::Release);
+        }
     }
 
     /// Replaces the breakpoints and watchpoints of the host's debugger. Returns false and changes nothing if the lists
@@ -2263,6 +2280,8 @@ const _: () = {
     assert!(offset_of!(PlainSysRegs, spsr_el1) == PlainSysReg::SpsrEl1 as usize * 8);
     assert!(offset_of!(PlainSysRegs, esr_el1) == PlainSysReg::EsrEl1 as usize * 8);
     assert!(offset_of!(PlainSysRegs, far_el1) == PlainSysReg::FarEl1 as usize * 8);
+    assert!(offset_of!(PlainSysRegs, daif) == PlainSysReg::Daif as usize * 8);
+    assert!(offset_of!(PlainSysRegs, waiting) == PlainSysReg::Waiting as usize * 8);
 };
 
 /// `OSLSR_EL1.OSLM` value for "OS lock implemented".

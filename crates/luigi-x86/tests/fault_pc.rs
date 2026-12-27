@@ -1,6 +1,7 @@
 //! Fault sites in a superblock keep the guest PC of the instruction and the state before it.
 
 use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
+use luigi_helpers::recovery::{self, Item, Source};
 use luigi_ir::{AlignCheck, Builder, GuestReg, Ordering, Type};
 
 #[test]
@@ -33,7 +34,7 @@ fn load_in_the_middle_reports_its_guest_pc_after_writes() {
     let site = c.fault_sites[0];
     assert_eq!(site.guest_pc, 0x1004);
 
-    let mut dec = Decoder::with_ip(64, &c.code, 0, DecoderOptions::NONE);
+    let mut dec = Decoder::with_ip(64, &c.code[..c.text_size], 0, DecoderOptions::NONE);
     let mut fmt = IntelFormatter::new();
     let mut before = Vec::new();
     let mut at_fault = String::new();
@@ -49,14 +50,26 @@ fn load_in_the_middle_reports_its_guest_pc_after_writes() {
             at_fault = s;
         }
     }
-    // The guest register write at 0x1000 and the flags write must be in the context block before the load.
-    assert!(
-        before.iter().any(|s| s.contains("[r15]")),
-        "x0 store before fault: {before:#?}"
-    );
+    // The flags are still current at the end of the block, so they are in the context block before the load. `x0` is
+    // written again after it, so its value at the load is in the recovery record.
     assert!(
         before.iter().any(|s| s.contains("[r15+108h]")),
         "flag store before fault: {before:#?}"
+    );
+    assert!(
+        !before.iter().any(|s| s.contains("[r15],")),
+        "x0 is overwritten: {before:#?}"
+    );
+    assert!(site.recovery as usize >= c.text_size);
+    let mut record = c.code[site.recovery as usize..].iter().copied();
+    let mut items = Vec::new();
+    recovery::decode(|| record.next().unwrap(), |item| items.push(item));
+    assert_eq!(
+        items,
+        [Item::Reg {
+            reg: 0,
+            value: Source::Imm(0x11)
+        }]
     );
     assert!(at_fault.contains("mov"), "faulting instruction: {at_fault}");
 }

@@ -73,6 +73,7 @@ become mandatory later. The tables are generated, and a unit test compares them 
 | FEAT_LSMAOC | optional | no | SCTLR_EL1.nTLSMD and LSMAOE |
 | FEAT_LVA | optional | no | 52-bit virtual addresses with 64 KiB pages |
 | FEAT_LPA | optional | no | 52-bit physical addresses with 64 KiB pages |
+| FEAT_E0PD | optional | advertised | TCR_EL1.E0PD0 and E0PD1; mandatory from ARMv8.5 |
 | FEAT_FP16 | optional | advertised | Half-precision data processing |
 | FEAT_DotProd | optional | advertised | SDOT and UDOT |
 | FEAT_FHM | optional | no | FMLAL and FMLSL, half to single precision |
@@ -126,11 +127,19 @@ Differences that no test covers:
 | Data processing, loads and stores | `tests/a64/templates.txt` (chosen by hand) and `tests/a64/features/*.txt` (every other instruction form), run in the interpreter, the hosted JIT and KVM | `qemu-aarch64` |
 | Allocated or UNDEFINED | `cargo xtask isa-coverage`: all values of bits 31:10, outside the system instruction space | LLVM |
 | System architecture | `tests/baremetal/arch`: one image with many small tests, run by `arch_kvm` | `cargo xtask arch-reference` runs it on QEMU's `cortex-a57`, `cortex-a76` and `max` |
+| Virtual machine | `cargo xtask acs`: Arm's VBSA compliance suite, which looks at the CPU, GIC, timers, wakeup and PCIe of a VM on QEMU | Arm's own checks |
 
 `cargo xtask isa-coverage` also fails if an instruction form has no template, so new features cannot be added without
 vectors; `--suggest` prints templates for them.
 
-The suite does not cover:
+**Arm's compliance suites.** Arm publishes suites for whole systems. We know of no public one for the instruction set and the
+exception model of a CPU, so passing the tests above is not a certification. Of the public ones, VBSA (Virtual Base System
+Architecture) is made for virtual machines. None of its rules that run on Luigi fails: 25 pass, and the others are
+skipped or not implemented in the suite, as on TCG. Luigi still does **not comply with VBSA level 1**: rule `V_L1PE_02` asks for a PMU,
+which ARMv8.0-A leaves optional and Luigi does not have. The suite cannot run its PMU rules without one, so
+`cargo xtask acs` leaves them out.
+
+The architecture suite does not cover:
 
 - what one vCPU cannot see (`smp_kvm` tests memory ordering and TLB shootdowns);
 - FIQ, SError and external aborts;

@@ -363,6 +363,15 @@ pub enum Sse {
     Divpd,
     Cvtdq2ps,
     Cvttps2dq,
+    Sqrtps,
+    /// Two low singles to doubles.
+    Cvtps2pd,
+    /// Doubles to the two low singles; clears the high half.
+    Cvtpd2ps,
+    Packssdw,
+    Packusdw,
+    /// Sets `ZF` if `dst & src` is zero.
+    Ptest,
 }
 
 impl Sse {
@@ -471,6 +480,12 @@ impl Sse {
             Sse::Divpd => (P66, &[0x0F, 0x5E]),
             Sse::Cvtdq2ps => (None, &[0x0F, 0x5B]),
             Sse::Cvttps2dq => (Some(0xF3), &[0x0F, 0x5B]),
+            Sse::Sqrtps => (None, &[0x0F, 0x51]),
+            Sse::Cvtps2pd => (None, &[0x0F, 0x5A]),
+            Sse::Cvtpd2ps => (P66, &[0x0F, 0x5A]),
+            Sse::Packssdw => (P66, &[0x0F, 0x6B]),
+            Sse::Packusdw => (P66, &[0x0F, 0x38, 0x2B]),
+            Sse::Ptest => (P66, &[0x0F, 0x38, 0x17]),
         }
     }
 }
@@ -483,6 +498,8 @@ pub enum SseImm {
     Palignr,
     /// Bit 0 of the immediate selects the half of `dst`, bit 4 the half of `src`.
     Pclmulqdq,
+    /// Each byte of `dst` times the bit matrix in the same half of `src`, xor the immediate (GFNI).
+    Gf2p8affineqb,
     Sha1rnds4,
     Cmpss,
     Cmpsd,
@@ -660,10 +677,12 @@ impl Asm {
         Ok(self.code)
     }
 
+    #[inline]
     fn byte(&mut self, b: u8) {
         self.code.push(b);
     }
 
+    #[inline]
     fn bytes(&mut self, b: &[u8]) {
         self.code.extend_from_slice(b);
     }
@@ -723,7 +742,10 @@ impl Asm {
         if rex != 0 {
             self.byte(rex | 0x40);
         }
-        self.bytes(opcode);
+        // One push each: opcodes are too short to be worth a call to `memcpy`.
+        for &b in opcode {
+            self.byte(b);
+        }
         self.modrm_tail(reg, rm);
     }
 
@@ -1484,6 +1506,7 @@ impl Asm {
             SseImm::Pshufd => (Some(0x66), &[0x0F, 0x70]),
             SseImm::Palignr => (Some(0x66), &[0x0F, 0x3A, 0x0F]),
             SseImm::Pclmulqdq => (Some(0x66), &[0x0F, 0x3A, 0x44]),
+            SseImm::Gf2p8affineqb => (Some(0x66), &[0x0F, 0x3A, 0xCE]),
             SseImm::Sha1rnds4 => (None, &[0x0F, 0x3A, 0xCC]),
             SseImm::Cmpss => (Some(0xF3), &[0x0F, 0xC2]),
             SseImm::Cmpsd => (Some(0xF2), &[0x0F, 0xC2]),
@@ -1612,6 +1635,18 @@ impl Asm {
         self.vex(double, 2, 1, Reg(src1.0), opcode, Reg(dst.0), Rm::Reg(Reg(src2.0)));
     }
 
+    /// `vcvtph2ps dst, src`: the four low half-precision values of `src` to single (F16C).
+    pub fn vcvtph2ps(&mut self, dst: Xmm, src: Xmm) {
+        self.vex(false, 2, 1, Reg(0), 0x13, Reg(dst.0), Rm::Reg(Reg(src.0)));
+    }
+
+    /// `vcvtps2ph dst, src, 0`: four singles to half, rounded to nearest even, in the low half of `dst`; clears the
+    /// high half (F16C).
+    pub fn vcvtps2ph(&mut self, dst: Xmm, src: Xmm) {
+        self.vex(false, 3, 1, Reg(0), 0x1D, Reg(src.0), Rm::Reg(Reg(dst.0)));
+        self.byte(0);
+    }
+
     /// `crc32 dst, src` (CRC-32C) over `size` bytes of `src`; clears the high 32 bits of `dst`.
     pub fn crc32c(&mut self, size: Size, dst: Reg, src: Reg) {
         let opcode = if size == Size::B { 0xF0 } else { 0xF1 };
@@ -1626,10 +1661,12 @@ impl Asm {
         }
     }
 
-    /// Pads with at most one `nop` until `(pos + offset) % 4 == 0`.
-    pub fn align4(&mut self, offset: usize) {
+    /// Pads with at most one `nop` until the 4 bytes at `pos + offset` lie within one aligned 8-byte word.
+    pub fn keep_in_qword(&mut self, offset: usize) {
         const NOPS: [&[u8]; 4] = [&[], &[0x90], &[0x66, 0x90], &[0x0F, 0x1F, 0x00]];
-        let pad = (self.code.len() + offset).wrapping_neg() % 4;
-        self.bytes(NOPS[pad]);
+        let at = (self.code.len() + offset) % 8;
+        if at > 4 {
+            self.bytes(NOPS[8 - at]);
+        }
     }
 }

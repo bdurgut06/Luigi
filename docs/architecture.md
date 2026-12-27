@@ -99,8 +99,10 @@ device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
   compiles outside the JIT lock, so several vCPUs can translate in parallel. Publication takes the JIT lock, checks
   that the service generation did not change while the page was copied (otherwise the request retries), and writes
   the code cache, block map and that vCPU's lookup table.
-- A **background translation worker** (one thread by default; `LUIGI_JIT_THREADS` selects 0..4, 0 disables it)
-  follows the direct exits of a requested block up to 16 blocks ahead through a bounded queue of 64 jobs. Each job
+- A **background translation worker** (two threads if more than twice as many host CPUs as vCPUs are
+  available, else one; `LUIGI_JIT_THREADS` selects 0..4, 0 disables it)
+  follows a requested block up to 16 blocks ahead through a bounded queue of 64 jobs: its direct exits,
+  the instruction behind a system instruction or `SVC` that ends it, and in EL1 those behind its calls. Each job
   carries the physical address, translation mode and request generation. The worker copies the page under the
   memory map's read lock, lifts, optimizes and compiles without the JIT lock, then takes the lock only to publish
   into the block map, not into any lookup table. It never flushes: if the page was invalidated (`drop_page`,
@@ -111,9 +113,11 @@ device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
   provides the memory only when it is first used.
 - **Persistent cache storage** (`luigi-vmm::pcache`): compiled entries (key, words read, x86 code, fault sites,
   direct exits, instruction count) are stored in `<dir>/<build_id>.ltc` (directory created 0700, file 0600, opened
-  with `O_NOFOLLOW` and only if owned by the effective uid and not group/world-writable). Open maps the file,
-  parses the index and decodes/checksums entries lazily; flush writes a merged file to a same-directory temp file
-  and atomically renames it. The checksum catches accidental damage, not tampering; JIT wiring is separate.
+  with `O_NOFOLLOW` and only if owned by the effective uid and not group/world-writable). Open maps the file, checks
+  the header and the index without reading any record, and decodes/checksums entries lazily; flush, under a lock in
+  the directory, writes a merged file to a same-directory temp file and atomically renames it
+  ([translator §9.1](translator.md#91-persistent-translation-cache)). The checksum catches accidental damage, not
+  tampering; JIT wiring is separate.
 - A **background recompiler** (idea, not planned yet) retranslates hot blocks into optimized superblocks and publishes them
   atomically. vCPUs keep running the old version meanwhile.
 - **Blocks** end at branches, exception-generating instructions, system register writes that change translation
@@ -179,7 +183,7 @@ and `SVC`/`ERET`, timer reads (`CNTVCT` from the TSC), and chain patching.
 - **EL0 access to system registers:** `SCTLR_EL1` (`UMA`, `UCT`, `UCI`, `DZE`, `nTWI`, `nTWE`) and `CNTKCTL_EL1` (`EL0PCTEN`,
   `EL0VCTEN`, `EL0PTEN`, `EL0VTEN`) are enforced with the architectural syndromes (`luigi_mmu::el0`). Everything else
   that EL0 may not use is UNDEFINED. There is no PMU: its registers are UNDEFINED at EL0 and EL1.
-- **MMU:** 48-bit VA (no FEAT_LVA), 4 KiB granule first, then 16/64 KiB; 8-bit ASIDs; `CSV3 = 1`.
+- **MMU:** 48-bit VA (no FEAT_LVA), 4 KiB granule first, then 16/64 KiB; 8-bit ASIDs; `CSV3 = 1`, `E0PD = 1`.
 - **Guest RAM:** up to ~120 GiB (window physmap limit; see [memory §3.1](memory-and-mmu.md#31-the-window-identical-in-both-views)).
 - **Generic timer:** virtual and physical, `CNTVCT_EL0` derived from the host TSC.
 - **GIC:** GICv3 (provided by QEMU).

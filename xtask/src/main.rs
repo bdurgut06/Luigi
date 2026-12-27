@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 
+mod acs;
 mod alpine;
 mod arch_reference;
 mod coremark;
@@ -63,6 +64,9 @@ commands:
   kvm-unit-tests [--accel <luigi|tcg>] [NAME...]
                       fetch and build kvm-unit-tests for arm64 and run those that apply (default accel: luigi;
                       needs git, make, clang, ld.lld, llvm binutils and the QEMU that `qemu` builds)
+  acs [--accel <luigi|tcg>]
+                      run Arm's compliance suite for virtual machines (VBSA ACS) through UEFI (needs curl,
+                      sha256sum and the QEMU that `qemu` builds)
   libvirt <xml|define|test> [--name N] [--disk PATH] [--iso PATH] [--memory MIB] [--smp N]
                       libvirt/virt-manager phase 1 (qemu:///session + LUIGI_REPLACE_TCG=1)
 ";
@@ -82,6 +86,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Tests and benchmarks must neither write into the user's translation cache nor start warm from it. `libvirt`
+    // is left alone: it writes the variable into the domain it defines.
+    if command != "libvirt" && env::var_os("LUIGI_CACHE_DIR").is_none() {
+        // SAFETY: the process has no other thread yet, so nothing reads the environment concurrently.
+        unsafe { env::set_var("LUIGI_CACHE_DIR", "off") };
+    }
     let result = match command {
         "build" => parse_build(rest).and_then(build),
         "ci" => no_options(rest).and_then(|()| ci()),
@@ -118,6 +128,7 @@ fn main() -> ExitCode {
             let root = workspace_root();
             kvm_unit_tests::kvm_unit_tests(&target_dir(&root), &args)
         }),
+        "acs" => acs::parse(rest).and_then(|accel| acs::acs(&target_dir(&workspace_root()), &accel)),
         "qemu" => parse_build(rest).and_then(|profile| {
             let root = workspace_root();
             qemu::qemu(&root, &target_dir(&root), profile)
@@ -454,7 +465,7 @@ fn parse_test_binaries(json: &str) -> Result<Vec<TestBinary>> {
         let package = package_dir.file_name().and_then(OsStr::to_str).unwrap_or("");
         let name = json_string(target, "name").unwrap_or_default();
         let ignored = package == "luigi-ffi"
-            || (package == "luigi-vmm" && name == "m3_kvm")
+            || (package == "luigi-vmm" && matches!(name.as_str(), "m3_kvm" | "precise_faults_kvm"))
             || (package == "luigi-harness" && matches!(name.as_str(), "m4_system" | "arch_kvm"));
         out.push(TestBinary {
             label: format!("{package}/{name}"),

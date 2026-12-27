@@ -4,7 +4,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `MFD_EXEC` (Linux 6.3+): ask for an executable memfd even where `vm.memfd_noexec` would refuse one.
 const MFD_EXEC: libc::c_uint = 0x10;
@@ -92,18 +92,23 @@ impl CodeCache {
         addr >= base && addr < base + self.used as u64
     }
 
-    /// Points the `rel32` of a `jmp` at `site` (an executable address, 4-byte aligned) to `target`.
+    /// Points the `rel32` of a `jmp` at `site` (an executable address, not crossing an 8-byte boundary) to
+    /// `target`.
     pub fn patch_rel32(&mut self, site: u64, target: u64) {
         assert!(
-            self.contains(site) && self.contains(site + 3) && site.is_multiple_of(4),
+            self.contains(site) && self.contains(site + 3) && site % 8 <= 4,
             "bad chain site {site:#x}"
         );
         let rel = i32::try_from(target as i64 - (site as i64 + 4)).expect("cache is smaller than 2 GiB");
         let off = (site - self.rx.as_ptr() as u64) as usize;
-        // SAFETY: `off` is 4-byte aligned and inside the writable mapping (checked above). Other threads may
-        // execute this jump, so the field is written with one atomic store.
-        let field = unsafe { AtomicU32::from_ptr(self.rw.as_ptr().add(off).cast()) };
-        field.store(rel as u32, Ordering::Release);
+        let shift = 8 * (off % 8);
+        // SAFETY: the aligned 8 bytes around the field are inside the writable mapping: the field is (checked
+        // above), and the mapping is page-sized. Other threads may execute this jump, so they are written with one
+        // atomic store; only the field changes, and nothing else writes this word while its code is linked.
+        let word = unsafe { AtomicU64::from_ptr(self.rw.as_ptr().add(off & !7).cast()) };
+        let mask = u64::from(u32::MAX) << shift;
+        let new = (word.load(Ordering::Relaxed) & !mask) | u64::from(rel as u32) << shift;
+        word.store(new, Ordering::Release);
     }
 }
 

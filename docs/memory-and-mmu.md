@@ -277,8 +277,9 @@ address must be the arm64 VA.
   its own **PCID**, so `TTBR0` writes are a no-flush CR3 switch. Roots are recycled LRU. The ASID comes from the TTBR
   selected by `TCR_EL1.A1`: the top byte of `TTBR1_EL1` when `A1 = 1` (as Linux uses), otherwise of `TTBR0_EL1`.
 - One kernel-view root per distinct `TTBR1` value (Linux uses one).
-- `ID_AA64PFR0_EL1.CSV3 = 1` is advertised, so the guest kernel does not enable KPTI, which would double its
-  address-space switches.
+- `ID_AA64PFR0_EL1.CSV3 = 1` and `ID_AA64MMFR2_EL1.E0PD = 1` are advertised, so the guest kernel does not enable KPTI.
+  KPTI replaces `TTBR1_EL1` twice per system call and interrupt, and each time the kernel view and its lookup table
+  start empty. `CSV3` alone is not enough: Linux with KASLR (every UEFI boot of a distribution) also wants E0PD.
 - `TLBI VAE1/VALE1/ASIDE1/VMALLE1` remove shadow PTEs (+ `invlpg`/`invpcid`), soft-TLB entries and lookup
   entries. The `…IS` variants are also broadcast to the other vCPUs (§6.1).
 - **A `TLBI` by address removes only what belongs to that address**, because Linux issues tens of thousands of them

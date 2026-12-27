@@ -3,7 +3,7 @@
 
 use std::ffi::CStr;
 use std::ptr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -79,7 +79,7 @@ impl TestVm {
             trap_hvc: 1,
             cntfrq_hz: 62_500_000,
             max_vcpus: 1,
-            _pad: 0,
+            default_cache: 0,
         };
         // SAFETY: valid config pointer.
         let vm = unsafe { luigi_vm_create(&cfg) };
@@ -1163,6 +1163,87 @@ fn breakpoint_brk_is_debug_and_guest_brk_is_an_exception() {
     assert_eq!((st.x[10] >> 26) & 0x3F, 0x3C);
     assert_eq!(st.x[12], RAM);
     t.finish_hvc();
+}
+
+/// Translated code writes `DAIF` itself, so it must notice an interrupt that was raised while masked.
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn an_interrupt_raised_while_masked_is_taken_right_at_the_unmask() {
+    const DAIFCLR_I: u32 = 0xD503_42FF; // msr daifclr, #2
+    const MSR_DAIF_X9: u32 = 0xD51B_4229; // msr daif, x9
+    const STORE: u32 = 0xB900_0020; // str w0, [x1]
+    const NOP: u32 = 0xD503_201F;
+    const ISB: u32 = 0xD503_3FDF;
+    let t = TestVm::new();
+    // SAFETY: valid handle.
+    let set_irq = |up| unsafe { luigi_vcpu_set_irq(t.vcpu, up, false) };
+    for unmask in [DAIFCLR_I, MSR_DAIF_X9] {
+        // The unmask is in the block of the MMIO access, or in a later one.
+        for between in [&[][..], &[NOP][..], &[ISB][..], &[ISB, NOP, ISB][..]] {
+            let mut code = vec![STORE];
+            code.extend_from_slice(between);
+            let after = RAM + 4 * (code.len() as u64 + 1);
+            code.extend_from_slice(&[unmask, NOP, NOP, HVC0]);
+            t.reset();
+            t.code(RAM, &code);
+            // SAFETY: valid vm handle, and its only vCPU is stopped.
+            check(unsafe { luigi_vm_flush(t.vm) });
+            for round in 0..3 {
+                t.start_at(RAM, &[(1, MMIO), (9, 0x340)]);
+                let exit = t.run();
+                assert_eq!(exit.kind, LuigiExitKind::Mmio, "{exit:?}");
+                // No kick: the line alone has to do.
+                set_irq(true);
+                t.complete(0);
+                let st = t.run_to_hvc(HANDLER_IMM);
+                assert_eq!(st.x[12], after, "unmask {unmask:#x} behind {between:x?}, round {round}");
+                assert_eq!(st.spsr_el1 & PSTATE_DAIF_MASK, 0x340);
+                set_irq(false);
+                t.finish_hvc();
+                // The same code without an interrupt.
+                t.start_at(RAM, &[(1, MMIO), (9, 0x340)]);
+                assert_eq!(t.run().kind, LuigiExitKind::Mmio);
+                t.complete(0);
+                assert_eq!(t.run_to_hvc(0).pstate & PSTATE_DAIF_MASK, 0x340);
+                t.finish_hvc();
+            }
+        }
+    }
+}
+
+/// The same with a line that another thread raises while the guest spins with interrupts masked.
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn an_interrupt_from_another_thread_waits_for_the_unmask() {
+    let t = TestVm::new();
+    t.code(
+        RAM,
+        &[
+            0xB940_0040, // spin: ldr w0, [x2]
+            0x34FF_FFE0, // cbz w0, spin
+            0xD503_3FDF, // isb
+            0xD503_42FF, // msr daifclr, #2
+            0xD503_201F, // nop
+            HVC0,
+        ],
+    );
+    for _ in 0..50 {
+        t.write64(DATA, 0);
+        t.start_at(RAM, &[(2, DATA)]);
+        let (vcpu, flag) = (t.vcpu as usize, t.host_ptr(DATA) as usize);
+        let raiser = thread::spawn(move || {
+            thread::sleep(Duration::from_micros(300));
+            // SAFETY: the vCPU outlives this thread, and its interrupt lines may be set from any thread.
+            unsafe { luigi_vcpu_set_irq(vcpu as *mut LuigiVcpu, true, false) };
+            // SAFETY: `flag` points to 4 aligned bytes of guest RAM that live as long as the process.
+            unsafe { AtomicU32::from_ptr(flag as *mut u32) }.store(1, Ordering::Release);
+        });
+        assert_eq!(t.run_to_hvc(HANDLER_IMM).x[12], RAM + 16);
+        raiser.join().unwrap();
+        // SAFETY: valid handle.
+        unsafe { luigi_vcpu_set_irq(t.vcpu, false, false) };
+        t.finish_hvc();
+    }
 }
 
 #[test]

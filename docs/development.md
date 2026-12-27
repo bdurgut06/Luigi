@@ -61,6 +61,8 @@ cargo xtask coremark [--iterations N] [-- HARNESS-OPTIONS]
                                   # fetch pinned CoreMark into target/, build it with clang, run it hosted
 cargo xtask kvm-unit-tests [--accel <luigi|tcg>] [NAME...]
                                   # build pinned kvm-unit-tests and run the arm64 tests that apply on -accel luigi
+cargo xtask acs [--accel <luigi|tcg>]
+                                  # run Arm's compliance suite for virtual machines (VBSA ACS) through UEFI
 ```
 
 `luigi-harness run [--interp] [--no-opt] [--no-chain] [--max-insns N] [--regs N] [--stats] IMAGE.elf` runs a
@@ -76,7 +78,7 @@ templates change. After adding instructions, run `cargo xtask isa-coverage`. Aft
 
 `cargo xtask qemu` builds `qemu-system-aarch64` with `accel/luigi` into `target/qemu-build`; it needs QEMU
 10.2.0 extracted into `target/qemu-src` with `qemu/patches/*.patch` applied by hand (see `qemu/VERSION`).
-`cargo xtask test --kvm` runs the host tests plus the ignored KVM suites (`m3_kvm`, `m4_system`, `arch_kvm` and the
+`cargo xtask test --kvm` runs the host tests plus the ignored KVM suites (`m3_kvm`, `precise_faults_kvm`, `m4_system`, `arch_kvm` and the
 `luigi-ffi` tests); it needs `/dev/kvm` and clang/lld. `cargo xtask linux-boot [--accel <luigi|tcg>]` boots
 unmodified Alpine arm64 Linux on `-accel luigi` by default or TCG and checks the M6 steps; it needs
 `target/qemu-build/qemu-system-aarch64` and Alpine's `vmlinuz-virt` and `initramfs-virt` in `target/linux` (not
@@ -120,6 +122,12 @@ each failing one. `EXPECTED_FAILURES` in `xtask/src/kvm_unit_tests.rs` lists wha
 that passes is an error too. `--accel tcg` runs the same tests on TCG and ignores the list, to tell a bug in Luigi from
 a wrong expectation.
 
+`cargo xtask acs` downloads the prebuilt VBSA suite from Arm's
+[sysarch-acs](https://github.com/ARM-software/sysarch-acs) (pinned by commit and SHA-256) into `target/acs`, boots it
+through UEFI on QEMU with 4 vCPUs and reads the results from the console; the log is `target/acs/<accel>.log`. It takes
+about 17 s. Any rule that fails is an error, and the rules in `MUST_PASS` in `xtask/src/acs.rs` must pass. Rules that
+need a PMU are left out ([Arm features §4](arm-features.md#4-tests)).
+
 **There is no hosted CI.** The GitHub Actions workflow was removed on 2026-12-24 to save credits, so nothing checks a push
 or a pull request. Run these on a machine with `/dev/kvm` before you push or merge:
 
@@ -127,6 +135,7 @@ or a pull request. Run these on a machine with `/dev/kvm` before you push or mer
 cargo xtask ci
 cargo xtask test --kvm
 cargo xtask qemu --release && cargo xtask linux-boot --smp 4   # after changes to the VMM, stub, JIT or QEMU patch
+cargo xtask acs                                                # the same
 ```
 
 `cargo xtask build` writes the stub image to `target/luigi/<profile>/luigi-stub.elf` and the C header to
@@ -156,6 +165,7 @@ Correctness is the hardest part of an emulator, so testing is layered:
 | Backend | Same vectors through the JIT in **hosted mode** (test-only: no KVM, flat memory, in-process; production code never runs generated code on the host) | IR interpreter: results must match exactly |
 | Address views | Exhaustive/property tests of the kernel- and user-view transforms (window unreachable, holes non-canonical) | Reference model in Rust |
 | Permissions | Generated page tables × every AP/XN/PAN/EL combination through `luigi-mmu` | Arm ARM pseudocode model |
+| Precise faults | Random code with faulting and MMIO accesses in KVM (`precise_faults_kvm`): full state at every fault | IR interpreter |
 | Encoder | Round-trip encode → disassemble | `iced-x86` |
 | Differential | Random instruction streams, compare full register state after each block | QEMU TCG (`qemu-aarch64`), arm64 hardware |
 | Architecture | `tests/baremetal/arch` in KVM (`arch_kvm`), one VM per test, with exact lists of known gaps | The same image on QEMU's `cortex-a57`, `cortex-a76` and `max` |
@@ -169,7 +179,7 @@ Correctness is the hardest part of an emulator, so testing is layered:
 and runs the binaries in parallel, so the slow KVM suites do not wait for one another. Only artifacts with
 `profile.test=true` are test binaries; a bin's plain executable (built for integration tests) has
 `target.test=true` but must not run. KVM targets are run with
-`--ignored`: `luigi-vmm`'s `m3_kvm`, `luigi-harness`'s `m4_system` and `arch_kvm`, and every test binary of `luigi-ffi` (which
+`--ignored`: `luigi-vmm`'s `m3_kvm` and `precise_faults_kvm`, `luigi-harness`'s `m4_system` and `arch_kvm`, and every test binary of `luigi-ffi` (which
 includes `smp_kvm`). The output of each failed binary is printed in full. `linux-boot` accepts `--smp N` (1–64) and
 `--memory MIB`; with `--smp N` it checks `/sys/devices/system/cpu/online` and `/proc/interrupts` during the first
 boot. The M7 parallel kernel build is a separate, long-running command (`cargo xtask guest-build`) because it needs
@@ -183,6 +193,10 @@ network access in the guest to install the build packages and a downloaded kerne
   `-accel luigi,max-insns=1,opt=off,max-regs=N`.
 - `LUIGI_DUMP_A64="8b2140e4 2a0103ee" [LUIGI_EL=0|1] cargo test -p luigi-jit --test dump -- --nocapture` prints the IR
   and the x86 code for arm64 instruction words, for example those of a hot block from a block profile.
+- `cargo run --release -p luigi-jit --example profile_code -- PROFILE...` translates the blocks of a
+  `LUIGI_BLOCK_PROFILE` report again, without a VM, and counts x86 instructions per arm64 instruction by kind, weighted
+  by how often each block ran. The number does not depend on the load of the machine, so it shows at once what a change
+  does to real code. `--dump N` prints the N heaviest blocks; `--time` measures the translator.
 - In-VM **trace ring buffer** in `VcpuPrivState`, drained by the host (`luigi-harness run --kvm --trace`); the
   stub has no direct I/O. Automatic flush on exit or crash is planned.
 - **Profiling maps**: `LUIGI_PERF_MAP=1` writes `/tmp/perf-<pid>.map` (hosted mode, e.g. `luigi-harness`:

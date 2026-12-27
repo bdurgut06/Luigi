@@ -61,8 +61,9 @@ impl IdReg {
             IdReg::Isar1 => sysreg::VAL_ID_AA64ISAR1,
             IdReg::Mmfr0 => sysreg::VAL_ID_AA64MMFR0,
             IdReg::Mmfr1 => sysreg::VAL_ID_AA64MMFR1,
-            // The stub returns 0 for these two (`handle_mrs`); `arch_kvm` checks that a guest sees the same.
-            IdReg::Pfr1 | IdReg::Mmfr2 => 0,
+            IdReg::Mmfr2 => sysreg::VAL_ID_AA64MMFR2,
+            // The stub returns 0 (`handle_mrs`); `arch_kvm` checks that a guest sees the same.
+            IdReg::Pfr1 => 0,
         }
     }
 }
@@ -427,6 +428,14 @@ pub const FEATURES: &[Feature] = &[
         at_least(Mmfr0, 0, 6),
         "",
         "52-bit physical addresses with 64 KiB pages",
+    ),
+    feat(
+        "FEAT_E0PD",
+        V8_2,
+        Optional,
+        at_least(Mmfr2, 60, 1),
+        "",
+        "TCR_EL1.E0PD0 and E0PD1; mandatory from ARMv8.5",
     ),
     feat(
         "FEAT_FP16",
