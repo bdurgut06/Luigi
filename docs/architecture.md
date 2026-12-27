@@ -99,8 +99,10 @@ device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
   compiles outside the JIT lock, so several vCPUs can translate in parallel. Publication takes the JIT lock, checks
   that the service generation did not change while the page was copied (otherwise the request retries), and writes
   the code cache, block map and that vCPU's lookup table.
-- A **background translation worker** (one thread by default; `LUIGI_JIT_THREADS` selects 0..4, 0 disables it)
-  follows the direct exits of a requested block up to 16 blocks ahead through a bounded queue of 64 jobs. Each job
+- A **background translation worker** (two threads if more than twice as many host CPUs as vCPUs are
+  available, else one; `LUIGI_JIT_THREADS` selects 0..4, 0 disables it)
+  follows a requested block up to 16 blocks ahead through a bounded queue of 64 jobs: its direct exits,
+  the instruction behind a system instruction or `SVC` that ends it, and in EL1 those behind its calls. Each job
   carries the physical address, translation mode and request generation. The worker copies the page under the
   memory map's read lock, lifts, optimizes and compiles without the JIT lock, then takes the lock only to publish
   into the block map, not into any lookup table. It never flushes: if the page was invalidated (`drop_page`,

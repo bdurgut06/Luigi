@@ -602,26 +602,37 @@ impl PhysMem for SlicePhysMem<'_> {
 /// How many blocks [`JitService::translate`] may translate beyond the requested one when no worker runs.
 pub(crate) const LOOKAHEAD: usize = 4;
 
+/// True for a call: control will likely come back behind it, through an indirect branch.
+fn is_call(word: u32) -> bool {
+    word & 0xFC00_0000 == 0x9400_0000 || word & 0xFFFF_FC1F == 0xD63F_0000
+}
+
+/// True for system instructions and `SVC`. If one ends a block, the stub executes it and continues behind it.
+fn is_system(word: u32) -> bool {
+    word & 0xFFC0_0000 == 0xD500_0000 || word & 0xFFE0_001F == 0xD400_0001
+}
+
 /// How many blocks ahead the background worker follows direct exits.
 const WORKER_DEPTH: u32 = 16;
 
 /// Maximum number of queued background translation jobs. New targets beyond it are dropped.
 const WORKER_QUEUE_SIZE: usize = 64;
 
-/// Default and maximum number of background translation workers.
-const WORKER_THREADS_DEFAULT: usize = 1;
 const WORKER_THREADS_MAX: usize = 4;
 
-/// Number of background translation threads selected by `LUIGI_JIT_THREADS` (0 disables the worker, default 1, at
-/// most 4).
-pub(crate) fn worker_threads_from_env() -> usize {
+/// Number of background translation threads selected by `LUIGI_JIT_THREADS` (0 disables the worker, at most 4). The
+/// default is 2 if this process may use more than twice as many CPUs as the VM has, else 1: then a second one would
+/// share a core with a vCPU.
+pub(crate) fn worker_threads_from_env(vcpus: usize) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let default = || if cpus > 2 * vcpus { 2 } else { 1 };
     match std::env::var("LUIGI_JIT_THREADS") {
         Ok(v) => v
             .trim()
             .parse::<usize>()
             .map(|n| n.min(WORKER_THREADS_MAX))
-            .unwrap_or(WORKER_THREADS_DEFAULT),
-        Err(_) => WORKER_THREADS_DEFAULT,
+            .unwrap_or_else(|_| default()),
+        Err(_) => default(),
     }
 }
 
@@ -950,6 +961,7 @@ enum BlockError {
 }
 
 impl JitService {
+    /// The persistent cache is used only if `LUIGI_CACHE_DIR` names a directory.
     pub fn new(max_insns: usize, optimize: bool, max_regs: usize, smp: bool) -> JitService {
         Self::with_cache(max_insns, optimize, max_regs, smp, open_cache_from_env(false))
     }
@@ -1539,6 +1551,9 @@ fn compile_page(
     let mut words: Vec<u32> = Vec::new();
     let mut recorded: Vec<(u16, u32)> = Vec::new();
     let mut saw_absent = false;
+    // Offsets in the page at which the guest will likely go on, besides the targets of direct exits.
+    let mut resume: Vec<u64> = Vec::new();
+    let mut last = (0, 0);
 
     let page_off = (pa & 0xFFF) as usize;
     let max_on_page = ((4096 - page_off) / 4).max(1);
@@ -1556,6 +1571,12 @@ fn compile_page(
             return None;
         };
         guest_insns += 1;
+        // Only for the kernel. In EL0 it does not pay: a parallel build in the guest became 6 % slower, as the additional
+        // blocks spread out the code that runs.
+        if el != 0 && is_call(word) {
+            resume.push(off as u64 + 4);
+        }
+        last = (off as u64, word);
         if cache_key.is_some() {
             recorded.push((off as u16, word));
         }
@@ -1609,7 +1630,18 @@ fn compile_page(
     )
     .map_err(|_| Translated::Error)?;
 
-    let raw_exits: Vec<u64> = compiled.chain_sites.iter().map(|&(_, target)| target).collect();
+    if is_system(last.1) {
+        resume.push(last.0 + 4);
+    }
+    let base = if relocatable { 0 } else { page_base_pc };
+    let raw_exits: Vec<u64> = (compiled.chain_sites.iter().map(|&(_, target)| target))
+        .chain(
+            resume
+                .iter()
+                .filter(|&&offset| offset < 0x1000)
+                .map(|offset| base + offset),
+        )
+        .collect();
     if let (Some(store), Some(key)) = (&cfg.cache, &cache_key)
         && !saw_absent
     {

@@ -995,7 +995,7 @@ impl ExternalVm {
             max_vcpus > 1,
             config.default_cache,
         )));
-        let worker_threads = worker_threads_from_env();
+        let worker_threads = worker_threads_from_env(max_vcpus);
         let jit_worker = if worker_threads > 0 {
             // SAFETY: `ctrl_mem` and `code_mem` live inside `VmShared`, whose `Drop` stops and joins the workers
             // before either mapping is freed.

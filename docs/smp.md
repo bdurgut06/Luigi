@@ -72,10 +72,10 @@ stopper sets the stop flag and then reads the states, so one of them always sees
 ### 2.4 Background translation
 
 A requested block is compiled outside the JIT lock, so vCPUs translate in parallel. Its direct exits are also put in
-a bounded queue (16 blocks ahead at most, 64 queued jobs) for one background worker thread. Workers lift, optimize and
+a bounded queue (16 blocks ahead at most, 64 queued jobs) for the background worker threads. Workers lift, optimize and
 compile from the copied page without the JIT lock, then take the lock to publish only into the block map. They never
 flush: when a page was invalidated, the block is already cached, or the code cache or fault table has no room, the job
-is dropped. `LUIGI_JIT_THREADS` selects 0..4 workers (default 1); with 0 the requesting thread translates up to four
+is dropped. `LUIGI_JIT_THREADS` selects 0..4 workers (default 2 if more than twice as many host CPUs as vCPUs are available, else 1); with 0 the requesting thread translates up to four
 blocks ahead synchronously. `VmShared::drop` stops and joins the workers before the shared memory or memory map goes
 away, and `VmShared::report` uses `try_lock` so it still works at process exit while a worker sleeps.
 
