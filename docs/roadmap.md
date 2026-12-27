@@ -90,7 +90,7 @@ pass before moving on.
 - **Exit:** install and run a distro end-to-end from virt-manager.
 - **Status:** implemented, **exit criterion not yet met**: no distro has been installed through libvirt or virt-manager.
   - `cargo xtask install <alpine|debian|fedora>` installs unattended through UEFI, boots the installed disk and logs in.
-    Alpine 3.21, Debian 13 and Fedora 45 pass. Fedora is slow: 40 minutes to install and 4 minutes for the first boot.
+    Alpine 3.21, Debian 13 and Fedora 45 pass.
   - `cargo xtask libvirt test` boots the Alpine ISO through libvirt and checks that it runs on Luigi.
   - `savevm`/`loadvm`, live migration on one host, and gdb breakpoints and single step work with a Linux guest.
 
@@ -135,50 +135,60 @@ These are aspirational and will be revised after M2/M3 measurements.
 | Steady-state integer code vs native x86 equivalent | within 2–3× |
 | Translation speed | < 20 µs per average block |
 
-**Measured (2026-12-24, Ryzen 7 8845HS, 1 vCPU, `cargo xtask guest-bench` in Alpine; mean of two Luigi runs, one TCG
-run; issue #19):**
+**Measured (2026-12-27, Ryzen 7 8845HS, 1 vCPU, Alpine; medians of five rounds in which Luigi and TCG ran side by side;
+issue #19).** "Native" is the same Alpine package built for x86-64, on the same input:
 
-| Workload | Luigi | TCG | Luigi is | Target |
-|---|---|---|---|---|
-| CoreMark (iterations/s) | 20,790 | 7,949 | 2.6× faster | 3×, **missed** |
-| `sqlite3` | 1.11 s | 4.25 s | 3.8× faster | 4×, **missed** |
-| `gzip -6` | 1.77 s | 3.71 s | 2.1× faster | 4×, **missed** |
-| `gunzip` | 0.37 s | 1.10 s | 3.0× faster | 4×, **missed** |
-| `xz -1` | 2.82 s | 7.52 s | 2.7× faster | 4×, **missed** |
-| `zstd -3` | 0.40 s | 0.68 s | 1.7× faster | 4×, **missed** |
-| Boot to the initramfs shell (`linux-boot`) | 1.14 s | 1.10 s | about as fast | 2×, **missed** |
+| Workload | Luigi | TCG | Native | Luigi vs TCG | Luigi vs native | Target |
+|---|---|---|---|---|---|---|
+| CoreMark (10,000 iterations) | 0.468 s | 1.250 s | | 2.7× faster | | 3×, **missed** |
+| `sqlite3` | 1.01 s | 4.20 s | 0.27 s | 4.2× faster | 3.7× slower | 4×, met |
+| `gzip -6` | 1.60 s | 3.78 s | 1.08 s | 2.4× faster | 1.5× slower | 4×, **out of reach** |
+| `gunzip` | 0.35 s | 1.10 s | 0.18 s | 3.1× faster | 2.0× slower | 4×, **missed** |
+| `xz -1` | 2.61 s | 7.31 s | 1.21 s | 2.8× faster | 2.2× slower | 4×, **missed** |
+| `zstd -3` | 0.37 s | 0.69 s | 0.10 s | 1.9× faster | 3.6× slower | 4×, **missed** |
+| Boot until `/init` runs (`linux-boot`) | 0.87 s | 1.07 s | | 1.2× faster | | 2×, **missed** |
+| The same with a warm translation cache | 0.59 s | 1.07 s | | 1.8× faster | | 2×, **missed** |
+| Full boot to login | 6.0 s | 14.7 s | | 2.4× faster | | 2×, met |
+| `sha256sum` | 0.19 s | 0.43 s | | 2.2× faster | | |
+| `awk`, floating point | 0.36 s | 2.46 s | | 6.8× faster | | |
+| 1000 × fork + exec | 1.06 s | 3.90 s | | 3.7× faster | | |
+| Shell loop | 0.35 s | 1.70 s | | 4.9× faster | | |
 
-Measured on 2026-12-23 (QEMU 10.2.0, mean of two alternating runs) and not repeated since:
+**Fedora 45** (`cargo xtask install fedora --smp 4 --memory 4096`, four host cores; issue #18):
 
-| Workload | Luigi | TCG | Luigi is | Target |
-|---|---|---|---|---|
-| Full boot to login | 5.7 s | 13.8 s | 2.4× faster | 2×, met |
-| `sha256sum` | 0.20 s | 0.42 s | 2.1× faster | |
-| `awk`, floating point | 0.40 s | 2.70 s | 6.8× faster | |
-| 1000 × fork + exec | 0.94 s | 3.63 s | 3.8× faster | |
-| Shell loop | 0.33 s | 1.70 s | 5.1× faster | |
+| | Luigi | TCG | Luigi before |
+|---|---|---|---|
+| Download 388 packages (587 MiB) | 220 s | 211 s | 330 s |
+| Install the packages | 336 s | 1185 s | 1684 s |
+| Build the initramfs again | 77 s | 259 s | 384 s |
+| Everything else, from the firmware to the reboot | 167 s | 503 s | 722 s |
+| **Whole install** | **800 s** | **2158 s** | **3120 s** |
+| First boot | 38 s | 61 s | 309 s |
+
+The cause was the guest's kernel page table isolation ([memory §6](memory-and-mmu.md#6-tlb-maintenance--asids)). The download is
+limited by the network: the host got 1 to 7 MB/s from the same server, the guest 2.8 MB/s. Waiting for the disk is at most
+33 s of the 800 s, the sum of the latencies of all reads, writes and flushes.
 
 - **Against native:** CoreMark built for x86-64 reaches 44,400 iterations/s on the same machine, so Luigi was 2.15×
   slower (2026-12-23, at 20,650 iterations/s). The "within 2–3×" target is met.
-- **Translation:** 11.8 to 13.7 µs per block; the "< 20 µs" target is met.
-- **SMP:** `make -j8` of a `tinyconfig` kernel on 8 vCPUs takes 257 s. It took 564 s before the code cache, fault table, block
-  map and lookup tables were enlarged.
+- **Translation:** 8 to 13 µs per block; the "< 20 µs" target is met.
+- **SMP:** `make -j8` of a `tinyconfig` kernel on 8 vCPUs takes 246 s (256 s before this work). A few percent more are in
+  the shootdown rings: when a guest unmaps many pages at once, a ring overflows and the vCPU flushes everything, 76,000
+  times in this build.
 
 **What limits the missed targets**
 
-- `gzip` spends 58 % of its instructions in one match loop. Few branches are mispredicted there and the loop runs at under
-  three instructions per cycle, because each round waits for a load from a 64 KiB table. Native code waits for it too, so 4×
-  over TCG may be out of reach for it.
+- `gzip`: native code is only 3.5× faster than TCG, so 4× would mean to be faster than native. Most of its time goes to one
+  match loop that waits for loads from a 64 KiB table, which costs the same everywhere.
+- `gunzip`, `xz` and `zstd` would have to run at 1.5 to 1.7× native. `zstd` still executes 2.9 x86 instructions per guest
+  instruction.
 - CoreMark is limited by the number of x86 instructions.
-- The initramfs boot runs most code only once or twice, so translation dominates it. The persistent translation cache
-  (`LUIGI_CACHE_DIR`, off by default) removes most of that on the second and later boots: the kernel reaches `/init` after
-  0.74 s instead of 1.14 s (means of three runs, 2026-12-24).
+- The initramfs boot runs most code only once or twice, so translation dominates it. The persistent translation cache (on by
+  default under QEMU) removes a part of that on the second and later boots. It cannot reuse kernel code if the guest uses
+  KASLR ([translator §9.1](translator.md#91-persistent-translation-cache)), as distributions booted through UEFI do.
 
 **Tried for CoreMark and removed (2026-12-24).** Both ideas once listed here were built, tested and measured:
 
 - *Not saving flags that the exit's target overwrites:* no measurable gain. Moving a flag save into the one exit that needs
   it made CoreMark run 9.6 % **more** instructions, because that exit is then no longer a single jump and repeats the compare.
 - *Keeping guest registers in host registers across a one-block loop:* 2 to 4 % slower.
-
-Compared with the commit before this work, measured on the same day with two runs each, CoreMark is 1 % and `sqlite3` 7 %
-faster; `gzip -6` is 6 % and fork + exec 5 % slower.
