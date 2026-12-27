@@ -82,6 +82,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Tests and benchmarks must neither write into the user's translation cache nor start warm from it. `libvirt`
+    // is left alone: it writes the variable into the domain it defines.
+    if command != "libvirt" && env::var_os("LUIGI_CACHE_DIR").is_none() {
+        // SAFETY: the process has no other thread yet, so nothing reads the environment concurrently.
+        unsafe { env::set_var("LUIGI_CACHE_DIR", "off") };
+    }
     let result = match command {
         "build" => parse_build(rest).and_then(build),
         "ci" => no_options(rest).and_then(|()| ci()),

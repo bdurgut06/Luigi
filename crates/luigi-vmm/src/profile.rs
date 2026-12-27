@@ -70,11 +70,6 @@ pub fn block_profile_enabled() -> bool {
     env().block_profile_path.is_some()
 }
 
-/// Whether a persistent cache directory was requested, so the exit hook must flush it.
-pub fn persistent_cache_requested() -> bool {
-    std::env::var_os("LUIGI_CACHE_DIR").is_some_and(|dir| !dir.is_empty())
-}
-
 // ---- Map files -----------------------------------------------------------------------------------------
 
 /// One entry of a perf map: `start size name`, all numbers in hexadecimal without `0x`.

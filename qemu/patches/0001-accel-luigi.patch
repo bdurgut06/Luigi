@@ -496,7 +496,7 @@ new file mode 100644
 index 0000000..6523c2e
 --- /dev/null
 +++ b/accel/luigi/luigi-all.c
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,571 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * QEMU Luigi accelerator - VM lifecycle and memory listener
@@ -944,6 +944,7 @@ index 0000000..6523c2e
 +        .trap_hvc = 1, /* PSCI is handled by QEMU */
 +        .cntfrq_hz = 0, /* set per vCPU, see "-cpu max,cntfrq=" */
 +        .max_vcpus = ms->smp.max_cpus,
++        .default_cache = 1,
 +    };
 +
 +    s->vm = luigi_vm_create(&cfg);

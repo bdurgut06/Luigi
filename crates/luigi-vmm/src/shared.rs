@@ -232,6 +232,8 @@ pub struct ExternalConfig {
     pub trap_hvc_to_host: bool,
     pub cntfrq_hz: u64,
     pub max_vcpus: usize,
+    /// Use the per-user persistent translation cache when `LUIGI_CACHE_DIR` is unset (QEMU does; tests must not).
+    pub default_cache: bool,
 }
 
 impl Default for ExternalConfig {
@@ -244,6 +246,7 @@ impl Default for ExternalConfig {
             trap_hvc_to_host: true,
             cntfrq_hz: crate::DEFAULT_CNTFRQ_HZ,
             max_vcpus: 1,
+            default_cache: false,
         }
     }
 }
@@ -783,7 +786,13 @@ fn report_at_exit(shared: &Arc<VmShared>) {
         }
     }
     static HOOK: Once = Once::new();
-    if !profile::stats_enabled() && !profile::persistent_cache_requested() {
+    let has_cache = shared
+        .jit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cache_stats()
+        .is_some();
+    if !profile::stats_enabled() && !has_cache {
         return;
     }
     // SAFETY: the hook only takes locks without waiting and reads memory owned by the VMs that it keeps alive.
@@ -975,11 +984,12 @@ impl ExternalVm {
         let gate = WorldGate::new(max_vcpus, Box::new(move |i| interrupt_kick_slot(&kick_for_gate[i])));
 
         let memmap = Arc::new(RwLock::new(MemMap::new()));
-        let jit = Arc::new(Mutex::new(JitService::new(
+        let jit = Arc::new(Mutex::new(JitService::with_default_cache(
             config.max_insns,
             config.optimize,
             config.max_regs,
             max_vcpus > 1,
+            config.default_cache,
         )));
         let worker_threads = worker_threads_from_env();
         let jit_worker = if worker_threads > 0 {

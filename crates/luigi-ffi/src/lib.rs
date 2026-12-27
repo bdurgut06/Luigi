@@ -104,7 +104,36 @@ pub struct LuigiVmConfig {
     pub cntfrq_hz: u64,
     /// How many vCPUs the VM may have (0 means 1, at most 64).
     pub max_vcpus: u32,
-    pub _pad: u32,
+    /// Non-zero to use the per-user persistent translation cache (`$XDG_CACHE_HOME/luigi`, else
+    /// `$HOME/.cache/luigi`) when `LUIGI_CACHE_DIR` is unset. With 0, only that variable enables a cache.
+    pub default_cache: u32,
+}
+
+fn external_config(c: &LuigiVmConfig) -> Result<ExternalConfig, String> {
+    let mut ext = ExternalConfig::default();
+    if c.max_insns != 0 {
+        ext.max_insns = c.max_insns as usize;
+    }
+    ext.optimize = c.optimize != 0;
+    if c.max_regs != 0 {
+        ext.max_regs = c.max_regs as usize;
+    }
+    ext.trap_brk_to_host = c.trap_brk != 0;
+    ext.trap_hvc_to_host = c.trap_hvc != 0;
+    if c.cntfrq_hz != 0 {
+        ext.cntfrq_hz = c.cntfrq_hz;
+    }
+    if c.max_vcpus != 0 {
+        if c.max_vcpus > 64 {
+            return Err(format!(
+                "luigi_vm_create: max_vcpus {} out of range 1..=64",
+                c.max_vcpus
+            ));
+        }
+        ext.max_vcpus = c.max_vcpus as usize;
+    }
+    ext.default_cache = c.default_cache != 0;
+    Ok(ext)
 }
 
 /// Exit reason returned by [`luigi_vcpu_run`].
@@ -313,32 +342,12 @@ pub extern "C" fn luigi_last_error() -> *const c_char {
 pub unsafe extern "C" fn luigi_vm_create(cfg: *const LuigiVmConfig) -> *mut LuigiVm {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let mut ext = ExternalConfig::default();
-        if !cfg.is_null() {
+        let ext = if cfg.is_null() {
+            ExternalConfig::default()
+        } else {
             // SAFETY: caller guarantees non-null `cfg` points to a readable `LuigiVmConfig`.
-            let c = unsafe { *cfg };
-            if c.max_insns != 0 {
-                ext.max_insns = c.max_insns as usize;
-            }
-            ext.optimize = c.optimize != 0;
-            if c.max_regs != 0 {
-                ext.max_regs = c.max_regs as usize;
-            }
-            ext.trap_brk_to_host = c.trap_brk != 0;
-            ext.trap_hvc_to_host = c.trap_hvc != 0;
-            if c.cntfrq_hz != 0 {
-                ext.cntfrq_hz = c.cntfrq_hz;
-            }
-            if c.max_vcpus != 0 {
-                if c.max_vcpus > 64 {
-                    return Err(format!(
-                        "luigi_vm_create: max_vcpus {} out of range 1..=64",
-                        c.max_vcpus
-                    ));
-                }
-                ext.max_vcpus = c.max_vcpus as usize;
-            }
-        }
+            external_config(&unsafe { *cfg })?
+        };
         let vm = ExternalVm::new(ext).map_err(|e| e.to_string())?;
         let vm = Box::new(LuigiVm { vm });
         Ok::<*mut LuigiVm, String>(Box::into_raw(vm))
@@ -977,4 +986,27 @@ pub unsafe extern "C" fn luigi_vcpu_timer_state(vcpu: *mut LuigiVcpu, out_wait_n
         unsafe { *out_wait_ns = wait_ns };
     }
     mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_cache_is_off_unless_the_vmm_asks_for_it() {
+        let mut c = LuigiVmConfig {
+            max_insns: 0,
+            optimize: 1,
+            max_regs: 0,
+            trap_brk: 0,
+            trap_hvc: 1,
+            cntfrq_hz: 0,
+            max_vcpus: 0,
+            default_cache: 0,
+        };
+        assert!(!external_config(&c).unwrap().default_cache);
+        assert!(!ExternalConfig::default().default_cache);
+        c.default_cache = 1;
+        assert!(external_config(&c).unwrap().default_cache);
+    }
 }

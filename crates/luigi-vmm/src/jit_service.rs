@@ -1,6 +1,9 @@
 //! Host-side JIT translation service feeding the shared code-cache memslot (host RW, VM RX).
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
@@ -65,8 +68,10 @@ fn fnv256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn cache_key(mode: BlockMode, pc: u64, cfg: &CompileConfig, host: &HostFeatures) -> [u8; 32] {
-    let mut data = Vec::with_capacity(128);
+/// The key of a block in the persistent cache. It includes the first instructions of the block: for EL0 only the page
+/// offset of `pc` counts, so without them a large cache would have hundreds of candidates for each lookup.
+fn cache_key(mode: BlockMode, pc: u64, page: &GuestPage, cfg: &CompileConfig, host: &HostFeatures) -> [u8; 32] {
+    let mut data = Vec::with_capacity(160);
     data.extend_from_slice(&BUILD_ID);
     data.push(mode.el);
     data.push(mode.mmu_on as u8);
@@ -80,6 +85,11 @@ fn cache_key(mode: BlockMode, pc: u64, cfg: &CompileConfig, host: &HostFeatures)
     data.push(mode.align.sp as u8);
     let pc_key = if mode.el == 0 { pc & 0xFFF } else { pc };
     data.extend_from_slice(&pc_key.to_le_bytes());
+    for i in 0..4 {
+        // A word behind the page or outside RAM is not there; 0 is an instruction no useful block contains.
+        let word = page.word((pc & 0xFFF) as usize + 4 * i).unwrap_or(0);
+        data.extend_from_slice(&word.to_le_bytes());
+    }
     data.extend_from_slice(&(cfg.max_insns as u64).to_le_bytes());
     data.push(cfg.optimize as u8);
     data.extend_from_slice(&(cfg.max_regs as u64).to_le_bytes());
@@ -103,24 +113,98 @@ fn cache_key(mode: BlockMode, pc: u64, cfg: &CompileConfig, host: &HostFeatures)
     fnv256(&data)
 }
 
-fn open_cache_from_env() -> Option<Arc<Store>> {
-    let dir = std::env::var_os("LUIGI_CACHE_DIR")?;
-    if dir.is_empty() {
-        eprintln!("luigi: persistent cache disabled: LUIGI_CACHE_DIR is empty");
-        return None;
+/// Where the persistent cache goes.
+#[derive(Debug, PartialEq, Eq)]
+enum CacheLocation {
+    Off,
+    /// `LUIGI_CACHE_DIR`: a failure to use it is reported.
+    Explicit(PathBuf),
+    /// The per-user directory: a failure to use it is silent.
+    Default(PathBuf),
+}
+
+/// `explicit` is `LUIGI_CACHE_DIR` (empty or `off` turns the cache off). Without it there is a cache only if the
+/// embedder asked for the default one (`default_on`, as QEMU does), in `$XDG_CACHE_HOME/luigi`, else
+/// `$HOME/.cache/luigi`. Relative paths in the two XDG variables are ignored, as the XDG specification says.
+fn cache_location(
+    explicit: Option<&OsStr>,
+    default_on: bool,
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> CacheLocation {
+    if let Some(dir) = explicit {
+        return if dir.is_empty() || dir == "off" {
+            CacheLocation::Off
+        } else {
+            CacheLocation::Explicit(dir.into())
+        };
     }
+    if !default_on {
+        return CacheLocation::Off;
+    }
+    let absolute = |v: Option<&OsStr>| v.map(Path::new).filter(|p| p.is_absolute()).map(Path::to_path_buf);
+    let base = match absolute(xdg_cache_home) {
+        Some(dir) if is_libvirt_domain_cache(&dir) => return CacheLocation::Off,
+        Some(dir) => dir,
+        None => match absolute(home) {
+            Some(home) => home.join(".cache"),
+            None => return CacheLocation::Off,
+        },
+    };
+    CacheLocation::Default(base.join("luigi"))
+}
+
+/// libvirt points `XDG_CACHE_HOME` into the directory of the running domain (`.../libvirt/qemu/.../domain-N-name/`),
+/// which it deletes when the domain stops: a cache there would be written and never read.
+fn is_libvirt_domain_cache(xdg_cache_home: &Path) -> bool {
+    xdg_cache_home.components().any(|c| c.as_os_str() == "libvirt")
+        && xdg_cache_home
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"domain-"))
+}
+
+/// Whether the deepest existing part of `dir` is ours. Without this, `sudo` with the user's `HOME` would leave a
+/// directory owned by root in it, which the user's own runs would then refuse.
+fn under_own_directory(dir: &Path) -> bool {
+    // SAFETY: geteuid has no preconditions and only returns the caller's effective uid.
+    let euid = unsafe { libc::geteuid() };
+    dir.ancestors()
+        .find_map(|p| std::fs::metadata(p).ok())
+        .is_some_and(|meta| meta.uid() == euid)
+}
+
+fn open_cache(location: CacheLocation, max_bytes: u64) -> Option<Arc<Store>> {
+    let (dir, explicit) = match location {
+        CacheLocation::Off => return None,
+        CacheLocation::Explicit(dir) => (dir, true),
+        CacheLocation::Default(dir) if under_own_directory(&dir) => (dir, false),
+        CacheLocation::Default(_) => return None,
+    };
+    match Store::open(&dir, BUILD_ID, max_bytes) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(e) => {
+            if explicit {
+                eprintln!("luigi: persistent cache disabled: {e}");
+            }
+            None
+        }
+    }
+}
+
+fn open_cache_from_env(default_on: bool) -> Option<Arc<Store>> {
+    let var = std::env::var_os;
+    let location = cache_location(
+        var("LUIGI_CACHE_DIR").as_deref(),
+        default_on,
+        var("XDG_CACHE_HOME").as_deref(),
+        var("HOME").as_deref(),
+    );
     let max_mb = std::env::var("LUIGI_CACHE_MAX_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(256);
-    let max_bytes = max_mb.saturating_mul(1024 * 1024);
-    match Store::open(std::path::Path::new(&dir), BUILD_ID, max_bytes) {
-        Ok(store) => Some(Arc::new(store)),
-        Err(e) => {
-            eprintln!("luigi: persistent cache disabled: {e}");
-            None
-        }
-    }
+    open_cache(location, max_mb.saturating_mul(1024 * 1024))
 }
 
 /// Translation cache key: the guest code and the CPU state that its translation depends on.
@@ -867,7 +951,20 @@ enum BlockError {
 
 impl JitService {
     pub fn new(max_insns: usize, optimize: bool, max_regs: usize, smp: bool) -> JitService {
-        Self::with_cache(max_insns, optimize, max_regs, smp, open_cache_from_env())
+        Self::with_cache(max_insns, optimize, max_regs, smp, open_cache_from_env(false))
+    }
+
+    /// Like [`JitService::new`], with `default_cache` also using the per-user cache directory if `LUIGI_CACHE_DIR`
+    /// is unset.
+    pub(crate) fn with_default_cache(
+        max_insns: usize,
+        optimize: bool,
+        max_regs: usize,
+        smp: bool,
+        default_cache: bool,
+    ) -> JitService {
+        let cache = open_cache_from_env(default_cache);
+        Self::with_cache(max_insns, optimize, max_regs, smp, cache)
     }
 
     fn with_cache(
@@ -1398,7 +1495,7 @@ fn compile_page(
     let cache_key = if collect_words {
         None
     } else {
-        cfg.cache.as_ref().map(|_| cache_key(mode, pc, cfg, &host))
+        cfg.cache.as_ref().map(|_| cache_key(mode, pc, page, cfg, &host))
     };
     let relocatable = el == 0;
     let page_base_pc = pc & !0xFFF;
@@ -2782,6 +2879,58 @@ mod tests {
             next_slot: Arc::new(AtomicUsize::new(0)),
             cache: Some(cache),
         }
+    }
+
+    #[test]
+    fn the_default_cache_directory_is_used_only_on_request() {
+        let os = |s: &'static str| Some(OsStr::new(s));
+        let location = |explicit, on, xdg, home| cache_location(explicit, on, xdg, home);
+        let default = |dir: &str| CacheLocation::Default(dir.into());
+        // Not asked for: unit tests, the KVM suites and the harness write nothing.
+        assert_eq!(location(None, false, os("/x"), os("/h")), CacheLocation::Off);
+        assert_eq!(location(None, true, os("/x"), os("/h")), default("/x/luigi"));
+        assert_eq!(location(None, true, None, os("/h")), default("/h/.cache/luigi"));
+        assert_eq!(location(None, true, os(""), os("/h")), default("/h/.cache/luigi"));
+        assert_eq!(location(None, true, os("rel"), os("/h")), default("/h/.cache/luigi"));
+        assert_eq!(location(None, true, None, None), CacheLocation::Off);
+        assert_eq!(location(None, true, None, os("rel")), CacheLocation::Off);
+        // The variable wins, with or without the request.
+        for on in [false, true] {
+            assert_eq!(location(os(""), on, os("/x"), os("/h")), CacheLocation::Off);
+            assert_eq!(location(os("off"), on, os("/x"), os("/h")), CacheLocation::Off);
+            assert_eq!(
+                location(os("/d"), on, os("/x"), os("/h")),
+                CacheLocation::Explicit("/d".into())
+            );
+        }
+    }
+
+    #[test]
+    fn no_default_cache_in_a_libvirt_domain_directory() {
+        for dir in [
+            "/home/u/.config/libvirt/qemu/lib/domain-1-alpine/.cache",
+            "/var/lib/libvirt/qemu/domain-12-alpine/.cache",
+        ] {
+            let got = cache_location(None, true, Some(OsStr::new(dir)), Some(OsStr::new("/home/u")));
+            assert_eq!(got, CacheLocation::Off, "{dir}");
+        }
+        assert!(!is_libvirt_domain_cache(Path::new("/home/u/domain-1/.cache")));
+        assert!(!is_libvirt_domain_cache(Path::new("/home/u/libvirt/.cache")));
+    }
+
+    #[test]
+    fn a_default_directory_that_cannot_be_ours_is_not_created() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        // The deepest existing part of the path is `/`, which belongs to root.
+        assert!(!under_own_directory(Path::new("/nonexistent/.cache/luigi")));
+        let dir = std::env::temp_dir().join(format!("luigi-default-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = open_cache(CacheLocation::Default(dir.join("cache/luigi")), 1 << 20);
+        assert!(store.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -111,9 +111,11 @@ device accesses. See [decisions](decisions.md) (ADR-002, ADR-007).
   provides the memory only when it is first used.
 - **Persistent cache storage** (`luigi-vmm::pcache`): compiled entries (key, words read, x86 code, fault sites,
   direct exits, instruction count) are stored in `<dir>/<build_id>.ltc` (directory created 0700, file 0600, opened
-  with `O_NOFOLLOW` and only if owned by the effective uid and not group/world-writable). Open maps the file,
-  parses the index and decodes/checksums entries lazily; flush writes a merged file to a same-directory temp file
-  and atomically renames it. The checksum catches accidental damage, not tampering; JIT wiring is separate.
+  with `O_NOFOLLOW` and only if owned by the effective uid and not group/world-writable). Open maps the file, checks
+  the header and the index without reading any record, and decodes/checksums entries lazily; flush, under a lock in
+  the directory, writes a merged file to a same-directory temp file and atomically renames it
+  ([translator §9.1](translator.md#91-persistent-translation-cache)). The checksum catches accidental damage, not
+  tampering; JIT wiring is separate.
 - A **background recompiler** (idea, not planned yet) retranslates hot blocks into optimized superblocks and publishes them
   atomically. vCPUs keep running the old version meanwhile.
 - **Blocks** end at branches, exception-generating instructions, system register writes that change translation

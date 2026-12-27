@@ -3,8 +3,12 @@
 //! Phase 1 uses libvirt's stock `type='qemu'` (TCG) domain and sets `LUIGI_REPLACE_TCG=1` in
 //! `<qemu:env>`, so no libvirt changes are needed. Session domains need neither root, cgroups
 //! device ACLs nor AppArmor.
+//!
+//! libvirt gives each domain its own `XDG_CACHE_HOME`, deleted when the domain stops, so the XML names the
+//! translation cache directory with `LUIGI_CACHE_DIR`: the user's own for `xml`/`define`, `off` for `test`.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -63,6 +67,27 @@ struct Domain {
     memory_mib: u64,
     smp: u32,
     serial_file: Option<PathBuf>,
+    /// The `LUIGI_CACHE_DIR` of the domain.
+    cache_dir: Option<String>,
+}
+
+/// The cache directory for a session domain: what `LUIGI_CACHE_DIR` says when defining it, else the directory that
+/// QEMU would use when started by hand. `None` if there is neither.
+fn session_cache_dir(
+    explicit: Option<OsString>,
+    xdg_cache_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<String> {
+    let absolute = |v: Option<OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    let dir = match explicit {
+        Some(dir) if dir.is_empty() || dir == "off" => return Some("off".into()),
+        // libvirt starts QEMU elsewhere, so a relative path would name another directory.
+        Some(dir) => std::path::absolute(dir).ok()?,
+        None => absolute(xdg_cache_home)
+            .or_else(|| absolute(home).map(|home| home.join(".cache")))?
+            .join("luigi"),
+    };
+    dir.into_os_string().into_string().ok()
 }
 
 pub fn cli(target_dir: &Path, args: &[String]) -> Result {
@@ -170,6 +195,15 @@ fn make_domain(target_dir: &Path, args: &Args, for_test: bool) -> Result<Domain>
     } else {
         None
     };
+    let cache_dir = if for_test {
+        Some("off".into())
+    } else {
+        session_cache_dir(
+            env::var_os("LUIGI_CACHE_DIR"),
+            env::var_os("XDG_CACHE_HOME"),
+            env::var_os("HOME"),
+        )
+    };
     Ok(Domain {
         name,
         emulator,
@@ -181,6 +215,7 @@ fn make_domain(target_dir: &Path, args: &Args, for_test: bool) -> Result<Domain>
         memory_mib: args.memory_mib,
         smp: args.smp,
         serial_file,
+        cache_dir,
     })
 }
 
@@ -289,9 +324,13 @@ fn domain_xml(d: &Domain) -> String {
     xml.push_str(
         "    <channel type='unix'>\n      <target type='virtio' name='org.qemu.guest_agent.0'/>\n    </channel>\n  \
          </devices>\n  \
-         <qemu:commandline>\n    <qemu:env name='LUIGI_REPLACE_TCG' value='1'/>\n  </qemu:commandline>\n\
-         </domain>\n",
+         <qemu:commandline>\n    <qemu:env name='LUIGI_REPLACE_TCG' value='1'/>\n",
     );
+    if let Some(dir) = &d.cache_dir {
+        let dir = xml_escape(dir);
+        xml.push_str(&format!("    <qemu:env name='LUIGI_CACHE_DIR' value='{dir}'/>\n"));
+    }
+    xml.push_str("  </qemu:commandline>\n</domain>\n");
     xml
 }
 
@@ -483,6 +522,7 @@ mod tests {
             memory_mib: 2048,
             smp: 2,
             serial_file,
+            cache_dir: Some("/home/u/a&b/.cache/luigi".into()),
         }
     }
 
@@ -500,6 +540,7 @@ mod tests {
         assert!(xml.contains("<cpu mode='maximum'/>"));
         assert!(xml.contains("<emulator>/opt/luigi/bin/qemu-system-aarch64</emulator>"));
         assert!(xml.contains("<qemu:env name='LUIGI_REPLACE_TCG' value='1'/>"));
+        assert!(xml.contains("<qemu:env name='LUIGI_CACHE_DIR' value='/home/u/a&amp;b/.cache/luigi'/>"));
         assert!(xml.contains("<memory unit='MiB'>2048</memory>"));
         assert!(xml.contains("<vcpu>2</vcpu>"));
         assert!(!xml.contains("<cpu mode='maximum'><gic"));
@@ -512,6 +553,20 @@ mod tests {
         assert!(xml.contains("<source path='/tmp/test &amp; log'/>"));
         assert!(!xml.contains("<console"));
         assert!(xml.contains("<boot dev='cdrom'/>"));
+    }
+
+    #[test]
+    fn session_domains_get_the_users_cache_directory() {
+        let os = |s: &str| Some(OsString::from(s));
+        let dir = |s: &str| Some(s.to_owned());
+        assert_eq!(session_cache_dir(None, None, os("/h")), dir("/h/.cache/luigi"));
+        assert_eq!(session_cache_dir(None, os("/x"), os("/h")), dir("/x/luigi"));
+        assert_eq!(session_cache_dir(None, os("rel"), os("/h")), dir("/h/.cache/luigi"));
+        assert_eq!(session_cache_dir(None, None, None), None);
+        assert_eq!(session_cache_dir(os("/c"), os("/x"), os("/h")), dir("/c"));
+        assert_eq!(session_cache_dir(os(""), None, os("/h")), dir("off"));
+        assert_eq!(session_cache_dir(os("off"), None, os("/h")), dir("off"));
+        assert!(session_cache_dir(os("rel"), None, None).is_some_and(|d| d.starts_with('/') && d.ends_with("rel")));
     }
 
     #[test]

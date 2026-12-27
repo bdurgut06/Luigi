@@ -80,7 +80,7 @@ fn c_abi_lifecycle_mmio_sysreg_irq_psci() {
         trap_hvc: 1,
         cntfrq_hz: 62_500_000,
         max_vcpus: 1,
-        _pad: 0,
+        default_cache: 0,
     };
     // SAFETY: valid `LuigiVmConfig` pointer.
     let vm = unsafe { luigi_vm_create(&cfg) };
@@ -273,7 +273,7 @@ fn argument_errors_need_no_kvm() {
         trap_hvc: 0,
         cntfrq_hz: 0,
         max_vcpus: 65,
-        _pad: 0,
+        default_cache: 0,
     };
     // Too many vCPUs is rejected before the KVM device is opened.
     // SAFETY: valid config pointer.
@@ -336,7 +336,7 @@ fn two_vcpus_run_while_memory_maps_change() {
         trap_hvc: 1,
         cntfrq_hz: 62_500_000,
         max_vcpus: 2,
-        _pad: 0,
+        default_cache: 0,
     };
     // SAFETY: valid config pointer.
     let vm = unsafe { luigi_vm_create(&cfg) };

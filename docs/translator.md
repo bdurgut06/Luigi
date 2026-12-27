@@ -336,11 +336,34 @@ call the helper. An `AESE`+`AESMC` or `AESD`+`AESIMC` pair becomes one host inst
 
 ### 9.1 Persistent translation cache
 
-`LUIGI_CACHE_DIR=<dir>` enables a persistent cache across runs (`LUIGI_CACHE_MAX_MB`, default 256); it is off by
-default. An empty or unusable directory prints one warning and runs without it. At VM shutdown the cache is flushed
-with the `LUIGI_STATS` report, which also prints hit/miss/loaded counters.
+Translations are kept across runs. Under QEMU the cache is **on by default**, in `$XDG_CACHE_HOME/luigi`, else
+`$HOME/.cache/luigi` (a relative `XDG_CACHE_HOME` is ignored).
 
-Entries are keyed by EL, MMU/TBI/FPEN/direct mode, PC (page offset only for relocatable EL0 code, full PC for EL1),
+- `LUIGI_CACHE_DIR=<dir>` puts it elsewhere; `LUIGI_CACHE_DIR=` (empty) or `off` turns it off.
+- `LUIGI_CACHE_MAX_MB` (default 256) limits the files in the directory.
+- The directory holds x86 code that runs inside the VM: it must be ours, not writable by group or others, and
+  writable for us, and it is created with mode `0700`. A default directory that fails this is ignored silently; an
+  explicit one prints one warning. The VM runs without the cache either way.
+- The default needs `LuigiVmConfig::default_cache`, which QEMU sets. `luigi-harness`, the tests and the `cargo xtask`
+  commands (which set `LUIGI_CACHE_DIR=off` unless it is set, except `libvirt`) do not write into the user's home.
+- Under libvirt, set the directory in the domain XML ([virt-manager](virt-manager.md#translation-cache)).
+
+At VM shutdown the cache is flushed along with the `LUIGI_STATS` report, which also prints hit/miss/loaded counters.
+A killed QEMU (`SIGKILL`) saves nothing.
+
+**Sharing and eviction.** Any number of VMs may use one directory. A flush takes an advisory lock, merges its new
+entries into the file as it is now and replaces the file with `rename`; it waits at most 2 s for the lock. When the
+new entries are less than 1/256 of the file, it is not rewritten. A full file evicts, in this order: entries never
+hit (oldest first), the new ones, then entries hit in earlier runs; entries hit in this run stay. A hit gives an entry
+three *credits*, and each rewrite that evicts takes one from the entries not hit, so those of an abandoned guest give
+way. So translations that can never hit again (below) do not push out useful ones. Each build of the translator has its
+own file; files of other builds are removed when they do not fit in the limit or were not opened for 30 days.
+
+On a 2026 laptop (btrfs) with 139,000 entries of about 1.8 KB (243 MiB): opening takes 3–15 ms (only the index is
+read), a flush with nothing or little new 4–5 ms, and a rewrite 0.25–0.35 s.
+
+Entries are keyed by EL, MMU/TBI/FPEN/direct mode, PC (page offset only for relocatable EL0 code, full PC for EL1), the four
+instruction words from the PC on (they keep the number of candidates for one EL0 page offset small),
 the compile configuration (max instructions, optimization, max registers, SMP, cross-page chaining) and the host CPU
 feature flags, in a store partition identified by a build id hashed from the translator crate sources at build time.
 A hit also requires every guest word read by the lifter (including PC-relative literals and any peeks through the
@@ -349,4 +372,5 @@ while the block counter or block profile is enabled, because that code embeds a 
 
 - **KASLR limit:** EL0 translations are relocatable, so the same user code hits at any virtual page. EL1 translations
   keep the full guest PC in the key and embed kernel addresses, so a kernel booted at a different KASLR base misses
-  every entry. Boot with `nokaslr` (or a fixed seed) to reuse kernel translations across runs.
+  every entry, and the entries it adds are never hit (they are the first evicted). Boot with `nokaslr` (or a fixed
+  seed) to reuse kernel translations across runs.
