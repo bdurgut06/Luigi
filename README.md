@@ -19,21 +19,56 @@ virt-manager ──► libvirt ──► qemu-system-aarch64 -M virt -accel luig
                            (QEMU, unchanged)    (Luigi: arm64 → x86-64 JIT inside KVM)
 ```
 
-> **Status:** M1–M10 are implemented: Luigi has a complete ARMv8.0-A CPU for EL0 and EL1. Unmodified arm64 Linux boots
-> under `-accel luigi` with up to 64 vCPUs (tested with 8, including a parallel kernel build). Still open: not all
-> performance targets are met (M8, M11), and no distro has been installed through libvirt or virt-manager (M9, issue
-> #14). See the [roadmap](docs/roadmap.md).
+## Status
 
-## Goals
+Luigi has a complete ARMv8.0-A CPU for EL0 and EL1, plus some later features ([list](docs/arm-features.md)).
 
-- **A complete CPU:** all of ARMv8.0-A for EL0 and EL1 first, and ARMv8.2-A after the performance targets are met (see
-  [Arm features](docs/arm-features.md)).
-- **Fast:** much faster than QEMU TCG for arm64-on-x86-64 (see [performance targets](docs/roadmap.md#performance-targets)).
-- **Compatible:** boots unmodified arm64 Linux on QEMU's `virt` machine with virtio devices, and can be managed through libvirt/virt-manager.
-- **Modern hosts:** requires x86-64-v3 (AVX2, BMI2, FMA) and has an extra code generation tier for x86-64-v4 (AVX-512).
-- **Safe where possible:** written in Rust, with `unsafe` limited to a few audited crates.
+**Works**
+- Unmodified arm64 Linux boots, with up to 64 vCPUs (tested with 8, including a parallel kernel build).
+- Alpine 3.21, Debian 13 and Fedora 45 install unattended through UEFI and boot from the installed disk.
+- Snapshots, live migration on one host, and debugging the guest through QEMU's gdbstub.
+- The Alpine ISO boots through libvirt.
 
-## Non-goals (for now)
+**Still open**
+- Some speed targets are missed ([measurements](docs/roadmap.md#performance-targets)).
+- No distro has been installed through libvirt or virt-manager yet
+  ([#14](https://github.com/bdurgut06/Luigi/issues/14)).
+- Luigi has only run on one machine, with an AMD Zen 4 CPU. Intel is untested
+  ([#30](https://github.com/bdurgut06/Luigi/issues/30)).
+
+## Performance
+
+Compared with QEMU's own emulator (TCG) on the same machine: Ryzen 7 8845HS, 1 vCPU, Alpine guest, 2026-12-27.
+
+| Workload | Luigi | TCG | Luigi is |
+|---|---|---|---|
+| `sqlite3` | 1.01 s | 4.20 s | 4.2× faster |
+| CoreMark | 0.468 s | 1.250 s | 2.7× faster |
+| `gzip -6` | 1.60 s | 3.78 s | 2.4× faster |
+| `zstd -3` | 0.37 s | 0.69 s | 1.9× faster |
+| Full boot to login | 6.0 s | 14.7 s | 2.4× faster |
+
+In the same runs, `sqlite3`, `gzip` and `zstd` were 1.5 to 3.7 times slower than the same programs built for x86-64. The
+[roadmap](docs/roadmap.md#performance-targets) has all results.
+
+## Requirements
+
+- Linux x86-64 host with KVM (`/dev/kvm`, Intel VT-x or AMD-V)
+- CPU with x86-64-v3 (AVX2, BMI2, FMA): Intel Haswell, AMD Zen 1 or newer. AVX-512 (x86-64-v4) is used if present.
+- Rust stable (pinned in `rust-toolchain.toml`)
+- QEMU 10.2.0, built with Luigi's patch
+
+[Development](docs/development.md#2-building) explains how to build Luigi and QEMU. Some steps are still manual
+([#58](https://github.com/bdurgut06/Luigi/issues/58)). For virtual machines managed by libvirt, see
+[libvirt and virt-manager](docs/virt-manager.md).
+
+## Limits
+
+- QEMU's `virt` machine with `-cpu max` and a GICv3; other CPU models and GICv2 are rejected
+- Guests with 4 KiB pages; kernels built for 16 KiB or 64 KiB pages do not work
+- About 120 GiB of guest RAM
+
+## Not planned for now
 
 - Device or machine emulation (that is QEMU's job)
 - Hosts other than Linux or x86-64
@@ -51,16 +86,17 @@ virt-manager ──► libvirt ──► qemu-system-aarch64 -M virt -accel luig
 | [QEMU integration](docs/qemu-integration.md) | The `luigi` accelerator, C ABI, interrupts, timers, libvirt/virt-manager |
 | [Arm features](docs/arm-features.md) | Which architecture features Luigi has and aims for, known gaps, how they are tested |
 | [Host CPU support](docs/host-cpu.md) | x86-64-v3 baseline, v4 tier, instruction mapping strategies |
+| [libvirt and virt-manager](docs/virt-manager.md) | Defining and running virtual machines, translation cache, troubleshooting |
+| [SMP](docs/smp.md) | How several vCPUs share one VM: shootdowns, invalidation, `WFE` |
 | [Development](docs/development.md) | Repository layout, building, testing, coding rules |
 | [Roadmap](docs/roadmap.md) | Milestones and performance targets |
 | [Decisions & open questions](docs/decisions.md) | Design decisions with their reasons, and what is still undecided |
 
-## Requirements
+## Safety
 
-- Linux x86-64 host with KVM (`/dev/kvm`, Intel VT-x or AMD-V)
-- CPU at x86-64-v3 or higher (Intel Haswell / AMD Zen 1 or newer); 4-level paging is enough (no LA57 needed)
-- Rust stable (pinned in `rust-toolchain.toml`)
-- QEMU built with the Luigi accelerator patch set
+Luigi is written in Rust. `unsafe` is confined to four crates (`luigi-ffi`, `luigi-jit`, `luigi-stub`, `luigi-vmm`) and
+one place in the build tool; Clippy requires a `// SAFETY:` comment on every block. Translated code runs only inside the
+KVM virtual machine, except in a test mode.
 
 ## License
 
