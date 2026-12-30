@@ -12,6 +12,7 @@ cbindgen = { version = "0.29.4", default-features = false }
 luigi-a64.workspace = true
 luigi-ir.workspace = true
 luigi-testvec.workspace = true
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 
 [lints]
 workspace = true

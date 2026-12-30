@@ -51,6 +51,9 @@ Compared with QEMU's own emulator (TCG) on the same machine: Ryzen 7 8845HS, 1 v
 In the same runs, `sqlite3`, `gzip` and `zstd` were 1.5 to 3.7 times slower than the same programs built for x86-64. The
 [roadmap](docs/roadmap.md#performance-targets) has all results.
 
+To see this on your own machine, run `cargo xtask race`: Luigi and TCG boot and run the workloads side by side in the
+terminal.
+
 ## Requirements
 
 - Linux x86-64 host with KVM (`/dev/kvm`, Intel VT-x or AMD-V)

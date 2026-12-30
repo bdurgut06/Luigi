@@ -49,6 +49,8 @@ cargo xtask snapshot-test [--accel <luigi|tcg>] [--only <snapshot|migration|gdb>
                                   # savevm/loadvm, live migration between two QEMUs and the gdbstub
 cargo xtask install <alpine|debian|fedora> [--accel <luigi|tcg>] [--smp N] [--memory MIB] [--disk-gb N] [--keep]
                                   # unattended UEFI install onto a fresh qcow2 disk, then boots the installed disk
+cargo xtask race [--smp N] [--memory MIB] [--runs N] [--only NAME,...|boot] [-c COMMAND]... [--warm-cache] [--start]
+                                  # Luigi and TCG side by side in a terminal UI: boot, workloads, results
 cargo xtask gen-vectors           # regenerate the vector files in tests/a64 (llvm-mc, clang, qemu-aarch64)
 cargo xtask isa-coverage [--suggest]
                                   # every instruction form has a vector, and the decoder agrees with LLVM (llvm-mc)
@@ -258,6 +260,15 @@ workload three times, reporting the median in a Markdown table with the Luigi/TC
 second), sqlite3 (300k rows in one transaction, index and aggregates, in memory), `gzip -6`, `gunzip`, `xz -1`,
 `zstd -3` of a 32 MiB tar of `/usr`, `sha256sum`, `awk` floating point, 1000 fork+exec of `/bin/true`, and a shell
 loop. A failed workload appears as `failed: ...` in its row and the remaining workloads still run.
+
+`cargo xtask race` runs the same boot and the same workloads in a terminal UI, with both VMs **at the same time**. A menu
+selects the workloads, vCPUs, memory, runs and the translation cache; options preset it and `--start` skips it. `-c COMMAND`
+adds a shell command of your own, and `--only boot` races only the boot. Both sides start every run together, and each VM is
+pinned with `taskset` to its own half of the physical cores. A bar shows elapsed time, never estimated progress. The results
+are medians in seconds on the host clock (CoreMark too: 10,000 iterations); after quitting they are printed as a Markdown
+table, which `--output FILE` also writes. QEMU's messages are in `target/race/{luigi,tcg}.log`. It needs a terminal of at least
+80×24. A single run can be far off, so publish numbers only from three or more runs on an idle machine.
+
 `cargo xtask guest-build [--accel <luigi|tcg>] [--smp N] [--jobs J]` boots the same guest with 6 GiB and runs the
 M7 parallel arm64 kernel build (`linux-6.12.123`, pinned by `KERNEL_SHA256` in `xtask/src/guest.rs`), checking the
 resulting `Image` and that `dmesg` has no `BUG`/`Oops`/RCU stall/soft lockup/`WARNING` lines. The first run

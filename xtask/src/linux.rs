@@ -4,7 +4,8 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -100,6 +101,8 @@ pub struct SpawnOptions<'a> {
     pub rng: bool,
 }
 
+type Tap = Box<dyn FnMut(&str) + Send>;
+
 pub struct Console {
     pub child: Child,
     pub stdin: ChildStdin,
@@ -108,6 +111,10 @@ pub struct Console {
     pub transcript: String,
     /// Whether console output is also printed as it arrives.
     pub echo: bool,
+    /// Called with console output as it arrives.
+    pub tap: Option<Tap>,
+    /// When it becomes true, `wait_until` gives up.
+    pub cancel: Option<Arc<AtomicBool>>,
     /// When set, `wait_until` and `wait_exit` print an elapsed-time line this often.
     pub progress_interval: Option<Duration>,
     log: Option<File>,
@@ -191,10 +198,13 @@ impl Console {
     }
 
     /// Runs a QEMU command from `command`, with its serial console on the child's stdin and stdout.
-    pub fn start(mut cmd: Command) -> Result<Self> {
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+    pub fn start(cmd: Command) -> Result<Self> {
+        Self::start_with_stderr(cmd, Stdio::inherit())
+    }
+
+    /// Like `start`, with QEMU's own messages going to `stderr`.
+    pub fn start_with_stderr(mut cmd: Command, stderr: Stdio) -> Result<Self> {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr);
 
         let start = Instant::now();
         let mut child = cmd.spawn().map_err(|e| format!("failed to spawn QEMU: {e}"))?;
@@ -221,6 +231,8 @@ impl Console {
             reader: Some(reader),
             transcript: String::new(),
             echo: true,
+            tap: None,
+            cancel: None,
             progress_interval: None,
             log: None,
             start,
@@ -245,16 +257,23 @@ impl Console {
 
     fn drain_serial(&mut self) {
         while let Ok(chunk) = self.rx.try_recv() {
-            let s = String::from_utf8_lossy(&chunk);
-            if let Some(log) = &mut self.log {
-                let _ = log.write_all(&chunk);
-            }
-            if self.echo {
-                print!("{s}");
-                let _ = std::io::stdout().flush();
-            }
-            self.transcript.push_str(&s);
+            self.receive(&chunk);
         }
+    }
+
+    fn receive(&mut self, chunk: &[u8]) {
+        let s = String::from_utf8_lossy(chunk);
+        if let Some(log) = &mut self.log {
+            let _ = log.write_all(chunk);
+        }
+        if self.echo {
+            print!("{s}");
+            let _ = std::io::stdout().flush();
+        }
+        if let Some(tap) = &mut self.tap {
+            tap(&s);
+        }
+        self.transcript.push_str(&s);
     }
 
     pub fn send(&mut self, line: &str) -> Result {
@@ -276,6 +295,9 @@ impl Console {
             if let Some(value) = check(&self.transcript) {
                 return Ok(value);
             }
+            if self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(format!("cancelled while waiting for {what}"));
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Err(format!(
@@ -285,15 +307,7 @@ impl Console {
             }
             match self.rx.recv_timeout((deadline - now).min(Duration::from_millis(500))) {
                 Ok(chunk) => {
-                    let s = String::from_utf8_lossy(&chunk);
-                    if self.echo {
-                        print!("{s}");
-                        let _ = std::io::stdout().flush();
-                    }
-                    if let Some(log) = &mut self.log {
-                        let _ = log.write_all(&chunk);
-                    }
-                    self.transcript.push_str(&s);
+                    self.receive(&chunk);
                     if let Some(interval) = self.progress_interval
                         && last_report.elapsed() >= interval
                     {

@@ -128,14 +128,27 @@ pub(crate) struct Outcome {
     pub elapsed: Duration,
 }
 
+impl Outcome {
+    /// Fails with the output if the command did.
+    pub(crate) fn check(&self) -> Result {
+        if self.status == 0 {
+            return Ok(());
+        }
+        let text = self.output.trim();
+        let detail = if text.is_empty() { "(no output)" } else { text };
+        Err(format!("exited {}: {detail}", self.status))
+    }
+}
+
 /// Types `cmd` at the guest's shell prompt and measures, on the host clock, how long it runs.
-fn run(console: &mut Console, cmd: &str, timeout: Duration) -> Result<Outcome> {
+fn run(console: &mut Console, cmd: &str, timeout: Duration, on_begin: impl FnOnce(Instant)) -> Result<Outcome> {
     let offset = console.transcript.len();
     console.send(&format!(
         "printf '<LUIGI_%s>\\n' BEGIN; {cmd}; printf '\\n<%s:%s>\\n' {END_TAG} $?"
     ))?;
     let begin = console.wait_for(offset, BEGIN_MARKER, SETUP_TIMEOUT)?;
     let start = Instant::now();
+    on_begin(start);
     let (end, status) = console.wait_until(timeout, &format!("`{cmd}` to finish"), |t| {
         find_end_marker(&t[begin..]).map(|(end, status)| (begin + end, status))
     })?;
@@ -148,21 +161,42 @@ fn run(console: &mut Console, cmd: &str, timeout: Duration) -> Result<Outcome> {
 
 /// Like `run`, but isolated from the login shell: a syntax error, `exit` or reading stdin cannot stall it.
 pub(crate) fn run_isolated(console: &mut Console, cmd: &str, timeout: Duration) -> Result<Outcome> {
-    run(console, &format!("(eval {}) </dev/null", sh_quote(cmd)), timeout)
+    run_isolated_with(console, cmd, timeout, |_| {})
 }
 
-/// Logs in and brings up the network and the online package repositories, so that `apk add` works.
-pub(crate) fn log_in(console: &mut Console) -> Result {
-    let login = console.wait_for(0, "localhost login:", BOOT_TIMEOUT)?;
-    println!("\n\nlogin prompt after {:.2?}", console.start.elapsed());
-    console.echo = false;
+/// Like `run_isolated`, and calls `on_begin` with the time at which the command started.
+pub(crate) fn run_isolated_with(
+    console: &mut Console,
+    cmd: &str,
+    timeout: Duration,
+    on_begin: impl FnOnce(Instant),
+) -> Result<Outcome> {
+    let isolated = format!("(eval {}) </dev/null", sh_quote(cmd));
+    run(console, &isolated, timeout, on_begin)
+}
+
+/// Waits for the login prompt and returns the console offset just past it.
+pub(crate) fn wait_for_login(console: &mut Console) -> Result<usize> {
+    console.wait_for(0, "localhost login:", BOOT_TIMEOUT)
+}
+
+/// Logs in at the prompt that ends at `login`, then brings up the network and the online package repositories, so
+/// that `apk add` works. The outcome is that of the network setup.
+pub(crate) fn open_shell(console: &mut Console, login: usize) -> Result<Outcome> {
     console.send("root")?;
     console.wait_for(login, "localhost:~#", SETUP_TIMEOUT)?;
-
     let setup = "ip link set eth0 up && udhcpc -i eth0 -n -q && \
                  for r in main community; do \
                  echo https://dl-cdn.alpinelinux.org/alpine/v3.21/$r >>/etc/apk/repositories; done";
-    let net = run_isolated(console, setup, SETUP_TIMEOUT)?;
+    run_isolated(console, setup, SETUP_TIMEOUT)
+}
+
+/// `wait_for_login` and `open_shell`, reporting the times.
+pub(crate) fn log_in(console: &mut Console) -> Result {
+    let login = wait_for_login(console)?;
+    println!("\n\nlogin prompt after {:.2?}", console.start.elapsed());
+    console.echo = false;
+    let net = open_shell(console, login)?;
     if net.status != 0 {
         eprintln!("warning: no network in the guest:\n{}", net.output);
     }
@@ -253,7 +287,12 @@ fn interact(mut console: Console) -> Result {
     println!("Each command's time is printed after it. `poweroff` ends the session; Ctrl-A x kills the VM.\n");
     let size = stty(&["size"])?;
     if let Some((rows, cols)) = size.split_once(' ').filter(|&(rows, _)| rows != "0") {
-        run(&mut console, &format!("stty rows {rows} cols {cols}"), SETUP_TIMEOUT)?;
+        run(
+            &mut console,
+            &format!("stty rows {rows} cols {cols}"),
+            SETUP_TIMEOUT,
+            |_| {},
+        )?;
     }
     let offset = console.transcript.len();
     console.send(SET_PROMPT)?;
@@ -311,14 +350,14 @@ fn interact(mut console: Console) -> Result {
     }
 }
 
-/// Boots the Alpine live system into a logged-in shell with network and repositories ready.
-pub(crate) fn boot(
+/// The QEMU command that boots the Alpine live system. Downloads the ISO if needed.
+pub(crate) fn qemu_command(
     target_dir: &Path,
     accel: &str,
     smp: u32,
     memory_mib: u64,
     extra_disks: &[&Path],
-) -> Result<Console> {
+) -> Result<Command> {
     let qemu = target_dir.join("qemu-build").join("qemu-system-aarch64");
     if !qemu.is_file() {
         return Err(format!(
@@ -328,11 +367,10 @@ pub(crate) fn boot(
     }
     let (iso, kernel, initrd) = fetch(&target_dir.join("alpine"))?;
 
-    println!("booting Alpine with -accel {accel}, -smp {smp}, {memory_mib} MiB");
     let mut disks = Vec::with_capacity(1 + extra_disks.len());
     disks.push(Disk::ReadOnly(&iso));
     disks.extend(extra_disks.iter().copied().map(Disk::ReadOnly));
-    let mut console = Console::spawn(
+    Ok(Console::command(
         &qemu,
         SpawnOptions {
             kernel: Some(&kernel),
@@ -345,7 +383,20 @@ pub(crate) fn boot(
             disks,
             rng: false,
         },
-    )?;
+    ))
+}
+
+/// Boots the Alpine live system into a logged-in shell with network and repositories ready.
+pub(crate) fn boot(
+    target_dir: &Path,
+    accel: &str,
+    smp: u32,
+    memory_mib: u64,
+    extra_disks: &[&Path],
+) -> Result<Console> {
+    let command = qemu_command(target_dir, accel, smp, memory_mib, extra_disks)?;
+    println!("booting Alpine with -accel {accel}, -smp {smp}, {memory_mib} MiB");
+    let mut console = Console::start(command)?;
     log_in(&mut console)?;
     Ok(console)
 }

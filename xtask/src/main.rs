@@ -22,6 +22,7 @@ mod libvirt;
 mod linux;
 mod qemu;
 mod qmp;
+mod race;
 mod snapshot_test;
 mod uefi;
 mod vectors;
@@ -49,6 +50,10 @@ commands:
                       initramfs (needs qemu-img)
   guest-bench [--accel <luigi|tcg|both>] [--smp N] [--only NAME,...]
                       boot Alpine once per accelerator and run the guest benchmark suite three times each
+  race [--smp N] [--memory MIB] [--runs N] [--only NAME,...|boot] [-c COMMAND]... [--warm-cache] [--start]
+       [--output FILE]
+                      boot Luigi and TCG side by side in a terminal UI, run the same workloads on both at the same
+                      time and show the results; --start skips the menu, -c adds a command of your own
   guest-build [--accel <luigi|tcg>] [--smp N] [--jobs J]
                       parallel arm64 Linux kernel build inside the Alpine guest (M7)
   gen-vectors         regenerate the vector files in tests/a64 (needs llvm-mc, clang, qemu-aarch64)
@@ -156,6 +161,10 @@ fn main() -> ExitCode {
         "guest-bench" => guest::parse_bench(rest).and_then(|args| {
             let root = workspace_root();
             guest::guest_bench(&root, &target_dir(&root), &args)
+        }),
+        "race" => race::parse(rest).and_then(|args| {
+            let root = workspace_root();
+            race::race(&root, &target_dir(&root), args)
         }),
         "guest-build" => guest::parse_build(rest).and_then(|args| {
             let root = workspace_root();

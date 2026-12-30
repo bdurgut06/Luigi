@@ -3,13 +3,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::alpine;
 use crate::linux::Console;
 use crate::{Result, create_parent, run_tool};
 
-const BENCH_MEMORY_MIB: u64 = 1024;
+pub(crate) const BENCH_MEMORY_MIB: u64 = 1024;
 const BUILD_MEMORY_MIB: u64 = 6144;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(900);
 const WORKLOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -78,7 +78,7 @@ impl AccelChoice {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Workload {
+pub(crate) enum Workload {
     Coremark,
     Sqlite3,
     Gzip,
@@ -92,7 +92,7 @@ enum Workload {
 }
 
 impl Workload {
-    const ALL: [Workload; 10] = [
+    pub(crate) const ALL: [Workload; 10] = [
         Workload::Coremark,
         Workload::Sqlite3,
         Workload::Gzip,
@@ -105,11 +105,11 @@ impl Workload {
         Workload::ShellLoop,
     ];
 
-    fn parse(name: &str) -> Option<Self> {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|w| w.key() == name)
     }
 
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Workload::Coremark => "coremark",
             Workload::Sqlite3 => "sqlite3",
@@ -124,7 +124,7 @@ impl Workload {
         }
     }
 
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Workload::Coremark => "CoreMark",
             Workload::Sqlite3 => "sqlite3",
@@ -275,7 +275,7 @@ struct Row {
     cells: [Cell; 2],
 }
 
-fn clean_cell(text: &str) -> String {
+pub(crate) fn clean_cell(text: &str) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let escaped = flat.replace('|', "\\|");
     if escaped.chars().count() <= 80 {
@@ -330,7 +330,7 @@ fn render_table(rows: &[Row]) -> String {
     out
 }
 
-fn median(values: &[f64]) -> Option<f64> {
+pub(crate) fn median(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
@@ -402,7 +402,7 @@ fn make_tar(staging: &Path, out: &Path) -> Result {
     run_tool(&mut cmd)
 }
 
-fn make_bench_payload(root: &Path, target: &Path) -> Result<PathBuf> {
+pub(crate) fn make_bench_payload(root: &Path, target: &Path) -> Result<PathBuf> {
     let src = target.join("coremark-src");
     crate::coremark::fetch(&src)?;
     let staging = target.join("tmp/guest-bench-payload");
@@ -480,23 +480,54 @@ fn fetch_kernel(target: &Path) -> Result<PathBuf> {
     Ok(tarball)
 }
 
+/// Unpacks the benchmark payload on /dev/vdb and installs the tools that the workloads need.
+pub(crate) fn set_up_bench(console: &mut Console) -> Result {
+    let extracted = alpine::run_isolated(
+        console,
+        "mkdir -p /tmp/guest && cd /tmp/guest && tar x </dev/vdb",
+        SETUP_TIMEOUT,
+    )?;
+    if extracted.status != 0 {
+        return Err(format!(
+            "guest payload extraction failed ({}):\n{}",
+            extracted.status,
+            tail(&extracted.output, 2000)
+        ));
+    }
+    let setup = alpine::run_isolated(console, "sh /tmp/guest/tests/guest/bench.sh setup", SETUP_TIMEOUT)?;
+    if setup.status != 0 {
+        return Err(format!(
+            "guest bench setup failed ({}):\n{}",
+            setup.status,
+            tail(&setup.output, 4000)
+        ));
+    }
+    Ok(())
+}
+
+/// Runs a workload once and checks that it succeeded. `on_begin` gets the time at which it started.
+pub(crate) fn run_workload(
+    console: &mut Console,
+    workload: Workload,
+    on_begin: impl FnOnce(Instant),
+) -> Result<alpine::Outcome> {
+    let command = format!("sh /tmp/guest/tests/guest/bench.sh {}", workload.key());
+    let outcome = alpine::run_isolated_with(console, &command, WORKLOAD_TIMEOUT, on_begin)?;
+    outcome.check()?;
+    // Runs shorter than 10 s are never "validated", so check the CRC of the fixed iteration count instead.
+    if workload == Workload::Coremark && !coremark_crc_ok(&outcome.output) {
+        return Err("CoreMark did not validate its results".into());
+    }
+    Ok(outcome)
+}
+
 fn measure_workload(console: &mut Console, workload: Workload) -> Cell {
     let mut values = Vec::new();
     for attempt in 1..=3 {
-        let command = format!("sh /tmp/guest/tests/guest/bench.sh {}", workload.key());
-        let outcome = match alpine::run_isolated(console, &command, WORKLOAD_TIMEOUT) {
+        let outcome = match run_workload(console, workload, |_| {}) {
             Ok(outcome) => outcome,
             Err(err) => return Cell::failed(format!("run {attempt}: {err}")),
         };
-        if outcome.status != 0 {
-            let text = outcome.output.trim();
-            let detail = if text.is_empty() { "(no output)" } else { text };
-            return Cell::failed(format!("run {attempt} exited {}: {detail}", outcome.status));
-        }
-        // Runs shorter than 10 s are never "validated", so check the CRC of the fixed iteration count instead.
-        if workload == Workload::Coremark && !coremark_crc_ok(&outcome.output) {
-            return Cell::failed(format!("run {attempt}: CoreMark did not validate its results"));
-        }
         let value = match workload.metric() {
             Metric::Seconds => outcome.elapsed.as_secs_f64(),
             Metric::IterationsPerSec => match parse_coremark_score(&outcome.output) {
@@ -519,26 +550,7 @@ fn run_bench_accel(
     index: usize,
 ) -> Result {
     let mut console = alpine::boot(target_dir, accel.name(), smp, BENCH_MEMORY_MIB, &[payload])?;
-    let extracted = alpine::run_isolated(
-        &mut console,
-        "mkdir -p /tmp/guest && cd /tmp/guest && tar x </dev/vdb",
-        SETUP_TIMEOUT,
-    )?;
-    if extracted.status != 0 {
-        return Err(format!(
-            "guest payload extraction failed ({}):\n{}",
-            extracted.status,
-            tail(&extracted.output, 2000)
-        ));
-    }
-    let setup = alpine::run_isolated(&mut console, "sh /tmp/guest/tests/guest/bench.sh setup", SETUP_TIMEOUT)?;
-    if setup.status != 0 {
-        return Err(format!(
-            "guest bench setup failed ({}):\n{}",
-            setup.status,
-            tail(&setup.output, 4000)
-        ));
-    }
+    set_up_bench(&mut console)?;
     for (i, workload) in workloads.iter().enumerate() {
         eprintln!("[{}] {}", accel.name(), workload.title());
         let cell = measure_workload(&mut console, *workload);
